@@ -123,7 +123,11 @@ pub fn plan(
     };
     let find = |id: Uuid| config.entries.iter().find(|entry| entry.id == id);
     plan_from(mcp_servers, &find, workspace, |entry| {
-        resolve(entry, root, secrets)
+        if config.mcp_enabled {
+            resolve(entry, root, secrets)
+        } else {
+            Err((SkipReason::Disabled, None))
+        }
     })
 }
 
@@ -344,6 +348,62 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn disabling_mcp_changes_forwarding_approval_without_resolving_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let server = stdio("Server", None, BTreeMap::new());
+        let agent = IntegrationDefinition {
+            id: Uuid::new_v4(),
+            name: "Agent".into(),
+            enabled: true,
+            connection: ConnectionConfig::Acp {
+                process: ProcessConfig {
+                    command: "sh".into(),
+                    args: vec![],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+                mcp_servers: vec![server.id],
+            },
+        };
+        let mut config = IntegrationConfig {
+            entries: vec![server],
+            ..Default::default()
+        };
+        let secrets: Arc<dyn SecretStore> = Arc::new(Secrets::default());
+        let on = plan(
+            &config,
+            &agent,
+            &WorkspaceIntegrationSettings::default(),
+            root.path(),
+            &secrets,
+        );
+        assert_eq!(on.servers.len(), 1);
+        config.mcp_enabled = false;
+        // This missing secret must not be consulted while MCP is switched off.
+        if let ConnectionConfig::Mcp {
+            transport: McpTransport::Stdio { process },
+        } = &mut config.entries[0].connection
+        {
+            process.env.insert(
+                "TOKEN".into(),
+                ConfigValue::Secret {
+                    name: "missing".into(),
+                },
+            );
+        }
+        let off = plan(
+            &config,
+            &agent,
+            &WorkspaceIntegrationSettings::default(),
+            root.path(),
+            &secrets,
+        );
+        assert!(off.servers.is_empty());
+        assert_eq!(off.view.skipped[0].reason, SkipReason::Disabled);
+        assert_ne!(on.fingerprint, off.fingerprint);
     }
 
     #[test]

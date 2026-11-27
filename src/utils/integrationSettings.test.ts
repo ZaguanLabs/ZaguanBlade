@@ -5,7 +5,7 @@ import type { IntegrationConfig } from '../types/integrations';
 
 function fixture(): IntegrationConfig {
     return { schema_version: 1, entries: [
-        { id: 'mcp-id', name: 'Atlas Scout', enabled: false, connection: { protocol: 'mcp', transport: { type: 'stdio', process: newIntegrationProcess('atlas-scout', ['mcp']) } } },
+        { id: 'mcp-id', name: 'Bit Lantern', enabled: false, connection: { protocol: 'mcp', transport: { type: 'stdio', process: newIntegrationProcess('bitlantern', ['mcp']) } } },
         { id: 'acp-id', name: 'Agent', enabled: false, connection: { protocol: 'acp', process: newIntegrationProcess('agent'), mcp_servers: ['mcp-id'] } },
     ] };
 }
@@ -16,7 +16,7 @@ describe('integration configuration edits', () => {
         const next = replaceIntegration(original, { ...original.entries[0], name: 'Renamed' });
         assert.equal(next.entries[0].id, 'mcp-id');
         assert.deepEqual(next.entries[1], original.entries[1]);
-        assert.equal(original.entries[0].name, 'Atlas Scout');
+        assert.equal(original.entries[0].name, 'Bit Lantern');
     });
 
     test('removing an MCP definition clears only its ACP forwarding references', () => {

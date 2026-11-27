@@ -8,7 +8,7 @@ use agent_client_protocol::{
     Error,
 };
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
@@ -39,14 +39,14 @@ const DRAIN: Duration = Duration::from_millis(250);
 /// Updates to the agent view, at most this often per terminal.
 const UPDATE_EVERY: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExitView {
     pub exit_code: Option<u32>,
     pub signal: Option<String>,
 }
 
 /// What the agent view shows of one terminal.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalView {
     pub id: String,
     pub command: String,

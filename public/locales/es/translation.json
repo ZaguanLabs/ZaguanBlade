@@ -399,7 +399,9 @@
         "running": "En ejecución…",
         "exited": "Finalizado con el código {{code}}",
         "signal": "Detenido por {{signal}}",
-        "truncated": "Solo se muestra la salida más reciente."
+        "truncated": "Solo se muestra la salida más reciente.",
+        "omitted": "Se han omitido otras actualizaciones de terminal en este turno guardado ({{count}}).",
+        "runningWhenSaved": "En ejecución al guardar"
       },
       "stopReason": {
         "max_tokens": "El agente se ha detenido porque ha alcanzado su límite de tokens.",
@@ -1126,6 +1128,13 @@
         "insecure": "Este servidor usa HTTP sin cifrar en otro equipo. Cualquiera que tenga acceso a la red intermedia podría leer o modificar las cabeceras, las credenciales, los argumentos de las herramientas y sus resultados. Usa HTTPS salvo que confíes en la red.",
         "authentication": "Autenticación",
         "oauth": "Tu sesión de OAuth para este servidor"
+      },
+      "rollout": {
+        "help": "Estos controles se aplican a todos los espacios de trabajo al guardar. Al desactivar un protocolo, se detienen sus conexiones y llamadas, pero se conservan la configuración, las credenciales y el historial. Los cambios de MCP también cierran las sesiones ACP que comparten los servidores afectados.",
+        "mcp": "Permitir servidores MCP",
+        "acp": "Permitir agentes ACP",
+        "mcpDisabled": "MCP está desactivado. Actívalo y guarda para conectar o probar servidores.",
+        "acpDisabled": "ACP está desactivado. Actívalo y guarda para iniciar o probar un agente."
       }
     },
     "retryLoading": "Volver a cargar los ajustes",

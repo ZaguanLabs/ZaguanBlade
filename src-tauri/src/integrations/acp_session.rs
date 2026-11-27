@@ -564,6 +564,11 @@ pub struct AgentActivity {
     /// Reports beyond the stored limit.
     #[serde(default)]
     pub omitted_tool_calls: usize,
+    /// Latest bounded terminal output, retained after release and history reload.
+    #[serde(default)]
+    pub terminals: Vec<TerminalView>,
+    #[serde(default)]
+    pub omitted_terminals: usize,
     #[serde(default)]
     pub plan: Vec<PlanEntryView>,
     #[serde(default)]
@@ -591,6 +596,9 @@ pub struct TurnRecorder {
     text: String,
     reasoning: String,
     tools: Vec<ToolCallView>,
+    terminals: Vec<TerminalView>,
+    omitted_terminals: usize,
+    last_finished: Option<u64>,
     omitted: usize,
     plan: Vec<PlanEntryView>,
     truncated: bool,
@@ -604,13 +612,22 @@ impl TurnRecorder {
             | AcpEvent::ThoughtChunk { turn, .. }
             | AcpEvent::TextTruncated { turn }
             | AcpEvent::ToolCall { turn, .. }
-            | AcpEvent::Plan { turn, .. } => *turn,
+            | AcpEvent::Plan { turn, .. }
+            | AcpEvent::Terminal { turn, .. } => *turn,
             AcpEvent::TurnEnded { turn, .. } | AcpEvent::TurnFailed { turn, .. } => Some(*turn),
             _ => None,
         }?;
+        // A late background terminal notification cannot resurrect a completed
+        // turn or replace a newer recorder. It remains visible in the live view.
+        if self.last_finished.is_some_and(|finished| turn <= finished)
+            || self.turn.is_some_and(|current| turn < current)
+        {
+            return None;
+        }
         if self.turn != Some(turn) {
             *self = Self {
                 turn: Some(turn),
+                last_finished: self.last_finished,
                 ..Self::default()
             };
         }
@@ -631,6 +648,31 @@ impl TurnRecorder {
                     self.tools.push(call.clone());
                 } else {
                     self.omitted += 1;
+                }
+            }
+            AcpEvent::Terminal { terminal, .. } => {
+                let index = self
+                    .terminals
+                    .iter()
+                    .position(|known| known.id == terminal.id);
+                if index.is_none() && self.terminals.len() >= 16 {
+                    self.omitted_terminals = self.omitted_terminals.saturating_add(1);
+                } else {
+                    let mut terminal = terminal.clone();
+                    // 16 × 64 KiB bounds persisted terminal output per turn.
+                    if terminal.output.len() > 64 * 1024 {
+                        let mut start = terminal.output.len() - 64 * 1024;
+                        while !terminal.output.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        terminal.output = terminal.output[start..].to_owned();
+                        terminal.truncated = true;
+                    }
+                    if let Some(index) = index {
+                        self.terminals[index] = terminal;
+                    } else {
+                        self.terminals.push(terminal);
+                    }
                 }
             }
             AcpEvent::Plan { entries, .. } => self.plan = entries.clone(),
@@ -658,6 +700,7 @@ impl TurnRecorder {
         error: Option<RuntimeError>,
     ) -> FinishedTurn {
         let recorded = std::mem::take(self);
+        self.last_finished = recorded.turn.or(recorded.last_finished);
         FinishedTurn {
             turn: recorded.turn.unwrap_or_default(),
             text: recorded.text,
@@ -666,6 +709,8 @@ impl TurnRecorder {
                 agent_name: agent_name.to_owned(),
                 tool_calls: recorded.tools,
                 omitted_tool_calls: recorded.omitted,
+                terminals: recorded.terminals,
+                omitted_terminals: recorded.omitted_terminals,
                 plan: recorded.plan,
                 stop_reason,
                 error: error.and_then(|error| {
@@ -3780,6 +3825,59 @@ mod recorder_tests {
             status,
             ..ToolCallView::empty(id.into())
         }
+    }
+
+    #[test]
+    fn terminal_snapshots_are_bounded_and_late_events_cannot_replace_a_turn() {
+        let mut recorder = TurnRecorder::default();
+        let terminal = |id: usize, output: String| AcpEvent::Terminal {
+            turn: Some(1),
+            terminal: TerminalView {
+                id: id.to_string(),
+                command: "printf".into(),
+                cwd: "/w".into(),
+                output,
+                truncated: false,
+                exit: None,
+                released: true,
+            },
+        };
+        for id in 0..17 {
+            recorder.observe(&terminal(id, "initial".into()), "Agent");
+        }
+        recorder.observe(&terminal(0, "é".repeat(40_000)), "Agent");
+        let done = recorder
+            .observe(
+                &AcpEvent::TurnEnded {
+                    turn: 1,
+                    stop_reason: StopReason::EndTurn,
+                },
+                "Agent",
+            )
+            .unwrap();
+        assert_eq!(done.activity.terminals.len(), 16);
+        assert_eq!(done.activity.omitted_terminals, 1);
+        assert_eq!(done.activity.terminals[0].output, "é".repeat(32_768));
+        assert!(done.activity.terminals[0].truncated && done.activity.terminals[0].released);
+        recorder.observe(&terminal(0, "late".into()), "Agent");
+        assert!(recorder.abandon("Agent").is_none());
+        recorder.observe(
+            &AcpEvent::MessageChunk {
+                turn: Some(2),
+                content: ContentView::Text {
+                    text: "next".into(),
+                },
+            },
+            "Agent",
+        );
+        recorder.observe(&terminal(0, "late again".into()), "Agent");
+        let next = recorder.abandon("Agent").unwrap();
+        assert_eq!(next.turn, 2);
+        assert_eq!(next.text, "next");
+        assert!(next.activity.terminals.is_empty());
+        let old: AgentActivity = serde_json::from_str(r#"{"agent_name":"Agent"}"#).unwrap();
+        assert!(old.terminals.is_empty());
+        assert_eq!(old.omitted_terminals, 0);
     }
 
     #[test]

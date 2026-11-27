@@ -1113,6 +1113,8 @@ mod tests {
             agent_name: "Agent".into(),
             tool_calls: Vec::new(),
             omitted_tool_calls: 0,
+            terminals: Vec::new(),
+            omitted_terminals: 0,
             plan: Vec::new(),
             stop_reason: None,
             error: Some("cancelled".into()),

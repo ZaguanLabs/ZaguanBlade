@@ -9,6 +9,7 @@ import { useAcpLaunch } from '../hooks/useAcpLaunch';
 /** Enabled ACP agents from the saved configuration. Workspace policy is
  * enforced again by the backend when the launch is prepared. */
 export function enabledAgents(snapshot: IntegrationConfigSnapshot): IntegrationDefinition[] {
+    if (snapshot.config.acp_enabled === false) return [];
     return snapshot.config.entries.filter(entry => entry.enabled && entry.connection.protocol === 'acp');
 }
 
@@ -53,7 +54,7 @@ export function AcpAgentMenu({ workspaceRoot, onStarted }: { workspaceRoot?: str
             {agents.map(entry => <button key={entry.id} type="button" role="menuitem" onClick={() => prepare(entry)}
                 className="block w-full truncate rounded px-2 py-1.5 text-left text-(--fg-primary) hover:bg-(--bg-surface-hover)">{entry.name}</button>)}
             {snapshot && !agents.length ? <div className="space-y-2 p-2 text-(--fg-secondary)">
-                <p>{t('chat.agent.none')}</p>
+                <p>{t(snapshot.config.acp_enabled === false ? 'settings.integrations.rollout.acpDisabled' : 'chat.agent.none')}</p>
                 <button type="button" className="text-(--accent-mention) hover:underline" onClick={() => {
                     setOpen(false);
                     document.dispatchEvent(new CustomEvent('open-settings', { detail: { section: 'integrations' } }));

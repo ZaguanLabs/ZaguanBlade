@@ -35,8 +35,8 @@ for (const [language, translation] of Object.entries({ en, es })) {
         assert.ok(insecure.includes(translation.settings.integrations.review.insecure));
         assert.ok(insecure.includes(translation.settings.integrations.review.noHeaders));
         assert.ok(insecure.includes(translation.settings.integrations.test.reviewHelpHttp));
-        const process = render({ ticket_id: 'ticket', kind: 'process', executable: '/usr/bin/atlas-scout', cwd: '/workspace', args: ['mcp'] }, 'test');
-        assert.ok(process.includes('/usr/bin/atlas-scout'));
+        const process = render({ ticket_id: 'ticket', kind: 'process', executable: '/usr/bin/bitlantern', cwd: '/workspace', args: ['mcp'] }, 'test');
+        assert.ok(process.includes('/usr/bin/bitlantern'));
         assert.ok(process.includes(translation.settings.integrations.test.reviewHelp));
         for (const html of [secure, insecure, process]) assert.ok(!html.includes('settings.integrations.'));
     });

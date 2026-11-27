@@ -399,7 +399,9 @@
         "running": "Running…",
         "exited": "Exited with code {{code}}",
         "signal": "Stopped by {{signal}}",
-        "truncated": "Showing only the latest output."
+        "truncated": "Showing only the latest output.",
+        "omitted": "Additional terminal updates were omitted from this saved turn ({{count}}).",
+        "runningWhenSaved": "Running when saved"
       },
       "stopReason": {
         "max_tokens": "The agent stopped because it reached its token limit.",
@@ -1126,6 +1128,13 @@
         "insecure": "This server uses unencrypted HTTP on another computer. Anyone on the network path can read or change headers, credentials, tool arguments and results. Use HTTPS unless you trust the network.",
         "authentication": "Authentication",
         "oauth": "Your OAuth sign-in for this server"
+      },
+      "rollout": {
+        "help": "These switches apply to all workspaces when you save. Turning a protocol off stops its connections and calls while keeping settings, credentials and history. MCP changes also end ACP sessions that share the affected servers.",
+        "mcp": "Allow MCP servers",
+        "acp": "Allow ACP agents",
+        "mcpDisabled": "MCP is disabled. Enable it and save to connect or test servers.",
+        "acpDisabled": "ACP is disabled. Enable it and save to start or test an agent."
       }
     },
     "retryLoading": "Reload settings",

@@ -1,6 +1,6 @@
 # Zaguán Blade User Guide
 
-This guide describes Zaguán Blade 0.9.2. Blade is an open source desktop code editor for AI-assisted engineering work. It can run with local AI providers, or connect to the hosted Zaguán Coder Daemon for the full subscription-backed workflow.
+This guide describes Zaguán Blade 1.1.0. Blade is an open source desktop code editor for AI-assisted engineering work. It can run with local AI providers, or connect to the hosted Zaguán Coder Daemon for the full subscription-backed workflow.
 
 ## 1. What Blade Does
 
@@ -22,7 +22,7 @@ You can use either setting independently.
 
 ### Open a Project
 
-Choose **File → Open Project**, or use the open-project action on the welcome screen. Blade restores project state such as open files and prepares its local code-intelligence index in the background.
+Choose **File → Open Project**, or use the open-project action on the welcome screen. Blade restores project state such as open files and prepares its local code-intelligence index in the background when Symbols Index is enabled.
 
 The status bar reports whether code intelligence is checking, indexing, finalizing, ready, partial, or unavailable. You can begin working while indexing continues, although symbol-aware results improve once it is ready.
 
@@ -57,6 +57,10 @@ A Zaguán subscription connects Blade to the hosted Zaguán Coder Daemon:
 The Account page shows the connected account and plan, and links to subscription, device, usage, and credit management. You can reconnect or sign out from the same page. Manual API-key entry remains available for existing keys and local development.
 
 Hosted models appear in the model picker after authentication. Hosted workflows can use stronger models, managed orchestration, richer context handling, and web-backed research where available.
+
+### External Tools and Agents
+
+Use **Settings → MCP / ACP** to add MCP servers such as Bit Lantern, configure ACP agents such as OpenCode or Antigravity (`agy acp`), and disable the built-in Symbols Index independently. See [MCP servers, ACP agents, and Symbols Index](INTEGRATIONS.md) for setup, permissions, supported features and troubleshooting.
 
 ### Choose Conversation Storage
 

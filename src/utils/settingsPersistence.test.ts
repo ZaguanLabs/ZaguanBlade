@@ -113,3 +113,16 @@ test('index overrides survive conversion and unrelated preference changes', () =
     draft.warmupContextPrefetch = false;
     assert.deepEqual(projectSettingsToBackend(draft).integrations, original.integrations);
 });
+
+for (const protocol of ['mcp_enabled', 'acp_enabled'] as const) {
+    test(`${protocol} is disabled before a workspace restriction is removed`, async () => {
+        const previous = payload();
+        const next = payload();
+        next.integrations[protocol] = false;
+        next.project.integrations = { disabled_ids: [] };
+        const { calls, services } = recorder();
+        await saveSettingsChanges(next, previous, '/workspace', 'revision', services);
+        assert.ok(calls.indexOf('save_integration_settings') < calls.indexOf('save_project_settings'));
+        assert.equal(calls.filter(call => call === 'save_integration_settings').length, 1);
+    });
+}

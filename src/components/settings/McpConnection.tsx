@@ -64,6 +64,8 @@ export function McpConnection({ entry, revision, workspacePath, canTest, saveFir
         if (!connectAfterSave.current || !canTest) return;
         connectAfterSave.current = false;
         void prepare();
+        // Runs once the save lands; `prepare` is rebuilt every render and reads that render's state.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [canTest, revision]);
     const start = async () => {
         if (canTest) { void prepare(); return; }

@@ -298,6 +298,7 @@ async fn connect(
     let started = tokio::select! {
         biased;
         _ = workspace_cancel.cancelled() => Err(RuntimeError::WorkspaceChanged),
+        _ = launched.cancel.cancelled() => Err(RuntimeError::Cancelled),
         started = AcpSession::start(
             launched.read,
             launched.write,
@@ -388,12 +389,24 @@ async fn connect(
         recorder,
         forwarding,
         Some(AgentLaunch {
+            documents,
             command: launched.command,
             environment: launched.environment,
             approval: launched.approval,
         }),
     );
+    if let Err(error) = state.integrations.verify_agent_policy(live.clone()).await {
+        live.close();
+        launched.process.shutdown().await;
+        return Err(error);
+    }
+    if launched.cancel.is_cancelled() {
+        live.close();
+        launched.process.shutdown().await;
+        return Err(RuntimeError::Cancelled);
+    }
     let status = live.status();
+    state.integrations.watch_agent_policy(live.clone());
     state
         .integrations
         .agents
@@ -454,7 +467,7 @@ pub fn get_acp_conversation(
         .map(|live| live.status()))
 }
 
-fn active(state: &AppState, conversation_id: &str) -> Result<Arc<LiveAgent>, RuntimeError> {
+async fn active(state: &AppState, conversation_id: &str) -> Result<Arc<LiveAgent>, RuntimeError> {
     let is_active = state
         .conversation
         .lock()
@@ -465,7 +478,12 @@ fn active(state: &AppState, conversation_id: &str) -> Result<Arc<LiveAgent>, Run
     if !is_active {
         return Err(RuntimeError::ConnectionNotReady);
     }
-    state.integrations.agents.bound(conversation_id)
+    let live = state.integrations.agents.bound(conversation_id)?;
+    if let Err(error) = state.integrations.verify_agent_policy(live.clone()).await {
+        live.close();
+        return Err(error);
+    }
+    Ok(live)
 }
 
 /// Sends the user's message to the agent and returns the turn number.
@@ -479,7 +497,7 @@ pub async fn send_acp_prompt(
     images: Option<Vec<ChatImage>>,
 ) -> Result<u64, RuntimeError> {
     local_only(&window)?;
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     let images = images.unwrap_or_default();
     if text.trim().is_empty() || images.len() > MAX_IMAGES {
         return Err(RuntimeError::InvalidArguments);
@@ -559,7 +577,7 @@ pub async fn respond_acp_permission(
     if state.remote_control.is_configured().await && option_id.is_some() {
         return Err(RuntimeError::PermissionDenied);
     }
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     live.session.answer_permission(request_id, option_id).await
 }
 
@@ -573,7 +591,7 @@ pub async fn set_acp_config(
     change: ConfigChange,
 ) -> Result<SessionConfig, RuntimeError> {
     local_only(&window)?;
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     live.session.configure(change).await
 }
 
@@ -587,7 +605,7 @@ pub async fn authenticate_acp_agent(
     method_id: String,
 ) -> Result<AgentStatus, RuntimeError> {
     local_only(&window)?;
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     let session_id = live.session.authenticate(method_id).await?;
     if let Ok(mut current) = live.session_id.lock() {
         *current = Some(session_id.clone());
@@ -620,7 +638,7 @@ pub async fn respond_acp_elicitation(
     if state.remote_control.is_configured().await && answer == ElicitationAnswer::Accept {
         return Err(RuntimeError::PermissionDenied);
     }
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     live.session
         .answer_elicitation(request_id, answer, content, move |url| {
             app.opener()
@@ -679,7 +697,7 @@ pub async fn sign_in_acp_agent_in_terminal(
     {
         return Err(RuntimeError::InvalidArguments);
     }
-    let live = active(&state, &conversation_id)?;
+    let live = active(&state, &conversation_id).await?;
     if live.status().ready {
         return Err(RuntimeError::Busy);
     }
@@ -731,7 +749,7 @@ pub async fn sign_in_acp_agent_in_terminal(
     if !signed_in {
         return Err(RuntimeError::AuthorizationFailed);
     }
-    if active(&state, &conversation_id)?.id != live.id {
+    if active(&state, &conversation_id).await?.id != live.id {
         return Err(RuntimeError::ConnectionNotReady);
     }
     let launched = state

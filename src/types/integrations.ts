@@ -29,6 +29,8 @@ export interface IntegrationDefinition {
 }
 
 export interface IntegrationConfig {
+    mcp_enabled?: boolean;
+    acp_enabled?: boolean;
     symbols_index_enabled?: boolean;
     schema_version: 1;
     entries: IntegrationDefinition[];

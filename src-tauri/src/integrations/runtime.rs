@@ -178,6 +178,14 @@ impl IntegrationRuntime {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(RuntimeError::Cancelled);
         }
+        if !IntegrationStore::new(self.directory.clone())
+            .load()
+            .map_err(|_| RuntimeError::PolicyUnavailable)?
+            .config
+            .mcp_enabled
+        {
+            return Err(RuntimeError::IntegrationDisabled);
+        }
         let (url, settings) = self.oauth_target(integration, Some(&revision))?;
         let cancel = CancellationToken::new();
         let attempt = Uuid::new_v4();
@@ -259,6 +267,9 @@ impl IntegrationRuntime {
             .iter()
             .find(|entry| entry.id == integration)
             .ok_or(RuntimeError::ConfigChanged)?;
+        if !snapshot.config.protocol_enabled(&entry.connection) {
+            return Err(RuntimeError::IntegrationDisabled);
+        }
         Ok((
             PreparedTransport::resolve(
                 &entry.connection,
@@ -421,6 +432,8 @@ impl IntegrationRuntime {
                 name: definition.name,
                 workspace: approval.workspace.clone(),
                 workspace_cancel: workspace_cancel.clone(),
+                cancel: cancel.clone(),
+                _startup: _running,
                 process,
                 read: Box::new(read),
                 write: Box::new(write),
@@ -576,10 +589,107 @@ impl IntegrationRuntime {
             }
         }
         self.connections.invalidate_secret(integration);
+        if let Some(live) = self.agents.current() {
+            if live.integration == integration
+                || live
+                    .forwarding
+                    .shared
+                    .iter()
+                    .any(|server| server.id == integration)
+            {
+                live.close();
+            }
+        }
     }
 
     pub fn reconcile_connections(&self) {
         self.connections.reconcile(&self.directory);
+        if let Some(live) = self.agents.current() {
+            if self.check_agent_policy(&live).is_err() {
+                live.close();
+            }
+        }
+        // Tests, pending approvals and OAuth flows are also revoked when their
+        // protocol is disabled. Revoking a ticket cannot start anything.
+        let config = IntegrationStore::new(self.directory.clone())
+            .load()
+            .ok()
+            .map(|saved| saved.config);
+        let allowed = |id: &Uuid| {
+            config.as_ref().is_some_and(|config| {
+                config
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == *id && config.protocol_enabled(&entry.connection))
+            })
+        };
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.pending.retain(|_, ticket| {
+                if allowed(&ticket.integration) {
+                    true
+                } else {
+                    ticket.cancel.cancel();
+                    false
+                }
+            });
+            for (id, cancel) in requests.running.values() {
+                if !allowed(id) {
+                    cancel.cancel();
+                }
+            }
+        }
+        if config.as_ref().is_none_or(|config| !config.mcp_enabled) {
+            self.cancel_sign_in();
+        }
+    }
+
+    pub(crate) fn check_agent_policy(
+        &self,
+        live: &super::agent_sessions::LiveAgent,
+    ) -> Result<(), RuntimeError> {
+        let Some(launch) = &live.launch else {
+            return Ok(());
+        };
+        let documents = &launch.documents;
+        agent_policy(&self.directory, documents, live.integration)?;
+        let saved = IntegrationStore::new(self.directory.clone())
+            .load()
+            .map_err(|_| RuntimeError::PolicyUnavailable)?;
+        let (prepared, _) = self.resolve(live.integration, &saved.revision, documents)?;
+        let forwarding = self.forwarding(live.integration, &saved.revision, documents)?;
+        if agent_fingerprint(&prepared, &forwarding) != launch.approval.fingerprint {
+            return Err(RuntimeError::ConfigChanged);
+        }
+        Ok(())
+    }
+
+    /// Filesystem and keyring checks must not block a UI or protocol task.
+    pub(crate) async fn verify_agent_policy(
+        self: &Arc<Self>,
+        live: Arc<super::agent_sessions::LiveAgent>,
+    ) -> Result<(), RuntimeError> {
+        let runtime = self.clone();
+        let checked = tokio::task::spawn_blocking(move || runtime.check_agent_policy(&live));
+        tokio::time::timeout(PROBE_TIMEOUT, checked)
+            .await
+            .map_err(|_| RuntimeError::TimedOut)?
+            .map_err(|_| RuntimeError::PolicyUnavailable)?
+    }
+
+    pub(crate) fn watch_agent_policy(
+        self: &Arc<Self>,
+        live: Arc<super::agent_sessions::LiveAgent>,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! { _ = live.session.finished() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+                if runtime.verify_agent_policy(live.clone()).await.is_err() {
+                    live.close();
+                    break;
+                }
+            }
+        });
     }
 
     pub fn cancel(&self, ticket_id: Uuid) {
@@ -892,6 +1002,9 @@ pub struct LaunchedAgent {
     pub name: String,
     pub workspace: WorkspaceIdentity,
     pub workspace_cancel: CancellationToken,
+    /// Retain revocation through the ACP handshake and conversation binding.
+    pub cancel: CancellationToken,
+    pub(crate) _startup: RunningRequest,
     pub process: SupervisedProcess,
     pub read: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     pub write: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
@@ -940,7 +1053,7 @@ fn agent_policy(
     Ok(entry)
 }
 
-struct RunningRequest {
+pub(crate) struct RunningRequest {
     runtime: Arc<IntegrationRuntime>,
     id: Uuid,
 }
@@ -1023,6 +1136,142 @@ mod tests {
                 .prepare(self.id, self.revision.clone(), &self.documents)
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn protocol_rollback_revokes_probes_and_prepared_approvals() {
+        let fixture = Fixture::new();
+        let review = fixture.prepare();
+        let store = IntegrationStore::new(fixture.runtime.directory.clone());
+        let mut saved = store.load().unwrap();
+        saved.config.acp_enabled = false;
+        let saved = store.save(&saved.revision, saved.config).unwrap();
+        fixture.runtime.reconcile_connections();
+        assert!(fixture.runtime.requests.lock().unwrap().pending.is_empty());
+        assert_eq!(
+            fixture
+                .runtime
+                .prepare(fixture.id, saved.revision, &fixture.documents)
+                .err(),
+            Some(RuntimeError::IntegrationDisabled)
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .run(review.ticket_id, fixture.documents.clone())
+                .await
+                .err(),
+            Some(RuntimeError::ApprovalExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_acp_revokes_a_process_still_starting_its_session() {
+        let fixture = Fixture::new();
+        let store = IntegrationStore::new(fixture.runtime.directory.clone());
+        let mut saved = store.load().unwrap();
+        saved.config.entries[0].enabled = true;
+        let saved = store.save(&saved.revision, saved.config).unwrap();
+        let review = fixture
+            .runtime
+            .prepare_agent(fixture.id, saved.revision, &fixture.documents)
+            .unwrap();
+        let launched = fixture
+            .runtime
+            .launch_agent(review.ticket_id, fixture.documents.clone())
+            .await
+            .unwrap();
+        assert!(!launched.cancel.is_cancelled());
+        assert_eq!(fixture.runtime.requests.lock().unwrap().running.len(), 1);
+        let mut saved = store.load().unwrap();
+        saved.config.acp_enabled = false;
+        store.save(&saved.revision, saved.config).unwrap();
+        fixture.runtime.reconcile_connections();
+        assert!(
+            launched.cancel.is_cancelled(),
+            "revocation survives process spawn until the session is installed"
+        );
+        launched.process.shutdown().await;
+        drop(launched._startup);
+        assert!(fixture.runtime.requests.lock().unwrap().running.is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_agent_policy_tracks_only_its_approved_launch_and_workspace() {
+        use crate::integrations::{
+            acp_session::tests::ready,
+            agent_sessions::{AgentLaunch, LiveAgent},
+        };
+        let fixture = Fixture::new();
+        let store = IntegrationStore::new(fixture.runtime.directory.clone());
+        let mut saved = store.load().unwrap();
+        saved.config.entries[0].enabled = true;
+        let saved = store.save(&saved.revision, saved.config).unwrap();
+        let review = fixture
+            .runtime
+            .prepare_agent(fixture.id, saved.revision, &fixture.documents)
+            .unwrap();
+        let launched = fixture
+            .runtime
+            .launch_agent(review.ticket_id, fixture.documents.clone())
+            .await
+            .unwrap();
+        let (_wire, session, _events) = ready().await;
+        let live = LiveAgent::new(
+            "c1".into(),
+            fixture.id,
+            "Agent".into(),
+            session,
+            Some("s1".into()),
+            Arc::default(),
+            launched.forwarding.view,
+            Some(AgentLaunch {
+                documents: fixture.documents.clone(),
+                command: launched.command,
+                environment: launched.environment,
+                approval: launched.approval,
+            }),
+        );
+        fixture
+            .runtime
+            .agents
+            .install(live.clone(), launched.process, launched.workspace_cancel);
+        assert_eq!(fixture.runtime.check_agent_policy(&live), Ok(()));
+        let mut saved = store.load().unwrap();
+        saved.config.symbols_index_enabled = false;
+        store.save(&saved.revision, saved.config).unwrap();
+        assert_eq!(
+            fixture.runtime.check_agent_policy(&live),
+            Ok(()),
+            "unrelated preferences preserve the session"
+        );
+        fixture
+            .secrets
+            .0
+            .lock()
+            .unwrap()
+            .insert((fixture.id, "key".into()), "changed".into());
+        assert_eq!(
+            fixture.runtime.check_agent_policy(&live),
+            Err(RuntimeError::ConfigChanged)
+        );
+        fixture
+            .secrets
+            .0
+            .lock()
+            .unwrap()
+            .insert((fixture.id, "key".into()), "fixture-secret".into());
+        let mut saved = store.load().unwrap();
+        saved.config.acp_enabled = false;
+        store.save(&saved.revision, saved.config).unwrap();
+        assert_eq!(
+            fixture.runtime.check_agent_policy(&live),
+            Err(RuntimeError::IntegrationDisabled)
+        );
+        fixture.runtime.watch_agent_policy(live.clone());
+        tokio::time::timeout(Duration::from_secs(5), live.session.finished())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1186,6 +1435,7 @@ mod tests {
         assert_eq!(launched.command.args, ["-c", "sleep 60"]);
         let approval = launched.approval.clone();
         launched.process.shutdown().await;
+        drop(launched._startup);
         assert_eq!(
             fixture
                 .runtime
@@ -1202,6 +1452,7 @@ mod tests {
             .unwrap();
         assert_eq!(again.integration, fixture.id);
         again.process.shutdown().await;
+        drop(again._startup);
         let mut snapshot = store.load().unwrap();
         if let ConnectionConfig::Acp { process, .. } = &mut snapshot.config.entries[0].connection {
             process.args = vec!["-c".into(), "sleep 30".into()];

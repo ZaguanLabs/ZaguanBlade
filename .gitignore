@@ -86,3 +86,6 @@ temp_next/
 
 # Atlas Scout local data
 .atlas/
+
+# Bit Lantern local data
+.bitlantern/

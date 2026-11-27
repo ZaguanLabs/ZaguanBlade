@@ -683,13 +683,15 @@ pub(super) fn read_entry_policy(
     let entry = snapshot
         .config
         .entries
-        .into_iter()
+        .iter()
         .find(|entry| entry.id == integration)
         .ok_or(RuntimeError::ConfigChanged)?;
-    if !read_workspace_settings(documents)?.allows(&entry) {
+    if !snapshot.config.protocol_enabled(&entry.connection)
+        || !read_workspace_settings(documents)?.allows(entry)
+    {
         return Err(RuntimeError::IntegrationDisabled);
     }
-    Ok(entry)
+    Ok(entry.clone())
 }
 /// The workspace's integration overrides. A missing settings file has none.
 pub(super) fn read_workspace_settings(
@@ -1500,6 +1502,39 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn mcp_rollback_stops_live_connections_and_refuses_tests_and_reconnects() {
+        let mut fixture = Fixture::new("normal");
+        fixture.connect().await;
+        fixture.phase(ConnectionPhase::Connected).await;
+        fixture.configure(|config| config.mcp_enabled = false);
+        fixture.runtime.reconcile_connections();
+        assert_eq!(
+            fixture.phase(ConnectionPhase::Failed).await.error,
+            Some(RuntimeError::IntegrationDisabled)
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .prepare(fixture.id, fixture.revision.clone(), &fixture.documents)
+                .err(),
+            Some(RuntimeError::IntegrationDisabled)
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .prepare_connection(fixture.id, fixture.revision.clone(), &fixture.documents)
+                .err(),
+            Some(RuntimeError::IntegrationDisabled)
+        );
+        fixture.configure(|config| config.mcp_enabled = true);
+        assert!(fixture
+            .runtime
+            .prepare_connection(fixture.id, fixture.revision.clone(), &fixture.documents)
+            .is_ok());
+        fixture.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn policy_fails_closed_and_unrelated_index_preference_does_not_disconnect() {
         let mut fixture = Fixture::new("normal");
         fixture.configure(|config| config.entries[0].enabled = false);
@@ -1669,16 +1704,16 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    #[ignore = "requires ZBLADE_ATLAS_SCOUT_BINARY pointing to an installed Atlas Scout"]
-    async fn atlas_scout_live_workspace_smoke() {
-        let executable = std::env::var("ZBLADE_ATLAS_SCOUT_BINARY")
-            .expect("explicit Atlas Scout executable required");
+    #[ignore = "requires ZBLADE_BIT_LANTERN_BINARY pointing to an installed Bit Lantern"]
+    async fn bit_lantern_live_workspace_smoke() {
+        let executable = std::env::var("ZBLADE_BIT_LANTERN_BINARY")
+            .expect("explicit Bit Lantern executable required");
         let mut fixture = Fixture::new("normal");
         let root = fixture.root.path().to_string_lossy().to_string();
         let cache = fixture
             .root
             .path()
-            .join("scout-cache")
+            .join("bitlantern-cache")
             .to_string_lossy()
             .to_string();
         fixture.configure(|config| {
@@ -1751,11 +1786,19 @@ for line in sys.stdin:
             false,
         )
         .unwrap();
+        let native_name = turn
+            .cloud_tools()
+            .into_iter()
+            .find(|entry| entry["tool_name"] == "symbol_search")
+            .expect("Bit Lantern search is advertised with provenance")["alias"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(turn
             .schemas()
             .iter()
-            .any(|schema| schema["function"]["name"] == tool.alias));
-        let call: crate::protocol::ToolCall = serde_json::from_value(json!({"id":"native-atlas","type":"function","function":{"name":tool.alias,"arguments":"{\"query\":\"mode\"}"}})).unwrap();
+            .any(|schema| schema["function"]["name"] == native_name));
+        let call: crate::protocol::ToolCall = serde_json::from_value(json!({"id":"native-bit-lantern","type":"function","function":{"name":native_name,"arguments":"{\"query\":\"mode\"}"}})).unwrap();
         let task = tokio::spawn({
             let turn = turn.clone();
             async move { turn.execute(&call).await }

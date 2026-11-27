@@ -38,8 +38,18 @@ pub struct IntegrationConfig {
     pub schema_version: u32,
     #[serde(default = "default_index_enabled")]
     pub symbols_index_enabled: bool,
+    /// Machine-wide rollback switches, independent of saved entry enablement.
+    /// Omitted true values keep existing configuration compatible.
+    #[serde(default = "default_index_enabled", skip_serializing_if = "is_enabled")]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_index_enabled", skip_serializing_if = "is_enabled")]
+    pub acp_enabled: bool,
     #[serde(default)]
     pub entries: Vec<IntegrationDefinition>,
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
 }
 
 fn default_index_enabled() -> bool {
@@ -55,6 +65,8 @@ impl Default for IntegrationConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             symbols_index_enabled: true,
+            mcp_enabled: true,
+            acp_enabled: true,
             entries: Vec::new(),
         }
     }
@@ -226,6 +238,13 @@ impl ProcessConfig {
 }
 
 impl IntegrationConfig {
+    pub fn protocol_enabled(&self, connection: &ConnectionConfig) -> bool {
+        match connection {
+            ConnectionConfig::Mcp { .. } => self.mcp_enabled,
+            ConnectionConfig::Acp { .. } => self.acp_enabled,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedVersion);
@@ -331,9 +350,9 @@ mod tests {
     use serde_json::json;
 
     pub(crate) fn fixture() -> IntegrationConfig {
-        serde_json::from_value(json!({"entries":[{"id":Uuid::new_v4(),"name":"Atlas Scout",
+        serde_json::from_value(json!({"entries":[{"id":Uuid::new_v4(),"name":"Bit Lantern",
             "connection":{"protocol":"mcp","transport":{"type":"stdio","process":{
-                "command":"atlas-scout","args":["mcp"]}}}}]}))
+                "command":"bitlantern","args":["mcp"]}}}}]}))
         .unwrap()
     }
 
@@ -341,10 +360,25 @@ mod tests {
     fn old_or_empty_configuration_defaults_to_no_automatic_launch() {
         let empty: IntegrationConfig = serde_json::from_str("{}").unwrap();
         assert!(empty.entries.is_empty());
+        assert!(empty.mcp_enabled && empty.acp_enabled);
         let config = fixture();
         assert!(!config.entries[0].enabled);
         assert!(config.validate().is_ok());
         assert!(config == serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn protocol_switches_round_trip_without_changing_entry_enablement() {
+        let mut config = fixture();
+        config.entries[0].enabled = true;
+        config.mcp_enabled = false;
+        assert!(!config.protocol_enabled(&config.entries[0].connection));
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(encoded["mcp_enabled"], false);
+        assert!(encoded.get("acp_enabled").is_none());
+        let decoded: IntegrationConfig = serde_json::from_value(encoded).unwrap();
+        assert!(!decoded.mcp_enabled && decoded.acp_enabled);
+        assert!(decoded.entries[0].enabled);
     }
 
     #[test]

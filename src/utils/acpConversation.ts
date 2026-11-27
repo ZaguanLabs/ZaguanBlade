@@ -25,6 +25,8 @@ export interface AgentTurn {
     stored?: boolean;
     /** Tool reports the transcript did not keep. */
     omittedTools?: number;
+    storedTerminals?: Record<string, AcpTerminal>;
+    omittedTerminals?: number;
 }
 
 interface StoredMessage {
@@ -42,6 +44,9 @@ function storedReply(message: StoredMessage): Partial<AgentTurn> {
         thoughts: message.reasoning ?? '',
         tools: activity?.tool_calls ?? [],
         omittedTools: activity?.omitted_tool_calls ?? 0,
+        terminals: activity?.terminals?.map(terminal => terminal.id) ?? [],
+        storedTerminals: Object.fromEntries((activity?.terminals ?? []).map(terminal => [terminal.id, terminal])),
+        omittedTerminals: activity?.omitted_terminals ?? 0,
         plan: activity?.plan ?? [],
         state: activity?.error ? 'failed' : 'ended',
         stopReason: activity?.stop_reason ?? null,

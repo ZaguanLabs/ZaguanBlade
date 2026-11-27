@@ -39,6 +39,7 @@ pub struct LiveAgent {
 }
 
 pub struct AgentLaunch {
+    pub documents: Arc<crate::document_service::DocumentService>,
     pub command: AgentCommand,
     pub environment: Vec<(OsString, OsString)>,
     pub approval: AgentApproval,

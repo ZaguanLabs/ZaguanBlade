@@ -44,10 +44,12 @@ export async function saveSettingsChanges(
         }
     };
     // Persist a disabling global default before clearing a workspace override,
-    // so the intermediate effective policy cannot start an unwanted index.
-    if (next.integrations.symbols_index_enabled === false) await saveIntegrations();
+    // so the intermediate policy cannot enable an unwanted index or integration.
+    const disableFirst = next.integrations.symbols_index_enabled === false
+        || next.integrations.mcp_enabled === false || next.integrations.acp_enabled === false;
+    if (disableFirst) await saveIntegrations();
     if (projectChanged) await services.invoke('save_project_settings', { projectPath: workspacePath, settings: next.project });
-    if (next.integrations.symbols_index_enabled !== false) await saveIntegrations();
+    if (!disableFirst) await saveIntegrations();
 
     if (next.remote.theme !== previous.remote.theme) await services.emit('theme-changed');
     if (next.remote.language !== previous.remote.language) await services.changeLanguage(next.remote.language);

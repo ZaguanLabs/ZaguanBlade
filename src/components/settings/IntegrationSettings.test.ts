@@ -15,13 +15,13 @@ for (const [language, translation] of Object.entries({ en, es })) {
         const i18n = createInstance();
         await i18n.init({ lng: language, resources: { [language]: { translation } }, interpolation: { escapeValue: false } });
         const config: IntegrationConfig = { schema_version: 1, entries: [
-            { id: 'server', name: 'Atlas Scout', enabled: false, connection: { protocol: 'mcp', transport: { type: 'stdio', process: newIntegrationProcess('atlas-scout', ['mcp', 'path with spaces']) } } },
+            { id: 'server', name: 'Bit Lantern', enabled: false, connection: { protocol: 'mcp', transport: { type: 'stdio', process: newIntegrationProcess('bitlantern', ['mcp', 'path with spaces']) } } },
             { id: 'agent', name: 'Agent', enabled: false, connection: { protocol: 'acp', process: { ...newIntegrationProcess('agent'), env: { API_KEY: { kind: 'secret', name: 'provider-key' } } }, mcp_servers: ['server'] } },
         ] };
         const html = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(IntegrationSettings, { config, onChange: () => {} })));
         assert.ok(html.includes(translation.settings.integrations.notConnected));
         assert.ok(html.includes(translation.settings.integrations.description));
-        assert.ok(html.includes('value="atlas-scout"'));
+        assert.ok(html.includes('value="bitlantern"'));
         assert.ok(html.includes('value="path with spaces"'));
         assert.ok(html.includes(`aria-label="${i18n.t('settings.integrations.argumentNumber', { number: 1 })}"`));
         assert.ok(html.includes('type="checkbox" checked=""'));
@@ -32,5 +32,13 @@ for (const [language, translation] of Object.entries({ en, es })) {
         assert.ok(html.includes(translation.settings.integrations.index.title));
         assert.ok(html.includes(translation.settings.integrations.index.globalDefault));
         assert.ok(!html.includes('settings.integrations.'));
+        const off = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(IntegrationSettings, {
+            config: { ...config, mcp_enabled: false, acp_enabled: false }, onChange: () => {}, canTest: true, revision: 'r', workspacePath: '/w',
+        })));
+        assert.ok(off.includes(translation.settings.integrations.rollout.mcpDisabled));
+        assert.ok(off.includes(translation.settings.integrations.rollout.acpDisabled));
+        assert.ok(off.includes('value="bitlantern"'), 'switching off preserves editable definitions');
+        assert.ok(/<button[^>]*disabled=""[^>]*>/.test(off));
+
     });
 }

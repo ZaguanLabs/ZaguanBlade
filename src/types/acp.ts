@@ -137,6 +137,8 @@ export interface AcpAgentActivity {
     tool_calls?: AcpToolCall[];
     /** Reports beyond the stored limit. */
     omitted_tool_calls?: number;
+    terminals?: AcpTerminal[];
+    omitted_terminals?: number;
     plan?: AcpPlanEntry[];
     stop_reason?: AcpStopReason | null;
     /** A runtime error code when the turn did not end normally. */

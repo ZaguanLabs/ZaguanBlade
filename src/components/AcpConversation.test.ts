@@ -154,13 +154,16 @@ for (const [language, translation] of Object.entries({ en, es })) {
         await i18n.init({ lng: language, resources: { [language]: { translation } }, interpolation: { escapeValue: false } });
         const turns = storedTurns([
             { role: 'User', content: 'Look at this', images: [{ data: 'AAAA', mime_type: 'image/png', name: 'shot.png' }] },
-            { role: 'Assistant', content: 'Done', agent_activity: { agent_name: 'Fixture Agent', omitted_tool_calls: 2, tool_calls: [{
+            { role: 'Assistant', content: 'Done', agent_activity: { agent_name: 'Fixture Agent', omitted_tool_calls: 2, terminals: [{ id: 'saved-terminal', command: 'printf saved', cwd: '/w', output: 'saved output', truncated: false, exit: null, released: false }], omitted_terminals: 1, tool_calls: [{
                 id: 'c', title: 'Read main.rs', kind: 'read', status: 'completed', truncated: false, locations: [], content: [] }] } },
         ]);
         const stored = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(AcpStoredTranscript, {
             turns, hasOlder: true, loadingOlder: false, onLoadOlder: noop, onOpenFile: noop,
         })));
         assert.ok(stored.includes('Read main.rs') && stored.includes('Done'));
+        assert.ok(stored.includes('saved output') && stored.includes('$ printf saved'));
+        assert.ok(stored.includes(escape(strings.terminal.runningWhenSaved)));
+        assert.ok(stored.includes(escape(strings.terminal.omitted.replace('{{count}}', '1'))));
         assert.ok(stored.includes('src="data:image/png;base64,AAAA" alt="shot.png"'));
         assert.ok(stored.includes(escape(strings.tool.omitted.replace('{{count}}', '2'))));
         assert.ok(stored.includes(escape(translation.chat.loadOlderMessages)));
@@ -206,4 +209,13 @@ test('only enabled ACP agents are offered', () => {
         { id: 'c', name: 'Server', enabled: true, connection: { protocol: 'mcp', transport: { type: 'stdio', process } } },
     ] } });
     assert.deepEqual(agents.map(agent => agent.id), ['a']);
+});
+
+ test('the ACP rollout switch hides enabled agents without deleting them', () => {
+    const snapshot = { revision: 'r', config: { schema_version: 1 as const, acp_enabled: false, entries: [
+        { id: 'a', name: 'Agent', enabled: true, connection: { protocol: 'acp' as const, process: { command: 'agent', args: [], cwd: null, env: {} }, mcp_servers: [] } },
+    ] } };
+    assert.deepEqual(enabledAgents(snapshot), []);
+    snapshot.config.acp_enabled = true;
+    assert.equal(enabledAgents(snapshot).length, 1);
 });

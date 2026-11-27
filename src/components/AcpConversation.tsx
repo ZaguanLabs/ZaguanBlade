@@ -25,11 +25,11 @@ const buttonClass = 'rounded border border-(--border-default) px-3 py-1.5 text-x
 type Terminals = Record<string, AcpTerminal>;
 
 /** A command the agent ran in a terminal Blade owns, with its latest output. */
-function TerminalCard({ terminal }: { terminal: AcpTerminal }) {
+function TerminalCard({ terminal, stored = false }: { terminal: AcpTerminal; stored?: boolean }) {
     const { t } = useTranslation();
     const { exit } = terminal;
     const failed = Boolean(exit && (exit.signal || exit.exit_code !== 0));
-    const status = !exit ? t('chat.agent.terminal.running')
+    const status = !exit ? t(stored ? 'chat.agent.terminal.runningWhenSaved' : 'chat.agent.terminal.running')
         : exit.signal ? t('chat.agent.terminal.signal', { signal: exit.signal })
             : t('chat.agent.terminal.exited', { code: exit.exit_code ?? '?' });
     const output = stripAllAnsi(terminal.output);
@@ -43,7 +43,7 @@ function TerminalCard({ terminal }: { terminal: AcpTerminal }) {
     </div>;
 }
 
-function ToolContent({ item, terminals }: { item: AcpToolContent; terminals: Terminals }) {
+function ToolContent({ item, terminals, stored }: { item: AcpToolContent; terminals: Terminals; stored?: boolean }) {
     const { t } = useTranslation();
     if (item.type === 'diff') return <details className="mt-1">
         <summary className="cursor-pointer break-all">{t('chat.agent.tool.diff', { path: item.path })}</summary>
@@ -52,7 +52,7 @@ function ToolContent({ item, terminals }: { item: AcpToolContent; terminals: Ter
     </details>;
     if (item.type === 'terminal') {
         const terminal = terminals[item.terminal_id];
-        return terminal ? <TerminalCard terminal={terminal} /> : <p className="mt-1">{t('chat.agent.tool.terminal', { id: item.terminal_id })}</p>;
+        return terminal ? <TerminalCard terminal={terminal} stored={stored} /> : <p className="mt-1">{t('chat.agent.tool.terminal', { id: item.terminal_id })}</p>;
     }
     const content = item.content;
     if (content.type === 'text') return <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words">{content.text}</pre>;
@@ -62,7 +62,7 @@ function ToolContent({ item, terminals }: { item: AcpToolContent; terminals: Ter
 }
 
 /** A tool call the agent reported. Display only: Blade never runs it. */
-function ToolCallCard({ call, terminals, onOpenFile }: { call: AcpToolCall; terminals: Terminals; onOpenFile: (path: string) => void }) {
+function ToolCallCard({ call, terminals, stored, onOpenFile }: { call: AcpToolCall; terminals: Terminals; stored?: boolean; onOpenFile: (path: string) => void }) {
     const { t } = useTranslation();
     return <div className="rounded border border-(--border-subtle) px-2 py-1.5">
         <div className="flex items-start justify-between gap-2">
@@ -71,13 +71,14 @@ function ToolCallCard({ call, terminals, onOpenFile }: { call: AcpToolCall; term
         </div>
         {call.locations.map((location, index) => <button key={index} type="button" className="block max-w-full truncate text-left text-(--accent-mention) hover:underline"
             onClick={() => onOpenFile(location.path)}>{location.path}{location.line !== null ? `:${location.line}` : ''}</button>)}
-        {call.content.map((item, index) => <ToolContent key={index} item={item} terminals={terminals} />)}
+        {call.content.map((item, index) => <ToolContent key={index} item={item} terminals={terminals} stored={stored} />)}
         {call.truncated ? <p className="mt-1 text-(--fg-tertiary)">{t('chat.agent.tool.truncated')}</p> : null}
     </div>;
 }
 
-function Turn({ turn, terminals, onOpenFile }: { turn: AgentTurn; terminals: Terminals; onOpenFile: (path: string) => void }) {
+function Turn({ turn, terminals: liveTerminals, onOpenFile }: { turn: AgentTurn; terminals: Terminals; onOpenFile: (path: string) => void }) {
     const { t } = useTranslation();
+    const terminals = turn.stored ? turn.storedTerminals ?? {} : liveTerminals;
     // Terminals a tool call shows are not repeated on their own.
     const shown = new Set(turn.tools.flatMap(call => call.content.flatMap(item => item.type === 'terminal' ? [item.terminal_id] : [])));
     return <div className="space-y-2">
@@ -97,9 +98,10 @@ function Turn({ turn, terminals, onOpenFile }: { turn: AgentTurn; terminals: Ter
                 {turn.plan.map((entry, index) => <li key={index} className={entry.status === 'completed' ? 'line-through text-(--fg-tertiary)' : ''}>{entry.content}</li>)}
             </ol>
         </div> : null}
-        {turn.tools.length ? <div className="space-y-1">{turn.tools.map(call => <ToolCallCard key={call.id} call={call} terminals={terminals} onOpenFile={onOpenFile} />)}</div> : null}
+        {turn.tools.length ? <div className="space-y-1">{turn.tools.map(call => <ToolCallCard key={call.id} call={call} terminals={terminals} stored={turn.stored} onOpenFile={onOpenFile} />)}</div> : null}
         {turn.omittedTools ? <p className="text-(--fg-tertiary)">{t('chat.agent.tool.omitted', { count: turn.omittedTools })}</p> : null}
-        {turn.terminals.filter(id => !shown.has(id) && terminals[id]).map(id => <TerminalCard key={id} terminal={terminals[id]} />)}
+        {turn.omittedTerminals ? <p className="text-(--fg-tertiary)">{t('chat.agent.terminal.omitted', { count: turn.omittedTerminals })}</p> : null}
+        {turn.terminals.filter(id => !shown.has(id) && terminals[id]).map(id => <TerminalCard key={id} terminal={terminals[id]} stored={turn.stored} />)}
         {turn.files.some(file => !file.refused) ? <div>
             <p>{t('chat.agent.files.written')}</p>
             {turn.files.filter(file => !file.refused).map(file => <button key={file.path} type="button"

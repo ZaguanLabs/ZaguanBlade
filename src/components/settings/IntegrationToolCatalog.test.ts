@@ -20,7 +20,7 @@ for (const [language, translation] of Object.entries({ en, es })) {
                 annotations: { readOnlyHint: true },
             } })),
         };
-        const render = (value: McpCatalog) => renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(IntegrationToolCatalog, { catalog: value, serverName: 'Atlas Scout' })));
+        const render = (value: McpCatalog) => renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(IntegrationToolCatalog, { catalog: value, serverName: 'Bit Lantern' })));
         const html = render(catalog);
         assert.ok(html.includes(translation.settings.integrations.catalog.help));
         assert.ok(html.includes(translation.settings.integrations.catalog.search));

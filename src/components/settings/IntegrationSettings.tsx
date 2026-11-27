@@ -148,10 +148,17 @@ export function IntegrationSettings({ config, onChange, workspace, onWorkspaceCh
             <p className="mt-2 text-sm text-(--fg-secondary)">{t('settings.integrations.description')}</p>
             <p className="mt-2 text-xs text-(--fg-tertiary)">{t('settings.integrations.scope')}</p>
         </div>
+        <p className="text-sm text-(--fg-secondary)">{t('settings.integrations.rollout.help')}</p>
         {(['mcp', 'acp'] as const).map(protocol => <div key={protocol} className="space-y-3">
             <h4 className="text-sm font-semibold text-(--fg-primary)">{t(`settings.integrations.${protocol === 'mcp' ? 'servers' : 'agents'}`)}</h4>
+            <label className="flex items-center gap-2 text-sm text-(--fg-secondary)">
+                <input type="checkbox" checked={config[`${protocol}_enabled`] !== false}
+                    onChange={event => onChange({ ...config, [`${protocol}_enabled`]: event.target.checked })} />
+                {t(`settings.integrations.rollout.${protocol}`)}
+            </label>
+            {config[`${protocol}_enabled`] === false ? <p role="status" className="text-sm text-(--fg-secondary)">{t(`settings.integrations.rollout.${protocol}Disabled`)}</p> : null}
             {config.entries.filter(entry => entry.connection.protocol === protocol).map(entry => <DefinitionFields key={entry.id}
-                entry={entry} config={config} testContext={testContext} live={{ status: live.statuses.find(status => status.integration_id === entry.id), phase: live.phase, update: live.update,
+                entry={entry} config={config} testContext={config[`${protocol}_enabled`] === false ? { ...testContext, canTest: false, saveFirst: undefined } : testContext} live={{ status: live.statuses.find(status => status.integration_id === entry.id), phase: live.phase, update: live.update,
                     remembered: live.remembered.includes(entry.id), setRemembered: value => live.setRemembered(entry.id, value) }} onChange={updated => onChange(replaceIntegration(config, updated))}
                 onRemove={() => onChange(removeIntegration(config, entry.id))} />)}
             {!config.entries.some(entry => entry.connection.protocol === protocol) ? <p className="text-sm text-(--fg-tertiary)">
