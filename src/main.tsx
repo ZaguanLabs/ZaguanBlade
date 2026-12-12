@@ -103,20 +103,19 @@ function hideLoadingScreen(instant: boolean) {
     window.setTimeout(remove, 200);
 }
 
-function markRootReady() {
-    const root = document.getElementById('root');
-    if (!root) return;
-    root.classList.remove('zblade-entering');
-    root.classList.add('zblade-ready');
-}
-
-async function showMainWindow() {
+async function showMainWindow(safetyTimerId?: number) {
     if (hasShownWindow) {
+        if (safetyTimerId !== undefined) {
+            window.clearTimeout(safetyTimerId);
+        }
         return;
     }
     hasShownWindow = true;
     try {
         await getCurrentWindow().show();
+        if (safetyTimerId !== undefined) {
+            window.clearTimeout(safetyTimerId);
+        }
         markStartup('window_show');
     } catch (err) {
         hasShownWindow = false;
@@ -139,27 +138,30 @@ function triggerPostUiStartup() {
 const ShellRevealEffect = ({ safetyTimerId }: { safetyTimerId: number }) => {
     useEffect(() => {
         markStartup('first_react_commit');
-        window.clearTimeout(safetyTimerId);
 
-        let cancelled = false;
+        let revealed = false;
         const alreadyVisible = hasShownWindow;
 
-        // Wait two frames so the hydrated, themed shell is composited before revealing.
-        requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                if (cancelled) return;
-                // If the window hasn't been shown yet, remove the veil instantly before
-                // showing so the very first visible frame is the assembled workspace.
-                hideLoadingScreen(!alreadyVisible);
-                markRootReady();
-                void showMainWindow().then(() => {
-                    triggerPostUiStartup();
-                });
+        // NOTE: Do NOT gate reveal solely on requestAnimationFrame — on Linux
+        // WebKitGTK an unmapped (`visible: false`) window has no vsync tick, so
+        // rAF never fires until `window.show()` is called. Race a short timer
+        // against rAF so the window always reveals cleanly on every platform.
+        const reveal = () => {
+            if (revealed) return;
+            revealed = true;
+            hideLoadingScreen(!alreadyVisible);
+            void showMainWindow(safetyTimerId).then(() => {
+                triggerPostUiStartup();
             });
-        });
+        };
+
+        const rafId = requestAnimationFrame(reveal);
+        const timerId = window.setTimeout(reveal, 16);
 
         return () => {
-            cancelled = true;
+            revealed = true;
+            cancelAnimationFrame(rafId);
+            window.clearTimeout(timerId);
         };
     }, [safetyTimerId]);
 
@@ -188,80 +190,86 @@ async function bootApplication() {
     // Safety net: never leave the window hidden if bootstrap or preload stalls.
     const safetyTimerId = window.setTimeout(() => {
         console.warn('[WINDOW] Startup reveal safety ceiling reached');
-        void showMainWindow();
+        void showMainWindow(safetyTimerId);
     }, REVEAL_SAFETY_TIMEOUT_MS);
 
-    // Kick off atomic Rust bootstrap, ChatPanel chunk, translations, and fonts in parallel.
-    const bootstrapPromise: Promise<{ data: BootstrapState | null; error: string | null }> =
-        invoke<BootstrapState>('bootstrap_state')
-            .then((data) => ({ data, error: null }))
-            .catch((err) => ({
-                data: null,
-                error: err instanceof Error ? err.message : String(err),
-            }));
+    try {
+        // Kick off atomic Rust bootstrap, ChatPanel chunk, translations, and fonts in parallel.
+        const bootstrapPromise: Promise<{ data: BootstrapState | null; error: string | null }> =
+            invoke<BootstrapState>('bootstrap_state')
+                .then((data) => ({ data, error: null }))
+                .catch((err) => ({
+                    data: null,
+                    error: err instanceof Error ? err.message : String(err),
+                }));
 
-    const chatPreloadPromise = import('./chat/rendering/ChatPanel').catch(() => undefined);
-    const fontsReadyPromise = typeof document !== 'undefined' && 'fonts' in document
-        ? Promise.race([document.fonts.ready, sleep(FONT_WAIT_CAP_MS)])
-        : Promise.resolve();
+        const chatPreloadPromise = import('./chat/rendering/ChatPanel').catch(() => undefined);
+        const fontsReadyPromise = typeof document !== 'undefined' && 'fonts' in document
+            ? Promise.race([document.fonts.ready, sleep(FONT_WAIT_CAP_MS)])
+            : Promise.resolve();
 
-    const { data: bootstrap, error: bootstrapError } = await bootstrapPromise;
+        const { data: bootstrap, error: bootstrapError } = await bootstrapPromise;
 
-    // Merge backend runtime debug flags synchronously before mounting <App />.
-    if (bootstrap?.runtime_debug_flags) {
-        window.__ZBLADE_DEBUG_FLAGS__ = {
-            ...window.__ZBLADE_DEBUG_FLAGS__,
-            ...bootstrap.runtime_debug_flags,
-        };
-        if (bootstrap.runtime_debug_flags.debugPerf === 'true') {
-            startDebugPerfReporter();
+        // Merge backend runtime debug flags synchronously before mounting <App />.
+        if (bootstrap?.runtime_debug_flags) {
+            window.__ZBLADE_DEBUG_FLAGS__ = {
+                ...window.__ZBLADE_DEBUG_FLAGS__,
+                ...bootstrap.runtime_debug_flags,
+            };
+            if (bootstrap.runtime_debug_flags.debugPerf === 'true') {
+                startDebugPerfReporter();
+            }
         }
-    }
 
-    // Apply exact theme & language before React's first render so nothing flashes.
-    if (bootstrap) {
-        applyThemeToDocument(bootstrap.remote_settings.theme);
-        markStartup('bootstrap_complete');
-    } else if (bootstrapError) {
-        console.error('[WINDOW] Bootstrap completed with error:', bootstrapError);
-    }
-
-    await i18nReady;
-    const configuredLang = bootstrap?.remote_settings.language?.trim();
-    if (configuredLang) {
-        const nextLang = normalizeAppLanguage(configuredLang);
-        if (i18n.resolvedLanguage !== nextLang) {
-            await Promise.race([i18n.changeLanguage(nextLang), sleep(150)]).catch(() => undefined);
+        // Apply exact theme & language before React's first render so nothing flashes.
+        if (bootstrap) {
+            applyThemeToDocument(bootstrap.remote_settings.theme);
+            markStartup('bootstrap_complete');
+        } else if (bootstrapError) {
+            console.error('[WINDOW] Bootstrap completed with error:', bootstrapError);
         }
-    }
 
-    // Preload visible core surfaces (ChatPanel + CodeEditor when a file tab is restored)
-    // within a tight cap so the first visible frame has no blank Suspense panels.
-    const preloadTasks: Promise<unknown>[] = [chatPreloadPromise, fontsReadyPromise];
-    const hasRestoredFileTab = Boolean(
-        bootstrap?.project_state?.open_tabs?.some((tab) => tab.type === 'file'),
-    );
-    if (hasRestoredFileTab) {
-        preloadTasks.push(import('./components/CodeEditor').catch(() => undefined));
-    }
-    await Promise.race([Promise.all(preloadTasks), sleep(CHUNK_PRELOAD_CAP_MS)]);
+        await i18nReady;
+        const configuredLang = bootstrap?.remote_settings.language?.trim();
+        if (configuredLang) {
+            const nextLang = normalizeAppLanguage(configuredLang);
+            if (i18n.resolvedLanguage !== nextLang) {
+                await Promise.race([i18n.changeLanguage(nextLang), sleep(150)]).catch(() => undefined);
+            }
+        }
 
-    ReactDOM.createRoot(document.getElementById('root')!).render(
-        <StartupBootstrapProvider initialBootstrap={bootstrap} initialError={bootstrapError}>
-            <ShellRevealEffect safetyTimerId={safetyTimerId} />
-            <ErrorBoundary>
-                <LanguageProvider>
-                    <ThemeProvider>
-                        <DisplaySettingsProvider>
-                            <ContextMenuProvider>
-                                <AppWrapper />
-                            </ContextMenuProvider>
-                        </DisplaySettingsProvider>
-                    </ThemeProvider>
-                </LanguageProvider>
-            </ErrorBoundary>
-        </StartupBootstrapProvider>
-    );
+        // Preload visible core surfaces (ChatPanel + CodeEditor when a file tab is restored)
+        // within a tight cap so the first visible frame has no blank Suspense panels.
+        const preloadTasks: Promise<unknown>[] = [chatPreloadPromise, fontsReadyPromise];
+        const hasRestoredFileTab = Boolean(
+            bootstrap?.project_state?.open_tabs?.some((tab) => tab.type === 'file'),
+        );
+        if (hasRestoredFileTab) {
+            preloadTasks.push(import('./components/CodeEditor').catch(() => undefined));
+        }
+        await Promise.race([Promise.all(preloadTasks), sleep(CHUNK_PRELOAD_CAP_MS)]);
+
+        ReactDOM.createRoot(document.getElementById('root')!).render(
+            <StartupBootstrapProvider initialBootstrap={bootstrap} initialError={bootstrapError}>
+                <ShellRevealEffect safetyTimerId={safetyTimerId} />
+                <ErrorBoundary>
+                    <LanguageProvider>
+                        <ThemeProvider>
+                            <DisplaySettingsProvider>
+                                <ContextMenuProvider>
+                                    <AppWrapper />
+                                </ContextMenuProvider>
+                            </DisplaySettingsProvider>
+                        </ThemeProvider>
+                    </LanguageProvider>
+                </ErrorBoundary>
+            </StartupBootstrapProvider>
+        );
+    } catch (err) {
+        console.error('[WINDOW] Unhandled startup boot error:', err);
+        hideLoadingScreen(true);
+        void showMainWindow(safetyTimerId);
+    }
 }
 
 void bootApplication();
