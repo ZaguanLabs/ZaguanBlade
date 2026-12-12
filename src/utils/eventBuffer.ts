@@ -17,10 +17,6 @@ export interface MessageChunk {
     type?: 'content' | 'reasoning';
 }
 
-export interface TerminalChunk {
-    data: string;
-}
-
 export class EventBuffer<T> {
     private chunks: Map<number, BufferedChunk<T>>;
     private nextSeq: number;
@@ -208,17 +204,16 @@ export class MessageBuffer extends BufferManager<MessageChunk> {
     }
 }
 
-/**
- * Specialized buffer for terminal output
- */
-export class TerminalBuffer extends BufferManager<TerminalChunk> {
-    constructor(
-        onOutput: (id: string, data: string) => void
-    ) {
-        super((id, data) => onOutput(id, data.data));
+/** One sequence per mounted terminal. Ignore other PTYs before buffering:
+ * their sequence zero may have been emitted before this terminal opened. */
+export class TerminalBuffer extends EventBuffer<string> {
+    constructor(private readonly terminalId: string, onOutput: (data: string) => void) {
+        super(onOutput);
     }
 
-    addOutput(id: string, seq: number, data: string): void {
-        this.add(id, seq, { data });
+    addOutput(id: string, seq: number, data: string): boolean {
+        if (id !== this.terminalId) return false;
+        this.add(seq, data);
+        return true;
     }
 }

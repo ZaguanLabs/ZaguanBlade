@@ -148,7 +148,6 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
     const xtermRef = useRef<XTerm | null>(null);
     const fitAddonRef = useRef<FitAddon | null>(null);
     const searchAddonRef = useRef<SearchAddon | null>(null);
-    const terminalBufferRef = useRef<TerminalBuffer | null>(null);
     const fitIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const resizeFrameRef = useRef<number | null>(null);
     const spawnDiagnosticTimersRef = useRef<{
@@ -335,10 +334,12 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
 
         term.open(terminalRef.current);
 
+        let disposed = false;
+        let initialResizeTimer: ReturnType<typeof setTimeout> | undefined;
         let pasteShortcutInFlight = false;
         let suppressNativePasteUntil = 0;
         const pasteText = (text: string) => {
-            if (!text) {
+            if (disposed || !text) {
                 return;
             }
 
@@ -475,7 +476,7 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
 
         const scheduleResize = () => {
             recordDebugPerf(`Terminal.scheduleResize.${id}`);
-            if (resizeFrameRef.current !== null) {
+            if (disposed || resizeFrameRef.current !== null) {
                 return;
             }
 
@@ -518,7 +519,6 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
         xtermRef.current = term;
         fitAddonRef.current = fitAddon;
         searchAddonRef.current = searchAddon;
-        let disposed = false;
 
         const clearSpawnDiagnosticTimers = () => {
             if (spawnDiagnosticTimersRef.current.initial) {
@@ -531,25 +531,14 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
             }
         };
 
-        if (!terminalBufferRef.current) {
-            terminalBufferRef.current = new TerminalBuffer(
-                (termId, data) => {
-                    if (termId === id && xtermRef.current) {
-                        const cleaned = sanitizeTerminalOutput(data);
-                        if (cleaned) xtermRef.current.write(cleaned);
-                    }
-                }
-            );
-        }
-
+        const outputBuffer = new TerminalBuffer(id, (data) => {
+            const cleaned = sanitizeTerminalOutput(data);
+            if (cleaned) term.write(cleaned);
+        });
         const unsubscribeOutput = subscribeBladeNestedEventType('Terminal', 'Output', (payload) => {
-            const { id: termId, seq, data } = payload;
-            if (termId === id) {
+            if (outputBuffer.addOutput(payload.id, payload.seq, payload.data) && !hasTerminalOutputRef.current) {
                 hasTerminalOutputRef.current = true;
                 clearSpawnDiagnosticTimers();
-            }
-            if (terminalBufferRef.current) {
-                terminalBufferRef.current.addOutput(termId, seq, data);
             }
         });
         const unsubscribeSpawned = subscribeBladeNestedEventType('Terminal', 'Spawned', (payload) => {
@@ -622,6 +611,7 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                     terminalCwd = workspaceRoot || undefined;
                 }
 
+                if (disposed) return;
                 await BladeDispatcher.terminal({
                     type: "Spawn",
                     payload: {
@@ -631,6 +621,7 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                         interactive: initialInteractiveRef.current,
                     }
                 });
+                if (disposed) return;
 
                 if (initialDisplayCommandRef.current) {
                     writeDisplayCommand(initialDisplayCommandRef.current);
@@ -642,10 +633,9 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                 }
 
                 // Initial resize after backend spawn
-                setTimeout(() => {
-                    scheduleResize();
-                }, 50);
+                initialResizeTimer = setTimeout(scheduleResize, 50);
             } catch (err) {
+                if (disposed) return;
                 console.error("Failed to create terminal:", err);
                 term.write(`\r\n\x1b[31m${tRef.current('terminal.initFailed')}\x1b[0m\r\n`);
             }
@@ -669,7 +659,14 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
         resizeObserver.observe(terminalRef.current);
 
         return () => {
-            terminalBufferRef.current?.clear(id);
+            disposed = true;
+            resizeObserver.disconnect();
+            clearTimeout(initialResizeTimer);
+            if (resizeFrameRef.current !== null) {
+                cancelAnimationFrame(resizeFrameRef.current);
+                resizeFrameRef.current = null;
+            }
+            lastResizeRef.current = null;
             if (fitIntervalRef.current) {
                 clearInterval(fitIntervalRef.current);
                 fitIntervalRef.current = null;
@@ -693,7 +690,7 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                 term.dispose();
             } catch (e) { console.error("Error disposing terminal", e); }
 
-            terminalBufferRef.current?.clear(id);
+            outputBuffer.clear();
             xtermRef.current = null;
             fitAddonRef.current = null;
             searchAddonRef.current = null;

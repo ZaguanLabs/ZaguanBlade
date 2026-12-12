@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { EventBuffer, MessageBuffer } from './eventBuffer';
+import { EventBuffer, MessageBuffer, TerminalBuffer } from './eventBuffer';
 
 describe('EventBuffer', () => {
     test('buffers out-of-order chunks until the expected sequence arrives', () => {
@@ -35,4 +35,19 @@ describe('MessageBuffer', () => {
             { id: 'assistant-1', seq: 2, chunk: ' world' },
         ]);
     });
+});
+
+test('terminal output ignores other sessions before buffering and preserves its own sequence', () => {
+    const written: string[] = [];
+    const buffer = new TerminalBuffer('current', (chunk) => written.push(chunk));
+    assert.equal(buffer.addOutput('other', 324, 'unrelated'), false);
+    assert.equal(buffer.getPendingCount(), 0);
+    assert.equal(buffer.addOutput('current', 1, 'second'), true);
+    assert.equal(buffer.getPendingCount(), 1);
+    buffer.addOutput('other', 0, 'unrelated');
+    assert.deepEqual(written, []);
+    buffer.addOutput('current', 0, 'first');
+    buffer.addOutput('current', 0, 'duplicate');
+    assert.deepEqual(written, ['first', 'second']);
+    assert.equal(buffer.getPendingCount(), 0);
 });
