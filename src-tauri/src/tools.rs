@@ -9031,10 +9031,8 @@ fn window_indent_shift(
             IndentShift::Unchanged
         } else if let Some(prefix) = file_lead.strip_suffix(old_lead) {
             IndentShift::Add(prefix.to_string())
-        } else if let Some(prefix) = old_lead.strip_suffix(file_lead) {
-            IndentShift::Remove(prefix.to_string())
         } else {
-            return None;
+            IndentShift::Remove(old_lead.strip_suffix(file_lead)?.to_string())
         };
         match &shift {
             None => shift = Some(line_shift),

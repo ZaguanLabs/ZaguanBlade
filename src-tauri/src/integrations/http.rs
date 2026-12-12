@@ -262,7 +262,7 @@ impl BoundedHttpClient {
     fn charge(&self, bytes: usize) -> bool {
         let charged = self
             .remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                 left.checked_sub(bytes)
             })
             .is_ok();

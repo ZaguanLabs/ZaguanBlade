@@ -928,8 +928,8 @@ impl ConversationStore {
         } else {
             new_count - 1
         };
-        for sequence in start..new_count {
-            self.write_message(id, sequence, &conv.messages[sequence])?;
+        for (sequence, message) in conv.messages.iter().enumerate().skip(start) {
+            self.write_message(id, sequence, message)?;
         }
 
         let mut metadata = conv.metadata.clone();
