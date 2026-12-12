@@ -274,6 +274,7 @@ pub async fn dispatch(
                         }
                     })?;
                     conversation.clear();
+                    crate::blade_event_scheduler::reset_chat_stream();
                     emit_blade_event(
                         &window,
                         Some(intent_id.to_string()),

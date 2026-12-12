@@ -1056,7 +1056,11 @@ impl ChatManager {
                     let mut authenticated = false;
                     let mut saw_chat_done = false;
                     let mut saw_content = false;
-                    // Some providers may emit the same content as both reasoning and text chunks.
+                    // Guard against OpenAI Responses API parallel output streams interleaving
+                    // into a single text/reasoning stream on the same turn.
+                    let mut accepted_text_output_index: Option<i64> = None;
+                    let mut accepted_reasoning_output_index: Option<i64> = None;
+                    // Some providers may emit the same long chunk as both reasoning and text.
                     // Keep the latest reasoning chunk so we can skip an immediate duplicate text chunk.
                     let mut last_reasoning_chunk: Option<String> = None;
                     let mut cloud_request: Option<
@@ -1162,16 +1166,37 @@ impl ChatManager {
                             crate::blade_ws_client::BladeWsEvent::TextChunk {
                                 request_id: _,
                                 content: text,
-                                output_index: _,
+                                output_index,
                                 phase,
                             } => {
+                                saw_chat_done = false;
                                 if phase.as_deref() == Some("commentary") {
+                                    if let Some(idx) = output_index {
+                                        if let Some(accepted) = accepted_reasoning_output_index {
+                                            if accepted != idx {
+                                                continue;
+                                            }
+                                        } else {
+                                            accepted_reasoning_output_index = Some(idx);
+                                        }
+                                    }
                                     last_reasoning_chunk = Some(text.clone());
                                     saw_content = true;
                                     let _ = tx.send_reasoning_chunk(text);
                                     continue;
                                 }
-                                if last_reasoning_chunk.as_deref() == Some(text.as_str()) {
+                                if let Some(idx) = output_index {
+                                    if let Some(accepted) = accepted_text_output_index {
+                                        if accepted != idx {
+                                            continue;
+                                        }
+                                    } else {
+                                        accepted_text_output_index = Some(idx);
+                                    }
+                                }
+                                if text.trim().len() >= 12
+                                    && last_reasoning_chunk.as_deref() == Some(text.as_str())
+                                {
                                     last_reasoning_chunk = None;
                                     continue;
                                 }
@@ -1182,9 +1207,19 @@ impl ChatManager {
                             crate::blade_ws_client::BladeWsEvent::ReasoningChunk {
                                 request_id: _,
                                 content: text,
-                                output_index: _,
+                                output_index,
                                 phase: _,
                             } => {
+                                saw_chat_done = false;
+                                if let Some(idx) = output_index {
+                                    if let Some(accepted) = accepted_reasoning_output_index {
+                                        if accepted != idx {
+                                            continue;
+                                        }
+                                    } else {
+                                        accepted_reasoning_output_index = Some(idx);
+                                    }
+                                }
                                 last_reasoning_chunk = Some(text.clone());
                                 saw_content = true;
                                 let _ = tx.send_reasoning_chunk(text);
@@ -1195,6 +1230,9 @@ impl ChatManager {
                                 name,
                                 arguments,
                             } => {
+                                saw_chat_done = false;
+                                accepted_text_output_index = None;
+                                accepted_reasoning_output_index = None;
                                 last_reasoning_chunk = None;
                                 // eprintln!("[CHAT MGR] Tool call: {}", name);
                                 saw_content = true;
@@ -1213,6 +1251,10 @@ impl ChatManager {
                             crate::blade_ws_client::BladeWsEvent::ToolResultAck {
                                 pending_count: _pending_count,
                             } => {
+                                saw_chat_done = false;
+                                saw_content = false;
+                                accepted_text_output_index = None;
+                                accepted_reasoning_output_index = None;
                                 last_reasoning_chunk = None;
                                 // zcoderd acknowledged our tool result but is waiting for more
                                 // This is informational - keep connection alive and wait for real response
@@ -1267,6 +1309,8 @@ impl ChatManager {
                                 finish_reason,
                                 recoverable,
                             } => {
+                                accepted_text_output_index = None;
+                                accepted_reasoning_output_index = None;
                                 last_reasoning_chunk = None;
                                 // eprintln!("[CHAT MGR] Chat done: {} (recoverable: {:?})", finish_reason, recoverable);
                                 saw_chat_done = true;
@@ -2921,6 +2965,14 @@ impl ChatManager {
                     if let Some(assistant_msg) = conversation.last_assistant_mut() {
                         if is_openai_text {
                             assistant_msg.content.push_str(&s);
+                            if assistant_msg.tool_calls.is_some()
+                                && assistant_msg.content_before_tools.is_some()
+                            {
+                                let after = assistant_msg
+                                    .content_after_tools
+                                    .get_or_insert_with(String::new);
+                                after.push_str(&s);
+                            }
                             let mid = assistant_msg.id.clone().unwrap_or_default();
                             self.pending_results.push_back(DrainResult::Update(mid, s));
                         } else {
@@ -2954,9 +3006,8 @@ impl ChatManager {
                                         if reasoning.is_empty() {
                                             continue;
                                         }
-                                        let r =
-                                            assistant_msg.reasoning.get_or_insert_with(String::new);
-                                        r.push_str(&reasoning);
+                                        // process_incoming_chunk already appended this reasoning
+                                        // segment to assistant_msg.reasoning; only emit the delta.
                                         let mid = assistant_msg.id.clone().unwrap_or_default();
                                         self.pending_results
                                             .push_back(DrainResult::Reasoning(mid, reasoning));
@@ -2990,9 +3041,8 @@ impl ChatManager {
                                             if reasoning.is_empty() {
                                                 continue;
                                             }
-                                            let r =
-                                                new_last.reasoning.get_or_insert_with(String::new);
-                                            r.push_str(&reasoning);
+                                            // process_incoming_chunk already appended this reasoning
+                                            // segment to new_last.reasoning; only emit the delta.
                                             let mid = new_last.id.clone().unwrap_or_default();
                                             self.pending_results
                                                 .push_back(DrainResult::Reasoning(mid, reasoning));
@@ -3429,6 +3479,7 @@ impl ChatManager {
             self.reasoning_parser.reset();
 
             if let Some(msg) = error_msg {
+                self.rx = None;
                 self.pending_results.push_back(DrainResult::Error(msg));
             } else if let Some(calls) = tool_calls {
                 let content = conversation.last().map(|m| m.content.clone());
@@ -3574,7 +3625,15 @@ impl ChatManager {
                 last.tool_calls = Some(calls);
             }
 
-            if last.content.trim().is_empty() && last.tool_calls.is_none() && error_msg.is_none() {
+            let has_reasoning = last
+                .reasoning
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty());
+            if last.content.trim().is_empty()
+                && !has_reasoning
+                && last.tool_calls.is_none()
+                && error_msg.is_none()
+            {
                 // If barely anything happened, mark it
                 last.content = "[no content]".to_string();
             }

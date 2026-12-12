@@ -934,6 +934,7 @@ pub async fn handle_send_message<R: Runtime>(
                             eprintln!("Failed to run auto-save conversation task: {}", e);
                         }
                     }
+                    blade_event_scheduler::flush_now();
                     window
                         .emit(
                             crate::events::event_names::CHAT_DONE,
@@ -1008,12 +1009,17 @@ pub async fn handle_send_message<R: Runtime>(
                     chunk.clone(),
                 );
 
-                let app_handle_clone = app_handle.clone();
-                let chunk_clone = chunk.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::telegram_service::update_telegram_text(&app_handle_clone, &chunk_clone)
+                if crate::telegram_service::has_active_interaction() {
+                    let app_handle_clone = app_handle.clone();
+                    let chunk_clone = chunk.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::telegram_service::update_telegram_text(
+                            &app_handle_clone,
+                            &chunk_clone,
+                        )
                         .await;
-                });
+                    });
+                }
             } else if let DrainResult::Reasoning(msg_id, chunk) = result {
                 let msg_id = if msg_id.is_empty() {
                     "streaming-msg".to_string()
@@ -1028,16 +1034,19 @@ pub async fn handle_send_message<R: Runtime>(
                     chunk.clone(),
                 );
 
-                let app_handle_clone = app_handle.clone();
-                let chunk_clone = chunk.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::telegram_service::update_telegram_reasoning(
-                        &app_handle_clone,
-                        &chunk_clone,
-                    )
-                    .await;
-                });
+                if crate::telegram_service::has_active_interaction() {
+                    let app_handle_clone = app_handle.clone();
+                    let chunk_clone = chunk.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::telegram_service::update_telegram_reasoning(
+                            &app_handle_clone,
+                            &chunk_clone,
+                        )
+                        .await;
+                    });
+                }
             } else if let DrainResult::Error(e) = result {
+                blade_event_scheduler::flush_now();
                 window
                     .emit(
                         crate::events::event_names::CHAT_ERROR,
@@ -1066,15 +1075,17 @@ pub async fn handle_send_message<R: Runtime>(
                     );
                 }
 
-                let app_handle_clone = app_handle.clone();
-                let new_calls_clone = new_calls.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::telegram_service::update_telegram_tools(
-                        &app_handle_clone,
-                        &new_calls_clone,
-                    )
-                    .await;
-                });
+                if crate::telegram_service::has_active_interaction() {
+                    let app_handle_clone = app_handle.clone();
+                    let new_calls_clone = new_calls.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::telegram_service::update_telegram_tools(
+                            &app_handle_clone,
+                            &new_calls_clone,
+                        )
+                        .await;
+                    });
+                }
             } else if let DrainResult::ToolActivity {
                 tool_name,
                 file_path,
@@ -1108,6 +1119,7 @@ pub async fn handle_send_message<R: Runtime>(
                     ),
                 );
             } else if let DrainResult::ApprovalRequest(payload) = result {
+                blade_event_scheduler::flush_now();
                 window
                     .emit(
                         crate::events::event_names::APPROVAL_REQUEST,
@@ -1144,15 +1156,17 @@ pub async fn handle_send_message<R: Runtime>(
                         );
                     }
 
-                    let app_handle_clone = app_handle.clone();
-                    let tool_calls_clone = tool_calls.clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::telegram_service::update_telegram_tools(
-                            &app_handle_clone,
-                            &tool_calls_clone,
-                        )
-                        .await;
-                    });
+                    if crate::telegram_service::has_active_interaction() {
+                        let app_handle_clone = app_handle.clone();
+                        let tool_calls_clone = tool_calls.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::telegram_service::update_telegram_tools(
+                                &app_handle_clone,
+                                &tool_calls_clone,
+                            )
+                            .await;
+                        });
+                    }
                 }
             } else if let DrainResult::Progress {
                 message,
@@ -1210,36 +1224,43 @@ pub async fn handle_send_message<R: Runtime>(
                 );
 
                 // Check if we should forward this message to Telegram
-                let app_handle_clone = app_handle.clone();
-                let id_clone = id.clone();
-                tauri::async_runtime::spawn(async move {
-                    if !crate::telegram_service::complete_telegram_interaction(
-                        &app_handle_clone,
-                        &id_clone,
-                    )
-                    .await
-                    {
-                        let state = app_handle_clone.state::<AppState>();
-                        let text_to_send = {
-                            let conversation = state.conversation.lock().unwrap();
-                            conversation
-                                .get_messages()
-                                .iter()
-                                .find(|m| m.id.as_ref() == Some(&id_clone))
-                                .filter(|m| m.role == crate::protocol::ChatRole::Assistant)
-                                .map(|m| m.content.clone())
-                        };
+                let telegram_enabled = crate::telegram_service::has_active_interaction()
+                    || !state.config.lock().unwrap().telegram_bot_token.is_empty();
+                if telegram_enabled {
+                    let app_handle_clone = app_handle.clone();
+                    let id_clone = id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if !crate::telegram_service::complete_telegram_interaction(
+                            &app_handle_clone,
+                            &id_clone,
+                        )
+                        .await
+                        {
+                            let state = app_handle_clone.state::<AppState>();
+                            let text_to_send = {
+                                let conversation = state.conversation.lock().unwrap();
+                                conversation
+                                    .messages_ref()
+                                    .iter()
+                                    .rev()
+                                    .find(|m| m.id.as_ref() == Some(&id_clone))
+                                    .filter(|m| m.role == crate::protocol::ChatRole::Assistant)
+                                    .map(|m| m.content.clone())
+                            };
 
-                        if let Some(text) = text_to_send {
-                            if let Err(e) =
-                                crate::telegram_service::send_to_telegram(&app_handle_clone, &text)
-                                    .await
-                            {
-                                eprintln!("[TELEGRAM] Failed to send response: {}", e);
+                            if let Some(text) = text_to_send {
+                                if let Err(e) = crate::telegram_service::send_to_telegram(
+                                    &app_handle_clone,
+                                    &text,
+                                )
+                                .await
+                                {
+                                    eprintln!("[TELEGRAM] Failed to send response: {}", e);
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
             } else if let DrainResult::ContextLengthExceeded {
                 message,
                 token_count,
@@ -1254,6 +1275,7 @@ pub async fn handle_send_message<R: Runtime>(
                     "[LIB] Context length exceeded: {} (tokens: {:?}/{:?})",
                     message, token_count, max_tokens
                 );
+                blade_event_scheduler::flush_now();
                 let _ = window.emit(
                     "context-length-exceeded",
                     crate::events::ContextLengthExceededPayload {
@@ -1282,6 +1304,7 @@ pub async fn handle_send_message<R: Runtime>(
                     "[LIB] Message too large: {} (hint: {})",
                     message, recovery_hint
                 );
+                blade_event_scheduler::flush_now();
                 window
                     .emit(
                         crate::events::event_names::CHAT_ERROR,
@@ -1508,6 +1531,7 @@ pub async fn handle_send_message<R: Runtime>(
                                         action.command, action.id
                                     );
                                 }
+                                blade_event_scheduler::flush_now();
                                 window
                                     .emit(
                                         crate::events::event_names::REQUEST_CONFIRMATION,

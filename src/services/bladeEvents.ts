@@ -20,7 +20,9 @@ type NestedBladeEventPayload<
     ? TPayload
     : never;
 
-const subscribers = new Map<number, BladeEventListener>();
+const globalSubscribers = new Map<number, BladeEventListener>();
+const typedSubscribers = new Map<BladeEvent['type'], Map<number, BladeEventListener>>();
+let totalSubscriberCount = 0;
 let nextSubscriberId = 1;
 let tauriUnlisten: UnlistenFn | null = null;
 let listenerSetupPromise: Promise<void> | null = null;
@@ -31,6 +33,29 @@ function isTauriRuntime(): boolean {
 
 function normalizeBladeEventTransport(transport: BladeEventTransport): BladeEventEnvelope[] {
     return transport.transport === 'Batch' ? transport.payload : [transport.payload];
+}
+
+function dispatchBladeEnvelope(envelope: BladeEventEnvelope): void {
+    for (const subscriber of globalSubscribers.values()) {
+        try {
+            subscriber(envelope);
+        } catch (error) {
+            console.error('[bladeEvents] Subscriber failed:', error);
+        }
+    }
+
+    const bucket = typedSubscribers.get(envelope.event.type);
+    if (!bucket) {
+        return;
+    }
+
+    for (const subscriber of bucket.values()) {
+        try {
+            subscriber(envelope);
+        } catch (error) {
+            console.error('[bladeEvents] Subscriber failed:', error);
+        }
+    }
 }
 
 async function ensureBladeEventListener(): Promise<void> {
@@ -49,13 +74,7 @@ async function ensureBladeEventListener(): Promise<void> {
     listenerSetupPromise = listen<BladeEventTransport>('blade-event', (event) => {
         const envelopes = normalizeBladeEventTransport(event.payload);
         for (const envelope of envelopes) {
-            for (const subscriber of subscribers.values()) {
-                try {
-                    subscriber(envelope);
-                } catch (error) {
-                    console.error('[bladeEvents] Subscriber failed:', error);
-                }
-            }
+            dispatchBladeEnvelope(envelope);
         }
     }).then((unlisten) => {
         tauriUnlisten = unlisten;
@@ -67,13 +86,13 @@ async function ensureBladeEventListener(): Promise<void> {
 }
 
 function teardownBladeEventListenerIfIdle(): void {
-    if (subscribers.size > 0) {
+    if (totalSubscriberCount > 0) {
         return;
     }
 
     if (listenerSetupPromise) {
         void listenerSetupPromise.then(() => {
-            if (subscribers.size === 0 && tauriUnlisten) {
+            if (totalSubscriberCount === 0 && tauriUnlisten) {
                 tauriUnlisten();
                 tauriUnlisten = null;
             }
@@ -90,13 +109,21 @@ function teardownBladeEventListenerIfIdle(): void {
 export function subscribeBladeEvents(listener: BladeEventListener): Unsubscribe {
     const subscriberId = nextSubscriberId;
     nextSubscriberId += 1;
-    subscribers.set(subscriberId, listener);
+    globalSubscribers.set(subscriberId, listener);
+    totalSubscriberCount += 1;
     void ensureBladeEventListener().catch((error) => {
         console.error('[bladeEvents] Failed to initialize blade-event listener:', error);
     });
 
+    let active = true;
     return () => {
-        subscribers.delete(subscriberId);
+        if (!active) {
+            return;
+        }
+        active = false;
+        if (globalSubscribers.delete(subscriberId)) {
+            totalSubscriberCount = Math.max(0, totalSubscriberCount - 1);
+        }
         teardownBladeEventListenerIfIdle();
     };
 }
@@ -105,13 +132,34 @@ export function subscribeBladeEventType<TType extends BladeEvent['type']>(
     type: TType,
     listener: (envelope: BladeEventEnvelope & { event: BladeEventOf<TType> }) => void,
 ): Unsubscribe {
-    return subscribeBladeEvents((envelope) => {
-        if (envelope.event.type !== type) {
+    const subscriberId = nextSubscriberId;
+    nextSubscriberId += 1;
+    let bucket = typedSubscribers.get(type);
+    if (!bucket) {
+        bucket = new Map();
+        typedSubscribers.set(type, bucket);
+    }
+    bucket.set(subscriberId, listener as BladeEventListener);
+    totalSubscriberCount += 1;
+    void ensureBladeEventListener().catch((error) => {
+        console.error('[bladeEvents] Failed to initialize blade-event listener:', error);
+    });
+
+    let active = true;
+    return () => {
+        if (!active) {
             return;
         }
-
-        listener(envelope as BladeEventEnvelope & { event: BladeEventOf<TType> });
-    });
+        active = false;
+        const currentBucket = typedSubscribers.get(type);
+        if (currentBucket?.delete(subscriberId)) {
+            totalSubscriberCount = Math.max(0, totalSubscriberCount - 1);
+            if (currentBucket.size === 0) {
+                typedSubscribers.delete(type);
+            }
+        }
+        teardownBladeEventListenerIfIdle();
+    };
 }
 
 export function subscribeBladeNestedEventType<

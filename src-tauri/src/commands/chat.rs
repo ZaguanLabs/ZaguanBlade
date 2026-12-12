@@ -219,14 +219,17 @@ pub async fn load_conversation(
     let runtime_mode = metadata.runtime_mode.clone();
     let mode_source = metadata.mode_source.clone();
 
-    let mut conversation = state.conversation.lock().unwrap();
-    *conversation = ConversationHistory::from_persisted_page(metadata, page.messages, page.offset);
-
-    // Restore session ID to ChatManager so it can resume the session.
-    // Pre-Blade-minting conversations may lack one — mint on the spot so the
-    // resumed conversation still shares a session key with warmup.
+    // Acquire chat_manager BEFORE conversation to match the global lock order
+    // (chat_manager -> conversation) and prevent AB-BA deadlocks.
     let session_id = {
         let mut mgr = state.chat_manager.lock().unwrap();
+        let mut conversation = state.conversation.lock().unwrap();
+        *conversation =
+            ConversationHistory::from_persisted_page(metadata, page.messages, page.offset);
+
+        // Restore session ID to ChatManager so it can resume the session.
+        // Pre-Blade-minting conversations may lack one — mint on the spot so the
+        // resumed conversation still shares a session key with warmup.
         let session_id = match &session_id_stored {
             Some(session_id) => {
                 eprintln!("[CHAT] Restored session ID: {}", session_id);
@@ -247,6 +250,7 @@ pub async fn load_conversation(
         mgr.mode_source = mode_source;
         session_id
     };
+    crate::blade_event_scheduler::reset_chat_stream();
     emit_session_id_changed(&app, &session_id);
 
     Ok(())
@@ -308,15 +312,19 @@ pub async fn new_conversation(
         metadata,
         messages: vec![],
     });
+    crate::blade_event_scheduler::reset_chat_stream();
 
     Ok(id)
 }
 
 pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> bool {
-    let mut mgr = state.chat_manager.lock().unwrap();
-    let stop_signal_target = mgr.stop_signal_target();
-    let stopped = mgr.begin_stop();
-    drop(mgr);
+    let (stop_signal_target, stopped, stopped_generation) = {
+        let mut mgr = state.chat_manager.lock().unwrap();
+        let stop_signal_target = mgr.stop_signal_target();
+        let stopped = mgr.begin_stop();
+        let generation = mgr.turn_generation;
+        (stop_signal_target, stopped, generation)
+    };
 
     if let Some((ws_client, request_id_hint, session_id_hint)) = stop_signal_target {
         let app_for_stop = app_handle.clone();
@@ -376,7 +384,9 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
 
             let state = app_for_stop.state::<AppState>();
             let mut mgr = state.chat_manager.lock().unwrap();
-            mgr.abort_stream_task();
+            if mgr.turn_generation == stopped_generation {
+                mgr.abort_stream_task();
+            }
         });
     } else {
         let mut mgr = state.chat_manager.lock().unwrap();
@@ -397,6 +407,10 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
         }
     }
 
+    // Flush any queued partial deltas/tool updates before emitting cancellation
+    // and chat-done so late chunks cannot resurrect the stopped stream.
+    crate::blade_event_scheduler::flush_now();
+
     // Cancel all executing commands and emit events immediately
     let mut executing = state.executing_commands.lock().unwrap();
     for (call_id, cancel_flag) in executing.drain() {
@@ -414,6 +428,8 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
             },
         );
     }
+
+    crate::blade_event_scheduler::reset_chat_stream();
 
     // Emit chat-done so the frontend resets loading state immediately
     // The orchestrator loop will also see streaming=false + rx=None and break

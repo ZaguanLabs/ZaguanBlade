@@ -124,30 +124,35 @@ impl ConversationHistory {
         let mut updated_assistant: Option<ChatMessage> = None;
         for (call, result) in results {
             for msg in self.messages.iter_mut().rev() {
-                if msg.role == ChatRole::Assistant {
-                    if let Some(ref mut tool_calls) = msg.tool_calls {
-                        for tc in tool_calls.iter_mut() {
-                            if tc.id == call.id {
-                                // Determine status based on result
-                                tc.status = Some(if result.success {
-                                    "complete".to_string()
-                                } else if result.skipped {
-                                    "skipped".to_string()
-                                } else {
-                                    "error".to_string()
-                                });
-                                // RFC: Large Tool Result Handling - truncate in local mode
-                                tc.result = Some(if call.function.name.starts_with("mcp_") {
-                                    result.content.clone()
-                                } else if truncate {
-                                    result.to_tool_content_truncated_for_tool(&call.function.name)
-                                } else {
-                                    result.to_tool_content_for_tool(&call.function.name)
-                                });
-                                break;
-                            }
+                if msg.role != ChatRole::Assistant {
+                    continue;
+                }
+                let mut matched = false;
+                if let Some(ref mut tool_calls) = msg.tool_calls {
+                    for tc in tool_calls.iter_mut() {
+                        if tc.id == call.id {
+                            // Determine status based on result
+                            tc.status = Some(if result.success {
+                                "complete".to_string()
+                            } else if result.skipped {
+                                "skipped".to_string()
+                            } else {
+                                "error".to_string()
+                            });
+                            // RFC: Large Tool Result Handling - truncate in local mode
+                            tc.result = Some(if call.function.name.starts_with("mcp_") {
+                                result.content.clone()
+                            } else if truncate {
+                                result.to_tool_content_truncated_for_tool(&call.function.name)
+                            } else {
+                                result.to_tool_content_for_tool(&call.function.name)
+                            });
+                            matched = true;
+                            break;
                         }
                     }
+                }
+                if matched {
                     updated_assistant = Some(msg.clone());
                     break;
                 }

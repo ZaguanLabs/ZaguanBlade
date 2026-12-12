@@ -179,9 +179,17 @@ impl SchedulerMetrics {
                 "manual": self.flush_manual,
             },
             "pending": {
-                "chat_items": state.pending_chat.len(),
+                "chat_items": state
+                    .pending_chat_events
+                    .iter()
+                    .filter(|event| matches!(event, PendingChatEvent::Delta { .. }))
+                    .count(),
                 "terminal_streams": state.pending_terminal.len(),
-                "tool_update_items": state.pending_tool_update.len(),
+                "tool_update_items": state
+                    .pending_chat_events
+                    .iter()
+                    .filter(|event| matches!(event, PendingChatEvent::ToolUpdate { .. }))
+                    .count(),
                 "tool_activity_items": state.pending_tool_activity.len(),
                 "explorer_refresh_pending": state.pending_explorer_refresh.is_some(),
             },
@@ -197,13 +205,25 @@ impl SchedulerMetrics {
 }
 
 #[derive(Clone)]
-struct PendingChatDelta {
-    emit: EmitFn,
-    causality_id: Option<String>,
-    message_id: String,
-    kind: ChatDeltaKind,
-    chunk: String,
-    queued_at: Instant,
+enum PendingChatEvent {
+    Delta {
+        emit: EmitFn,
+        causality_id: Option<String>,
+        message_id: String,
+        kind: ChatDeltaKind,
+        chunk: String,
+        queued_at: Instant,
+    },
+    ToolUpdate {
+        emit: EmitFn,
+        causality_id: Option<String>,
+        message_id: String,
+        tool_call_id: String,
+        status: String,
+        result: Option<String>,
+        tool_call: Option<ToolCall>,
+        queued_at: Instant,
+    },
 }
 
 #[derive(Clone)]
@@ -216,23 +236,12 @@ struct PendingTerminalOutput {
 
 #[derive(Clone)]
 struct PendingToolActivity {
+    key: String,
     emit: EmitFn,
     tool_name: String,
     file_path: String,
     action: String,
     tool_call_id: Option<String>,
-    queued_at: Instant,
-}
-
-#[derive(Clone)]
-struct PendingToolUpdate {
-    emit: EmitFn,
-    causality_id: Option<String>,
-    message_id: String,
-    tool_call_id: String,
-    status: String,
-    result: Option<String>,
-    tool_call: Option<ToolCall>,
     queued_at: Instant,
 }
 
@@ -255,6 +264,9 @@ enum SchedulerCommand {
         queued_at: Instant,
     },
     ResetChatStream,
+    Flush {
+        reply: mpsc::SyncSender<()>,
+    },
     QueueChatDelta {
         emit: EmitFn,
         causality_id: Option<String>,
@@ -300,10 +312,11 @@ enum SchedulerCommand {
 struct SchedulerState {
     chat_seq_by_message: HashMap<String, u64>,
     terminal_seq: HashMap<String, u64>,
-    pending_chat: VecDeque<PendingChatDelta>,
-    pending_terminal: HashMap<String, PendingTerminalOutput>,
-    pending_tool_update: HashMap<String, PendingToolUpdate>,
-    pending_tool_activity: HashMap<String, PendingToolActivity>,
+    /// Single FIFO queue for chat deltas and tool updates so text, reasoning,
+    /// and tool calls never overtake one another across flush boundaries.
+    pending_chat_events: VecDeque<PendingChatEvent>,
+    pending_terminal: VecDeque<PendingTerminalOutput>,
+    pending_tool_activity: VecDeque<PendingToolActivity>,
     pending_explorer_refresh: Option<PendingExplorerRefresh>,
     metrics: SchedulerMetrics,
 }
@@ -354,10 +367,54 @@ fn emit_refresh_now(emit: &RefreshEmitFn) {
     emit();
 }
 
+fn estimate_tool_call_bytes(tool_call: &ToolCall) -> usize {
+    tool_call.id.len()
+        + tool_call.typ.len()
+        + tool_call.function.name.len()
+        + tool_call.function.arguments.len()
+        + tool_call.status.as_ref().map_or(0, String::len)
+        + tool_call.result.as_ref().map_or(0, String::len)
+        + 48
+}
+
 fn estimate_envelope_bytes(envelope: &BladeEventEnvelope) -> usize {
-    serde_json::to_vec(envelope)
-        .map(|payload| payload.len())
-        .unwrap_or_default()
+    const ENVELOPE_OVERHEAD: usize = 96;
+    let causality_len = envelope.causality_id.as_ref().map_or(0, String::len);
+    let event_len = match &envelope.event {
+        BladeEvent::Chat(chat_event) => match chat_event {
+            ChatEvent::MessageDelta { id, chunk, .. }
+            | ChatEvent::ReasoningDelta { id, chunk, .. } => id.len() + chunk.len() + 40,
+            ChatEvent::MessageCompleted { id } => id.len() + 24,
+            ChatEvent::ToolUpdate {
+                message_id,
+                tool_call_id,
+                status,
+                result,
+                tool_call,
+            } => estimate_tool_update_bytes(message_id, tool_call_id, status, result, tool_call),
+            ChatEvent::ToolActivity {
+                tool_name,
+                file_path,
+                action,
+                tool_call_id,
+            } => {
+                tool_name.len()
+                    + file_path.len()
+                    + action.len()
+                    + tool_call_id.as_ref().map_or(0, String::len)
+                    + 48
+            }
+            ChatEvent::ChatState { messages } => messages
+                .iter()
+                .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 64)
+                .sum(),
+            ChatEvent::GenerationSignal { .. } => 32,
+            ChatEvent::CognitiveInterrupt { summary, .. } => summary.len() + 96,
+        },
+        BladeEvent::Terminal(TerminalEvent::Output { id, data, .. }) => id.len() + data.len() + 32,
+        _ => 128,
+    };
+    ENVELOPE_OVERHEAD + causality_len + event_len
 }
 
 fn delay_ms(queued_at: Instant) -> u64 {
@@ -479,19 +536,22 @@ fn scheduler_loop(rx: mpsc::Receiver<SchedulerCommand>) {
 }
 
 fn should_flush_early(state: &SchedulerState) -> bool {
-    if state
-        .pending_chat
-        .front()
-        .map(|pending| !state.chat_seq_by_message.contains_key(&pending.message_id))
-        .unwrap_or(false)
-    {
+    if state.pending_chat_events.iter().any(|pending| match pending {
+        PendingChatEvent::Delta { message_id, .. } => {
+            !state.chat_seq_by_message.contains_key(message_id)
+        }
+        PendingChatEvent::ToolUpdate { .. } => false,
+    }) {
         return true;
     }
 
     let chat_bytes = state
-        .pending_chat
+        .pending_chat_events
         .iter()
-        .map(|pending| pending.chunk.len())
+        .map(|pending| match pending {
+            PendingChatEvent::Delta { chunk, .. } => chunk.len(),
+            PendingChatEvent::ToolUpdate { .. } => 0,
+        })
         .sum::<usize>();
     if chat_bytes >= CHAT_FLUSH_BYTES {
         return true;
@@ -499,7 +559,7 @@ fn should_flush_early(state: &SchedulerState) -> bool {
 
     let terminal_bytes = state
         .pending_terminal
-        .values()
+        .iter()
         .map(|pending| pending.data.len())
         .sum::<usize>();
     terminal_bytes >= TERMINAL_FLUSH_BYTES
@@ -507,12 +567,19 @@ fn should_flush_early(state: &SchedulerState) -> bool {
 
 fn should_flush_on_age(state: &SchedulerState) -> bool {
     let now = Instant::now();
-    let chat_is_due = state
-        .pending_chat
-        .front()
-        .map(|pending| now.saturating_duration_since(pending.queued_at) >= CHAT_FLUSH_INTERVAL)
+    let chat_delta_due = state
+        .pending_chat_events
+        .iter()
+        .filter_map(|pending| match pending {
+            PendingChatEvent::Delta { queued_at, .. } => {
+                Some(now.saturating_duration_since(*queued_at))
+            }
+            PendingChatEvent::ToolUpdate { .. } => None,
+        })
+        .max()
+        .map(|age| age >= CHAT_FLUSH_INTERVAL)
         .unwrap_or(false);
-    if chat_is_due {
+    if chat_delta_due {
         return true;
     }
 
@@ -524,19 +591,24 @@ fn should_flush_on_age(state: &SchedulerState) -> bool {
 fn oldest_non_chat_pending_age(state: &SchedulerState, now: Instant) -> Option<Duration> {
     let oldest_terminal = state
         .pending_terminal
-        .values()
+        .iter()
         .map(|pending| now.saturating_duration_since(pending.queued_at))
-        .min();
+        .max();
     let oldest_tool_update = state
-        .pending_tool_update
-        .values()
-        .map(|pending| now.saturating_duration_since(pending.queued_at))
-        .min();
+        .pending_chat_events
+        .iter()
+        .filter_map(|pending| match pending {
+            PendingChatEvent::ToolUpdate { queued_at, .. } => {
+                Some(now.saturating_duration_since(*queued_at))
+            }
+            PendingChatEvent::Delta { .. } => None,
+        })
+        .max();
     let oldest_tool_activity = state
         .pending_tool_activity
-        .values()
+        .iter()
         .map(|pending| now.saturating_duration_since(pending.queued_at))
-        .min();
+        .max();
     let oldest_explorer_refresh = state
         .pending_explorer_refresh
         .as_ref()
@@ -554,9 +626,8 @@ fn oldest_non_chat_pending_age(state: &SchedulerState, now: Instant) -> Option<D
 }
 
 fn has_pending(state: &SchedulerState) -> bool {
-    !state.pending_chat.is_empty()
+    !state.pending_chat_events.is_empty()
         || !state.pending_terminal.is_empty()
-        || !state.pending_tool_update.is_empty()
         || !state.pending_tool_activity.is_empty()
         || state.pending_explorer_refresh.is_some()
 }
@@ -571,12 +642,9 @@ fn estimate_tool_update_bytes(
     message_id.len()
         + tool_call_id.len()
         + status.len()
-        + result.as_ref().map(|value| value.len()).unwrap_or_default()
-        + tool_call
-            .as_ref()
-            .and_then(|value| serde_json::to_vec(value).ok())
-            .map(|bytes| bytes.len())
-            .unwrap_or_default()
+        + result.as_ref().map_or(0, String::len)
+        + tool_call.as_ref().map_or(0, estimate_tool_call_bytes)
+        + 48
 }
 
 fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
@@ -596,7 +664,11 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
         SchedulerCommand::ResetChatStream => {
             flush(state, FlushReason::Manual);
             state.chat_seq_by_message.clear();
-            state.pending_chat.clear();
+            state.pending_chat_events.clear();
+        }
+        SchedulerCommand::Flush { reply } => {
+            flush(state, FlushReason::Manual);
+            let _ = reply.send(());
         }
         SchedulerCommand::QueueChatDelta {
             emit,
@@ -616,18 +688,25 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
             };
             state.metrics.record_queued(class, chunk.len());
 
-            if let Some(last) = state.pending_chat.back_mut() {
-                if last.message_id == message_id
-                    && last.kind == kind
-                    && last.causality_id == causality_id
+            if let Some(PendingChatEvent::Delta {
+                message_id: last_message_id,
+                kind: last_kind,
+                causality_id: last_causality_id,
+                chunk: last_chunk,
+                ..
+            }) = state.pending_chat_events.back_mut()
+            {
+                if *last_message_id == message_id
+                    && *last_kind == kind
+                    && *last_causality_id == causality_id
                 {
-                    last.chunk.push_str(&chunk);
+                    last_chunk.push_str(&chunk);
                     state.metrics.record_coalesced(class);
                     return;
                 }
             }
 
-            state.pending_chat.push_back(PendingChatDelta {
+            state.pending_chat_events.push_back(PendingChatEvent::Delta {
                 emit,
                 causality_id,
                 message_id,
@@ -650,23 +729,20 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
                 .metrics
                 .record_queued(EmitClass::TerminalOutput, data.len());
 
-            let mut was_coalesced = false;
-            state
+            if let Some(existing) = state
                 .pending_terminal
-                .entry(terminal_id.clone())
-                .and_modify(|pending| {
-                    pending.data.push_str(&data);
-                    was_coalesced = true;
-                })
-                .or_insert(PendingTerminalOutput {
+                .iter_mut()
+                .find(|pending| pending.terminal_id == terminal_id)
+            {
+                existing.data.push_str(&data);
+                state.metrics.record_coalesced(EmitClass::TerminalOutput);
+            } else {
+                state.pending_terminal.push_back(PendingTerminalOutput {
                     emit,
                     terminal_id,
                     data,
                     queued_at,
                 });
-
-            if was_coalesced {
-                state.metrics.record_coalesced(EmitClass::TerminalOutput);
             }
         }
         SchedulerCommand::QueueToolUpdate {
@@ -689,23 +765,58 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
                     &tool_call,
                 ),
             );
-            let key = format!("{}\u{001f}{}", message_id, tool_call_id);
-            if state.pending_tool_update.contains_key(&key) {
-                state.metrics.record_coalesced(EmitClass::ToolUpdate);
+
+            // Coalesce with an existing pending ToolUpdate for the same
+            // (message_id, tool_call_id) only if no Delta has been queued after
+            // it, preserving FIFO order across text/reasoning boundaries and
+            // preserving previously populated tool_call / result fields.
+            let mut coalesced = false;
+            for existing in state.pending_chat_events.iter_mut().rev() {
+                match existing {
+                    PendingChatEvent::Delta { .. } => break,
+                    PendingChatEvent::ToolUpdate {
+                        causality_id: existing_causality_id,
+                        message_id: existing_message_id,
+                        tool_call_id: existing_tool_call_id,
+                        status: existing_status,
+                        result: existing_result,
+                        tool_call: existing_tool_call,
+                        ..
+                    } if *existing_message_id == message_id
+                        && *existing_tool_call_id == tool_call_id =>
+                    {
+                        *existing_status = status.clone();
+                        if result.is_some() {
+                            *existing_result = result.clone();
+                        }
+                        if tool_call.is_some() {
+                            *existing_tool_call = tool_call.clone();
+                        }
+                        if causality_id.is_some() {
+                            *existing_causality_id = causality_id.clone();
+                        }
+                        state.metrics.record_coalesced(EmitClass::ToolUpdate);
+                        coalesced = true;
+                        break;
+                    }
+                    PendingChatEvent::ToolUpdate { .. } => {}
+                }
             }
-            state.pending_tool_update.insert(
-                key,
-                PendingToolUpdate {
-                    emit,
-                    causality_id,
-                    message_id,
-                    tool_call_id,
-                    status,
-                    result,
-                    tool_call,
-                    queued_at,
-                },
-            );
+
+            if !coalesced {
+                state
+                    .pending_chat_events
+                    .push_back(PendingChatEvent::ToolUpdate {
+                        emit,
+                        causality_id,
+                        message_id,
+                        tool_call_id,
+                        status,
+                        result,
+                        tool_call,
+                        queued_at,
+                    });
+            }
         }
         SchedulerCommand::QueueToolActivity {
             emit,
@@ -723,22 +834,26 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
                 tool_name,
                 file_path,
                 action,
-                tool_call_id.clone().unwrap_or_default()
+                tool_call_id.as_deref().unwrap_or("")
             );
-            if state.pending_tool_activity.contains_key(&key) {
+            if let Some(existing) = state
+                .pending_tool_activity
+                .iter_mut()
+                .find(|pending| pending.key == key)
+            {
+                existing.emit = emit;
                 state.metrics.record_coalesced(EmitClass::ToolActivity);
-            }
-            state.pending_tool_activity.insert(
-                key,
-                PendingToolActivity {
+            } else {
+                state.pending_tool_activity.push_back(PendingToolActivity {
+                    key,
                     emit,
                     tool_name,
                     file_path,
                     action,
                     tool_call_id,
                     queued_at,
-                },
-            );
+                });
+            }
         }
         SchedulerCommand::QueueExplorerRefresh { emit, queued_at } => {
             state.metrics.record_queued(EmitClass::ExplorerRefresh, 0);
@@ -763,48 +878,82 @@ fn flush(state: &mut SchedulerState, reason: FlushReason) {
     let mut flush_emit: Option<EmitFn> = None;
     let mut batch = Vec::new();
 
-    while let Some(pending) = state.pending_chat.pop_front() {
-        let seq_entry = state
-            .chat_seq_by_message
-            .entry(pending.message_id.clone())
-            .or_insert(0);
-        let seq = *seq_entry;
-        *seq_entry += 1;
-        let event = match pending.kind {
-            ChatDeltaKind::Content => BladeEvent::Chat(ChatEvent::MessageDelta {
-                id: pending.message_id,
-                seq,
-                chunk: pending.chunk,
-                is_final: false,
-            }),
-            ChatDeltaKind::Reasoning => BladeEvent::Chat(ChatEvent::ReasoningDelta {
-                id: pending.message_id,
-                seq,
-                chunk: pending.chunk,
-                is_final: false,
-            }),
-        };
+    while let Some(pending) = state.pending_chat_events.pop_front() {
+        match pending {
+            PendingChatEvent::Delta {
+                emit,
+                causality_id,
+                message_id,
+                kind,
+                chunk,
+                queued_at,
+            } => {
+                let seq_entry = state
+                    .chat_seq_by_message
+                    .entry(message_id.clone())
+                    .or_insert(0);
+                let seq = *seq_entry;
+                *seq_entry += 1;
+                let event = match kind {
+                    ChatDeltaKind::Content => BladeEvent::Chat(ChatEvent::MessageDelta {
+                        id: message_id,
+                        seq,
+                        chunk,
+                        is_final: false,
+                    }),
+                    ChatDeltaKind::Reasoning => BladeEvent::Chat(ChatEvent::ReasoningDelta {
+                        id: message_id,
+                        seq,
+                        chunk,
+                        is_final: false,
+                    }),
+                };
 
-        let class = match pending.kind {
-            ChatDeltaKind::Content => EmitClass::ChatMessageDelta,
-            ChatDeltaKind::Reasoning => EmitClass::ChatReasoningDelta,
-        };
-        if flush_emit.is_none() {
-            flush_emit = Some(pending.emit.clone());
+                let class = match kind {
+                    ChatDeltaKind::Content => EmitClass::ChatMessageDelta,
+                    ChatDeltaKind::Reasoning => EmitClass::ChatReasoningDelta,
+                };
+                if flush_emit.is_none() {
+                    flush_emit = Some(emit);
+                }
+                batch.push(PendingTransportEnvelope {
+                    class,
+                    envelope: build_envelope(causality_id, event),
+                    queued_at,
+                });
+            }
+            PendingChatEvent::ToolUpdate {
+                emit,
+                causality_id,
+                message_id,
+                tool_call_id,
+                status,
+                result,
+                tool_call,
+                queued_at,
+            } => {
+                if flush_emit.is_none() {
+                    flush_emit = Some(emit);
+                }
+                batch.push(PendingTransportEnvelope {
+                    class: EmitClass::ToolUpdate,
+                    envelope: build_envelope(
+                        causality_id,
+                        BladeEvent::Chat(ChatEvent::ToolUpdate {
+                            message_id,
+                            tool_call_id,
+                            status,
+                            result,
+                            tool_call,
+                        }),
+                    ),
+                    queued_at,
+                });
+            }
         }
-        batch.push(PendingTransportEnvelope {
-            class,
-            envelope: build_envelope(pending.causality_id, event),
-            queued_at: pending.queued_at,
-        });
     }
 
-    let drained_terminal: Vec<_> = state
-        .pending_terminal
-        .drain()
-        .map(|(_, pending)| pending)
-        .collect();
-    for pending in drained_terminal {
+    while let Some(pending) = state.pending_terminal.pop_front() {
         let seq = state
             .terminal_seq
             .entry(pending.terminal_id.clone())
@@ -816,7 +965,7 @@ fn flush(state: &mut SchedulerState, reason: FlushReason) {
         });
         *seq += 1;
         if flush_emit.is_none() {
-            flush_emit = Some(pending.emit.clone());
+            flush_emit = Some(pending.emit);
         }
         batch.push(PendingTransportEnvelope {
             class: EmitClass::TerminalOutput,
@@ -825,39 +974,9 @@ fn flush(state: &mut SchedulerState, reason: FlushReason) {
         });
     }
 
-    let drained_tool_updates: Vec<_> = state
-        .pending_tool_update
-        .drain()
-        .map(|(_, pending)| pending)
-        .collect();
-    for pending in drained_tool_updates {
+    while let Some(pending) = state.pending_tool_activity.pop_front() {
         if flush_emit.is_none() {
-            flush_emit = Some(pending.emit.clone());
-        }
-        batch.push(PendingTransportEnvelope {
-            class: EmitClass::ToolUpdate,
-            envelope: build_envelope(
-                pending.causality_id,
-                BladeEvent::Chat(ChatEvent::ToolUpdate {
-                    message_id: pending.message_id,
-                    tool_call_id: pending.tool_call_id,
-                    status: pending.status,
-                    result: pending.result,
-                    tool_call: pending.tool_call,
-                }),
-            ),
-            queued_at: pending.queued_at,
-        });
-    }
-
-    let drained_tool_activity: Vec<_> = state
-        .pending_tool_activity
-        .drain()
-        .map(|(_, pending)| pending)
-        .collect();
-    for pending in drained_tool_activity {
-        if flush_emit.is_none() {
-            flush_emit = Some(pending.emit.clone());
+            flush_emit = Some(pending.emit);
         }
         batch.push(PendingTransportEnvelope {
             class: EmitClass::ToolActivity,
@@ -910,6 +1029,16 @@ pub fn emit_envelope<R: Runtime>(app: &tauri::AppHandle<R>, envelope: BladeEvent
 
 pub fn reset_chat_stream() {
     let _ = sender().send(SchedulerCommand::ResetChatStream);
+}
+
+/// Synchronously flushes all queued scheduler events so direct Tauri window
+/// events (`chat-done`, `command-executed`, `tool-execution-completed`, etc.)
+/// cannot overtake earlier-queued deltas or tool updates.
+pub fn flush_now() {
+    let (tx, rx) = mpsc::sync_channel(0);
+    if sender().send(SchedulerCommand::Flush { reply: tx }).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_millis(250));
+    }
 }
 
 pub fn queue_chat_message_delta<R: Runtime>(
@@ -1052,7 +1181,178 @@ mod tests {
         );
 
         assert!(!should_flush_on_age(&state));
-        state.pending_chat.front_mut().unwrap().queued_at = Instant::now() - CHAT_FLUSH_INTERVAL;
+        if let Some(PendingChatEvent::Delta { queued_at, .. }) =
+            state.pending_chat_events.front_mut()
+        {
+            *queued_at = Instant::now() - CHAT_FLUSH_INTERVAL;
+        }
+        assert!(should_flush_on_age(&state));
+    }
+
+    #[test]
+    fn chat_deltas_and_tool_updates_preserve_exact_interleaved_order() {
+        let emitted_events = Arc::new(Mutex::new(Vec::<BladeEvent>::new()));
+        let recorded_events = Arc::clone(&emitted_events);
+        let emit: EmitFn = Arc::new(move |transport| {
+            let mut events = recorded_events.lock().expect("event collector lock");
+            match transport {
+                BladeEventTransport::Single(envelope) => events.push(envelope.event),
+                BladeEventTransport::Batch(envelopes) => {
+                    events.extend(envelopes.into_iter().map(|envelope| envelope.event));
+                }
+            }
+        });
+        let mut state = SchedulerState::default();
+        let now = Instant::now();
+
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueChatDelta {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                kind: ChatDeltaKind::Content,
+                chunk: "Before tools ".to_string(),
+                queued_at: now,
+            },
+        );
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueChatDelta {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                kind: ChatDeltaKind::Content,
+                chunk: "coalesced".to_string(),
+                queued_at: now,
+            },
+        );
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueToolUpdate {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                tool_call_id: "call-1".to_string(),
+                status: "executing".to_string(),
+                result: None,
+                tool_call: Some(ToolCall {
+                    id: "call-1".to_string(),
+                    typ: "function".to_string(),
+                    function: crate::protocol::ToolFunction {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\":\"a.rs\"}".to_string(),
+                    },
+                    status: Some("executing".to_string()),
+                    result: None,
+                }),
+                queued_at: now,
+            },
+        );
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueToolUpdate {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                tool_call_id: "call-2".to_string(),
+                status: "executing".to_string(),
+                result: None,
+                tool_call: None,
+                queued_at: now,
+            },
+        );
+        // Rapid update to call-1 without intervening delta should coalesce
+        // in-place while preserving tool_call and its position before call-2.
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueToolUpdate {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                tool_call_id: "call-1".to_string(),
+                status: "complete".to_string(),
+                result: Some("ok".to_string()),
+                tool_call: None,
+                queued_at: now,
+            },
+        );
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueChatDelta {
+                emit: Arc::clone(&emit),
+                causality_id: Some("assistant-1".to_string()),
+                message_id: "assistant-1".to_string(),
+                kind: ChatDeltaKind::Content,
+                chunk: "After tools".to_string(),
+                queued_at: now,
+            },
+        );
+
+        flush(&mut state, FlushReason::Manual);
+
+        let events = emitted_events.lock().expect("event collector lock");
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            &events[0],
+            BladeEvent::Chat(ChatEvent::MessageDelta { chunk, seq: 0, .. })
+                if chunk == "Before tools coalesced"
+        ));
+        assert!(matches!(
+            &events[1],
+            BladeEvent::Chat(ChatEvent::ToolUpdate {
+                tool_call_id,
+                status,
+                result,
+                tool_call,
+                ..
+            }) if tool_call_id == "call-1"
+                && status == "complete"
+                && result.as_deref() == Some("ok")
+                && tool_call.is_some()
+        ));
+        assert!(matches!(
+            &events[2],
+            BladeEvent::Chat(ChatEvent::ToolUpdate { tool_call_id, .. })
+                if tool_call_id == "call-2"
+        ));
+        assert!(matches!(
+            &events[3],
+            BladeEvent::Chat(ChatEvent::MessageDelta { chunk, seq: 1, .. })
+                if chunk == "After tools"
+        ));
+    }
+
+    #[test]
+    fn oldest_non_chat_age_uses_oldest_item_not_newest() {
+        let mut state = SchedulerState::default();
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueToolUpdate {
+                emit: no_op_emit(),
+                causality_id: None,
+                message_id: "assistant-1".to_string(),
+                tool_call_id: "call-old".to_string(),
+                status: "executing".to_string(),
+                result: None,
+                tool_call: None,
+                queued_at: Instant::now() - FRAME_FLUSH_INTERVAL - Duration::from_millis(5),
+            },
+        );
+        handle_command(
+            &mut state,
+            SchedulerCommand::QueueToolUpdate {
+                emit: no_op_emit(),
+                causality_id: None,
+                message_id: "assistant-1".to_string(),
+                tool_call_id: "call-new".to_string(),
+                status: "executing".to_string(),
+                result: None,
+                tool_call: None,
+                queued_at: Instant::now(),
+            },
+        );
+
         assert!(should_flush_on_age(&state));
     }
 

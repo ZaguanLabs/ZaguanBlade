@@ -1051,6 +1051,8 @@ pub async fn approve_single_command<R: Runtime>(
                                 crate::tools::ToolResult::skipped(&error_msg),
                             ));
 
+                            // Flush queued ToolUpdate events before direct completion event.
+                            crate::blade_event_scheduler::flush_now();
                             // Emit tool-execution-completed for UI update
                             let _ = app_handle.emit(
                                 "tool-execution-completed",
@@ -1121,6 +1123,10 @@ pub fn submit_command_result(
                 let is_skipped = result.skipped;
                 batch.file_results.push((cmd.call.clone(), result));
 
+                // Flush queued ToolUpdate events before direct command-executed
+                // and tool-execution-completed events so the UI already knows
+                // the owning tool call.
+                crate::blade_event_scheduler::flush_now();
                 // Emit command-executed event with RAW output for UI display
                 // (ansi-to-react will render ANSI color codes)
                 let _ = app_handle.emit(

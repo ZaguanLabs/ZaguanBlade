@@ -773,6 +773,9 @@ pub fn create_terminal<R: Runtime>(
 
             // 3. Process EXITED sentinels last → takes the accumulated output.
             for (call_id, exit_code) in &sentinel_result.exited {
+                // Flush queued PTY output so the frontend sees trailing output
+                // before receiving the direct blade-cmd-exited event.
+                crate::blade_event_scheduler::flush_now();
                 let output = std::mem::take(cmd_output_buffer);
                 if active_cmd.as_deref() == Some(call_id.as_str()) {
                     *active_cmd = None;

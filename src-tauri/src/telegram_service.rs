@@ -1,6 +1,7 @@
 use crate::protocol::ToolCall;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
@@ -9,6 +10,13 @@ use tokio::task::JoinHandle;
 static POLLING_TASK: LazyLock<Mutex<Option<JoinHandle<()>>>> = LazyLock::new(|| Mutex::new(None));
 static ACTIVE_INTERACTION: LazyLock<Mutex<Option<ActiveInteraction>>> =
     LazyLock::new(|| Mutex::new(None));
+static HAS_ACTIVE_INTERACTION: AtomicBool = AtomicBool::new(false);
+static TELEGRAM_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(Client::new);
+
+#[inline]
+pub fn has_active_interaction() -> bool {
+    HAS_ACTIVE_INTERACTION.load(Ordering::Relaxed)
+}
 
 #[derive(Deserialize, Debug)]
 struct UpdateResponse {
@@ -180,6 +188,7 @@ async fn handle_message(app_handle: &AppHandle, client: &Client, token: &str, ms
             last_update_time: std::time::Instant::now(),
             needs_flush: false,
         });
+        HAS_ACTIVE_INTERACTION.store(true, Ordering::Release);
 
         // Broadcast an event so frontend can forward the command to the chat orchestrator
         let _ = app_handle.emit("telegram_command", text.clone());
@@ -318,8 +327,7 @@ pub async fn update_telegram_text<R: tauri::Runtime>(app_handle: &AppHandle<R>, 
     let mut int_guard = ACTIVE_INTERACTION.lock().await;
     if let Some(int) = int_guard.as_mut() {
         int.accumulated_text.push_str(chunk);
-        let client = Client::new();
-        flush_interaction(&client, &token, int, false).await;
+        flush_interaction(&TELEGRAM_HTTP_CLIENT, &token, int, false).await;
     }
 }
 
@@ -336,8 +344,7 @@ pub async fn update_telegram_reasoning<R: tauri::Runtime>(app_handle: &AppHandle
     let mut int_guard = ACTIVE_INTERACTION.lock().await;
     if let Some(int) = int_guard.as_mut() {
         int.reasoning_text.push_str(chunk);
-        let client = Client::new();
-        flush_interaction(&client, &token, int, false).await;
+        flush_interaction(&TELEGRAM_HTTP_CLIENT, &token, int, false).await;
     }
 }
 
@@ -357,9 +364,8 @@ pub async fn update_telegram_tools<R: tauri::Runtime>(
     let mut int_guard = ACTIVE_INTERACTION.lock().await;
     if let Some(int) = int_guard.as_mut() {
         int.tool_status = tool_calls.iter().map(format_tool_call).collect();
-        let client = Client::new();
         // Force update on tool status changes
-        flush_interaction(&client, &token, int, true).await;
+        flush_interaction(&TELEGRAM_HTTP_CLIENT, &token, int, true).await;
     }
 }
 
@@ -378,10 +384,11 @@ pub async fn complete_telegram_interaction<R: tauri::Runtime>(
 
     let mut int_guard = ACTIVE_INTERACTION.lock().await;
     if let Some(mut int) = int_guard.take() {
-        let client = Client::new();
-        flush_interaction(&client, &token, &mut int, true).await;
+        HAS_ACTIVE_INTERACTION.store(false, Ordering::Release);
+        flush_interaction(&TELEGRAM_HTTP_CLIENT, &token, &mut int, true).await;
         true
     } else {
+        HAS_ACTIVE_INTERACTION.store(false, Ordering::Release);
         false
     }
 }
