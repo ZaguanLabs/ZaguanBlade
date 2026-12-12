@@ -6,7 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { exists } from '@tauri-apps/plugin-fs';
 import { EditorPanel, type EditorContentState } from './EditorPanel';
-import { TerminalPane, TerminalPaneHandle } from './TerminalPane';
+import { TerminalPane, type TerminalPaneHandle, type TerminalPaneState } from './TerminalPane';
 import { AppBar } from './AppBar';
 import { Clock, GitBranch, Settings } from 'lucide-react';
 import { SettingsModalLazy } from './SettingsModalLazy';
@@ -400,7 +400,7 @@ function useLayoutEventsForLayout(...args: Parameters<typeof useLayoutEvents>) {
 }
 
 function useProjectStateDisabled(..._args: Parameters<typeof useProjectState>) {
-    return { loaded: true, isClosing: false };
+    return { loaded: true, isClosing: false, saveState: async () => {} };
 }
 
 function useProjectStateForLayout(...args: Parameters<typeof useProjectState>) {
@@ -750,36 +750,6 @@ const AppLayoutInner: React.FC = () => {
         );
     }, [chat, t]);
 
-    const handleOpenProject = useCallback(async () => {
-        try {
-            const selected = await open({
-                directory: true,
-                multiple: false,
-                title: t('fileTree.openProject'),
-            });
-            if (!selected || Array.isArray(selected)) {
-                return;
-            }
-
-            await invoke('open_workspace', { path: selected });
-            setWorkspacePath(selected);
-            setProjectId(await invoke<string | null>('get_project_id', { workspacePath: selected }));
-            setShowStorageSetup(false);
-            setTabs([]);
-            setActiveTabId(null);
-            editorBufferRegistryRef.current = {};
-            pendingTabContentStateRef.current = null;
-            if (pendingTabContentTimerRef.current) {
-                clearTimeout(pendingTabContentTimerRef.current);
-                pendingTabContentTimerRef.current = null;
-            }
-            setActiveSidebar('explorer');
-            setIsSidebarOpen(true);
-        } catch (error) {
-            console.error('[Layout] Failed to open project:', error);
-        }
-    }, [setActiveTabId, setTabs, t]);
-
     const flushPendingTabContentState = useCallback((tabId?: string | null) => {
         const pending = pendingTabContentStateRef.current;
         if (!pending) {
@@ -1116,15 +1086,9 @@ const AppLayoutInner: React.FC = () => {
         window.dispatchEvent(new CustomEvent('uncommitted-changes-updated'));
     }, [setSelectedModelId, setTerminalHeight, setChatPanelWidth, setTabs, setActiveTabId]);
 
-    // Get terminal state for persistence
-    const getTerminalState = useCallback(() => {
-        if (terminalPaneRef.current) {
-            return terminalPaneRef.current.getTerminalState();
-        }
-        return { terminals: [], activeId: 'term-1' };
-    }, []);
-
-    const terminalState = getTerminalState();
+    const [terminalState, setTerminalState] = useState<TerminalPaneState>({
+        terminals: [], activeId: '',
+    });
     const activeEditorContentState = activeTab?.type === 'file'
         ? getEditorContentSnapshotForMirror(editorBufferRegistryRef.current, activeTab)
         : null;
@@ -1199,20 +1163,63 @@ const AppLayoutInner: React.FC = () => {
     }, [requestShutdownDecision, requestShutdownSaveErrorAck, t, tabs]);
 
     // Project state persistence
-    const { loaded: stateLoaded, isClosing } = useProjectStateForLayout({
-            projectPath: workspacePath,
-            tabs: tabs.map(t => ({ id: t.id, title: t.title, type: t.type, path: t.path })),
-            activeTabId,
-            selectedModelId,
-            terminals: terminalState.terminals,
-            activeTerminalId: terminalState.activeId,
-            terminalHeight,
-            chatPanelWidth,
-            initialState: bootstrap ? bootstrap.project_state : undefined,
-            initialStateProjectPath: bootstrap?.core_state.workspace.path ?? null,
-            onStateLoaded: handleStateLoaded,
-            beforeShutdown: handleBeforeShutdown,
-        });
+    const { loaded: stateLoaded, isClosing, saveState } = useProjectStateForLayout({
+        projectPath: workspacePath,
+        tabs,
+        activeTabId,
+        selectedModelId,
+        terminals: terminalState.terminals,
+        activeTerminalId: terminalState.activeId,
+        terminalHeight,
+        chatPanelWidth,
+        initialState: bootstrap ? bootstrap.project_state : undefined,
+        initialStateProjectPath: bootstrap?.core_state.workspace.path ?? null,
+        onStateLoaded: handleStateLoaded,
+        beforeShutdown: handleBeforeShutdown,
+    });
+
+    const openProjectPath = useCallback(async (selected: string) => {
+        // Selecting the current project won't trigger a state reload. Keep its
+        // open tabs and unsaved editor buffers intact.
+        if (selected === workspacePath) {
+            setActiveSidebar('explorer');
+            setIsSidebarOpen(true);
+            return;
+        }
+        // Save before changing the backend workspace and its pending AI edits.
+        await saveState();
+        await invoke('open_workspace', { path: selected });
+        setWorkspacePath(selected);
+        setShowStorageSetup(false);
+        setTabs([]);
+        setActiveTabId(null);
+        editorBufferRegistryRef.current = {};
+        pendingTabContentStateRef.current = null;
+        if (pendingTabContentTimerRef.current) {
+            clearTimeout(pendingTabContentTimerRef.current);
+            pendingTabContentTimerRef.current = null;
+        }
+        setActiveSidebar('explorer');
+        setIsSidebarOpen(true);
+        setProjectId(await invoke<string | null>('get_project_id', { workspacePath: selected }));
+    }, [saveState, setActiveTabId, setTabs, workspacePath]);
+
+    const handleOpenProject = useCallback(async () => {
+        try {
+            const selected = await open({
+                directory: true,
+                multiple: false,
+                title: t('fileTree.openProject'),
+            });
+            if (!selected || Array.isArray(selected)) {
+                return;
+            }
+
+            await openProjectPath(selected);
+        } catch (error) {
+            console.error('[Layout] Failed to open project:', error);
+        }
+    }, [openProjectPath, t]);
 
     // Cache warmup (Blade Protocol v2.1 + context prefetch)
     // Automatically warms cache on launch, model change, workspace change,
@@ -1573,7 +1580,11 @@ const AppLayoutInner: React.FC = () => {
                     >
                     {hasOpenedSidebar && activeSidebar === 'explorer' && (
                         <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingExplorer', 'Loading explorer...')}</div>}>
-                            <ExplorerPanel onFileSelect={handleExplorerFileSelect} activeFile={tabs.find(t => t.id === activeTabId)?.path || null} />
+                            <ExplorerPanel
+                                onFileSelect={handleExplorerFileSelect}
+                                onOpenPath={openProjectPath}
+                                activeFile={tabs.find(t => t.id === activeTabId)?.path || null}
+                            />
                         </Suspense>
                     )}
                     {hasOpenedSidebar && activeSidebar === 'git' && (
@@ -1714,7 +1725,11 @@ const AppLayoutInner: React.FC = () => {
                                     />
                                 </div>
                                 <div className="flex-1 min-h-0 overflow-hidden">
-                                    <TerminalPane ref={terminalPaneRef} workspaceRoot={workspacePath} />
+                                    <TerminalPane
+                                        ref={terminalPaneRef}
+                                        workspaceRoot={workspacePath}
+                                        onStateChange={setTerminalState}
+                                    />
                                 </div>
                             </div>
                         )}

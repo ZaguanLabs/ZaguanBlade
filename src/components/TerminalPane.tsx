@@ -24,16 +24,21 @@ interface PersistedTerminalTab {
     cwd?: string;
 }
 
+export interface TerminalPaneState {
+    terminals: PersistedTerminalTab[];
+    activeId: string;
+}
+
 export interface TerminalPaneHandle {
-    getTerminalState: () => { terminals: PersistedTerminalTab[]; activeId: string };
     restoreTerminals: (terminals: PersistedTerminalTab[], activeId?: string) => void;
 }
 
 interface TerminalPaneProps {
     workspaceRoot?: string | null;
+    onStateChange?: (state: TerminalPaneState) => void;
 }
 
-export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(({ workspaceRoot = null }, ref) => {
+export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(({ workspaceRoot = null, onStateChange }, ref) => {
     const { t } = useTranslation();
     const [terminals, setTerminals] = useState<TerminalTab[]>([]);
     const [activeId, setActiveId] = useState<string>("");
@@ -46,17 +51,20 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(({
         return parts[parts.length - 1] || fallback;
     }, [t]);
 
-    useImperativeHandle(ref, () => ({
-        getTerminalState: () => {
-            const persistedTerminals = terminals
-                .filter((term) => !term.transient)
-                .map(({ id, title, cwd }) => ({ id, title, cwd }));
+    // Changes inside the pane (including cwd events) do not render Layout.
+    // Publish only the fields that can safely be restored next session.
+    useEffect(() => {
+        if (!onStateChange) return;
+        const persisted = terminals
+            .filter(term => !term.transient)
+            .map(({ id, title, cwd }) => ({ id, title, cwd }));
+        onStateChange({
+            terminals: persisted,
+            activeId: persisted.some(term => term.id === activeId) ? activeId : (persisted[0]?.id || ""),
+        });
+    }, [terminals, activeId, onStateChange]);
 
-            return {
-                terminals: persistedTerminals,
-                activeId: persistedTerminals.some((term) => term.id === activeId) ? activeId : (persistedTerminals[0]?.id || ""),
-            };
-        },
+    useImperativeHandle(ref, () => ({
         restoreTerminals: (restoredTerminals: PersistedTerminalTab[], restoredActiveId?: string) => {
             if (restoredTerminals.length > 0) {
                 const normalized = restoredTerminals.map((term) =>
@@ -72,7 +80,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(({
                 setActiveId("");
             }
         },
-    }), [terminals, activeId, getTitleFromCwd]);
+    }), [getTitleFromCwd]);
 
     // Set initial terminal cwd/title to workspace root if available
     useEffect(() => {

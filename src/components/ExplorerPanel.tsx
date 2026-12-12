@@ -14,9 +14,10 @@ import { formatUnknownBackendError } from '../utils/backendErrors';
 interface ExplorerPanelProps {
     onFileSelect: (path: string, line?: number, character?: number) => void;
     activeFile: string | null;
+    onOpenPath: (path: string) => Promise<void>;
 }
 
-export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, activeFile }) => {
+export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, activeFile, onOpenPath }) => {
     const { t } = useTranslation();
     const [roots, setRoots] = useState<FileEntry[]>([]);
     const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
@@ -85,7 +86,7 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, acti
     const [pathInput, setPathInput] = useState('');
     const openSpecificPath = async () => {
         try {
-            await invoke('open_workspace', { path: pathInput });
+            await onOpenPath(pathInput);
             loadRoot();
         } catch (e) {
             console.error(e);
