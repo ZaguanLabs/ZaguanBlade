@@ -1322,4 +1322,33 @@ mod tests {
         assert!(store.save_conversation(&conversation).is_err());
         assert!(!temp.path().join("outside").exists());
     }
+
+    #[test]
+    fn save_delta_and_load_preserves_chronological_message_blocks() {
+        let temp = TempDir::new().unwrap();
+        let mut store = ConversationStore::new(temp.path().join("conversations")).unwrap();
+
+        let mut history = crate::conversation::ConversationHistory::new();
+        history.metadata.id = "blocks-roundtrip".to_string();
+        history.push(ChatMessage::new(ChatRole::User, "Fix the bug".to_string()));
+
+        let mut assistant = ChatMessage::new(ChatRole::Assistant, String::new());
+        assistant.append_reasoning_block("Inspecting file first");
+        assistant.append_text_block("Let me check the file.");
+        assistant.append_tool_call_block("tc-1", "read_file");
+        assistant.append_text_block("Found the root cause.");
+        assistant.content = "Let me check the file.Found the root cause.".to_string();
+        assistant.reasoning = Some("Inspecting file first".to_string());
+        let expected_blocks = assistant.blocks.clone().unwrap();
+        assert_eq!(expected_blocks.len(), 4);
+        history.push(assistant);
+
+        let delta = ConversationDelta::from_history(&history, 0);
+        store.save_delta(delta).unwrap();
+
+        let loaded = store.load_conversation("blocks-roundtrip").unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        let reloaded_assistant: ChatMessage = loaded.messages[1].clone().into();
+        assert_eq!(reloaded_assistant.blocks, Some(expected_blocks));
+    }
 }

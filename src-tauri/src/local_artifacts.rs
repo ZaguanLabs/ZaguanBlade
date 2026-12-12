@@ -170,8 +170,8 @@ impl LocalArtifactStore {
             .map_err(|e| format!("Failed to serialize conversation: {}", e))?;
         crate::conversation_store::atomic_write(&path, json.as_bytes())?;
 
-        // Update SQLite index
-        let index = LocalIndex::open(&self.project_path)
+        // Update SQLite index in a single atomic transaction
+        let mut index = LocalIndex::open(&self.project_path)
             .map_err(|e| format!("Failed to open index: {}", e))?;
 
         let conv_index = ConversationIndex {
@@ -185,14 +185,10 @@ impl LocalArtifactStore {
             artifact_path: path.to_string_lossy().to_string(),
         };
 
-        index
-            .upsert_conversation(&conv_index)
-            .map_err(|e| format!("Failed to update index: {}", e))?;
-
-        // Index code references from messages
+        let mut code_refs = Vec::new();
         for msg in &artifact.messages {
             for code_ref in &msg.code_references {
-                let ref_index = CodeReferenceIndex {
+                code_refs.push(CodeReferenceIndex {
                     id: 0,
                     conversation_id: artifact.conversation_id.clone(),
                     message_id: msg.id.clone(),
@@ -201,14 +197,13 @@ impl LocalArtifactStore {
                     end_line: code_ref.lines.1,
                     context: code_ref.context.clone(),
                     created_at: msg.timestamp.clone(),
-                };
-                let _ = index.insert_code_reference(&ref_index);
+                });
             }
         }
 
-        // Index moments
+        let mut moments = Vec::with_capacity(artifact.moments.len());
         for moment in &artifact.moments {
-            let moment_index = MomentIndex {
+            moments.push(MomentIndex {
                 id: moment.id.clone(),
                 conversation_id: artifact.conversation_id.clone(),
                 moment_type: moment.moment_type.clone(),
@@ -218,9 +213,12 @@ impl LocalArtifactStore {
                 created_at: moment.timestamp.clone(),
                 relevance_score: moment.relevance_score,
                 artifact_path: self.moment_path(&moment.id).to_string_lossy().to_string(),
-            };
-            let _ = index.upsert_moment(&moment_index);
+            });
         }
+
+        index
+            .save_conversation_index(&conv_index, &code_refs, &moments)
+            .map_err(|e| format!("Failed to update index: {}", e))?;
 
         Ok(())
     }
@@ -431,5 +429,57 @@ mod tests {
 
         let content = resolve_code_reference(project_path, &code_ref).unwrap();
         assert_eq!(content, "line 2\nline 3\nline 4");
+    }
+
+    #[test]
+    fn save_conversation_is_transactional_and_idempotent_across_resaves() {
+        let temp = tempdir().unwrap();
+        let project_path = temp.path();
+        crate::project_settings::init_zblade_dir(project_path).unwrap();
+
+        let store = LocalArtifactStore::new(project_path);
+        let mut artifact = ConversationArtifact::new(
+            "conv_txn".to_string(),
+            "proj_txn".to_string(),
+            "Transactional Save".to_string(),
+        );
+        artifact.add_message(Message {
+            id: "msg_1".to_string(),
+            role: "assistant".to_string(),
+            content: "Updated src/app.ts:12-20".to_string(),
+            timestamp: "2026-05-03T12:00:00Z".to_string(),
+            code_references: vec![CodeReference {
+                file: "src/app.ts".to_string(),
+                lines: (12, 20),
+                git_hash: None,
+                context: Some("Initial context".to_string()),
+                diff: None,
+            }],
+        });
+        artifact.moments.push(Moment {
+            id: "mom_1".to_string(),
+            moment_type: "decision".to_string(),
+            content: "Use single SQLite transaction".to_string(),
+            context: Some("End-of-turn persistence".to_string()),
+            message_id: Some("msg_1".to_string()),
+            tags: vec!["sqlite".to_string()],
+            code_references: vec![],
+            timestamp: "2026-05-03T12:00:00Z".to_string(),
+            relevance_score: 0.9,
+        });
+
+        store.save_conversation(&artifact).unwrap();
+        // Update context and re-save: must update in place without duplicating code_references.
+        artifact.messages[0].code_references[0].context = Some("Refined context".to_string());
+        store.save_conversation(&artifact).unwrap();
+
+        let index = LocalIndex::open(project_path).unwrap();
+        let refs = index.get_references_for_conversation("conv_txn").unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].context.as_deref(), Some("Refined context"));
+
+        let moments = index.search_moments("transaction", 10).unwrap();
+        assert_eq!(moments.len(), 1);
+        assert_eq!(moments[0].id, "mom_1");
     }
 }

@@ -330,8 +330,11 @@ pub enum DrainResult {
         percent: i32,
     },
     ToolCalls(Vec<ToolCall>, Option<String>),
-    ToolCreated(ChatMessage, Vec<ToolCall>),
-    ToolStatusUpdate(ChatMessage),
+    ToolCreated(String, Vec<ToolCall>),
+    ToolStatusUpdate {
+        message_id: String,
+        tool_calls: Vec<ToolCall>,
+    },
     ToolActivity {
         tool_name: String,
         file_path: String,
@@ -478,7 +481,6 @@ pub struct ChatManager {
     pub mode_source: Option<String>,
     abort_handle: Option<tokio::task::AbortHandle>,
     pub accumulated_tool_calls: Vec<ToolCall>,
-    pub updated_assistant_message: Option<ChatMessage>,
     pub message_seq: u64, // v1.1: sequence number for MessageDelta events
     pub pending_results: std::collections::VecDeque<DrainResult>,
     ws_client: Option<Arc<BladeWsClient>>, // Persistent connection for the conversation
@@ -536,7 +538,6 @@ impl ChatManager {
             mode_source: None,
             abort_handle: None,
             accumulated_tool_calls: Vec::new(),
-            updated_assistant_message: None,
             message_seq: 0,
             pending_results: std::collections::VecDeque::new(),
             ws_client: None,
@@ -586,7 +587,7 @@ impl ChatManager {
         conversation: &ConversationHistory,
         exclude_latest_user: bool,
     ) -> Vec<serde_json::Value> {
-        let messages = conversation.get_messages();
+        let messages = conversation.messages_ref();
         let latest_user_idx = if exclude_latest_user {
             messages
                 .iter()
@@ -842,7 +843,6 @@ impl ChatManager {
         self.reasoning_parser.reset();
         self.xml_buffer.clear();
         self.accumulated_tool_calls.clear();
-        self.updated_assistant_message = None;
         self.message_seq = 0; // v1.1: reset sequence counter for new message
         self.pending_done_without_tools = false;
         self.stop_requested = false;
@@ -977,18 +977,16 @@ impl ChatManager {
             ),
         };
 
-        // Get last user message
-        let user_message = conversation
-            .get_messages()
-            .iter()
-            .rev()
-            .find(|m| m.role == ChatRole::User)
+        // Get last user message and its images in a single zero-copy scan
+        let last_user = conversation.iter().rev().find(|m| m.role == ChatRole::User);
+        let user_message = last_user
             .map(|m| {
                 m.backend_content
                     .clone()
                     .unwrap_or_else(|| m.content.clone())
             })
             .unwrap_or_default();
+        let user_images = last_user.and_then(|m| m.images.clone());
 
         // Close any existing WebSocket connection before starting a new one
         if let Some(old_client) = self.ws_client.take() {
@@ -1035,13 +1033,6 @@ impl ChatManager {
         let (tx, rx) = mpsc::channel();
         let tx = ProviderEventSender::new(tx, self.event_notify.clone());
         self.provider_event_tx = Some(tx.clone());
-
-        let user_images = conversation
-            .get_messages()
-            .iter()
-            .rev()
-            .find(|m| m.role == ChatRole::User)
-            .and_then(|m| m.images.clone());
 
         let ws_workspace_path = workspace.map(|p| p.to_string_lossy().to_string());
 
@@ -1662,8 +1653,8 @@ impl ChatManager {
         }
 
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
-        for msg in conversation.get_messages() {
-            if is_semantically_empty_message(&msg) {
+        for msg in conversation.iter() {
+            if is_semantically_empty_message(msg) {
                 continue;
             }
             if let Some(tool_calls) = msg.tool_calls.as_ref() {
@@ -1673,8 +1664,8 @@ impl ChatManager {
             }
         }
 
-        for msg in conversation.get_messages() {
-            if is_semantically_empty_message(&msg) {
+        for msg in conversation.iter() {
+            if is_semantically_empty_message(msg) {
                 continue;
             }
             let (role, content, tool_call_id) = match msg.role {
@@ -2178,8 +2169,8 @@ impl ChatManager {
         }
 
         // Convert conversation history to OpenAI format
-        for msg in conversation.get_messages() {
-            if is_semantically_empty_message(&msg) {
+        for msg in conversation.iter() {
+            if is_semantically_empty_message(msg) {
                 continue;
             }
             match msg.role {
@@ -2676,16 +2667,16 @@ impl ChatManager {
             conversation.push(tool_msg);
         }
 
-        // Update tool call status in the assistant message and store for emission
+        // Update tool call status in assistant messages and emit delta-only updates
         // RFC: Large Tool Result Handling - truncate in local mode
-        if let Some(updated_assistant) =
-            conversation.update_tool_call_status_with_truncation(results, is_local_mode)
+        for (message_id, updated_calls) in
+            conversation.update_tool_call_status_deltas(results, is_local_mode)
         {
             self.pending_results
-                .push_back(DrainResult::ToolStatusUpdate(updated_assistant));
-            self.updated_assistant_message = None;
-        } else {
-            self.updated_assistant_message = None;
+                .push_back(DrainResult::ToolStatusUpdate {
+                    message_id,
+                    tool_calls: updated_calls,
+                });
         }
         self.sync_ws_conversation_messages(conversation);
     }
@@ -2832,8 +2823,9 @@ impl ChatManager {
         // assistant placeholder here. Without it, the next streamed chunks reuse
         // the pre-tool assistant message id and the final response renders inline
         // with the earlier text instead of as the trailing assistant turn.
+        // Note: record_tool_results() already synced ws_conversation_messages and
+        // empty placeholders are filtered out by to_blade_conversation_messages().
         Self::ensure_assistant_placeholder(conversation);
-        self.sync_ws_conversation_messages(conversation);
 
         // Send tool results through the existing WebSocket connection
         // No need to create a new connection - reuse the one from start_stream
@@ -2933,11 +2925,6 @@ impl ChatManager {
                 if let Some(id) = msg_id {
                     self.pending_results
                         .push_back(DrainResult::MessageCompleted(id));
-                }
-
-                if let Some(msg) = self.updated_assistant_message.take() {
-                    self.pending_results
-                        .push_back(DrainResult::ToolStatusUpdate(msg));
                 }
 
                 return self
@@ -3220,8 +3207,9 @@ impl ChatManager {
                             }
                         }
 
+                        let msg_id = last.id.clone().unwrap_or_else(|| "unknown".to_string());
                         self.pending_results
-                            .push_back(DrainResult::ToolCreated(last.clone(), calls_for_emit));
+                            .push_back(DrainResult::ToolCreated(msg_id, calls_for_emit));
                     }
                 }
                 ProviderEvent::Progress {
@@ -3347,7 +3335,7 @@ impl ChatManager {
                                 .push_back(DrainResult::Update(mid, message));
                         }
 
-                        let mut updated_tools = false;
+                        let mut updated_calls: Vec<ToolCall> = Vec::new();
                         if let Some(calls) = last.tool_calls.as_mut() {
                             for call in calls {
                                 if call.status.as_deref() == Some("executing") {
@@ -3356,13 +3344,17 @@ impl ChatManager {
                                         "Server disconnected before this tool could run."
                                             .to_string(),
                                     );
-                                    updated_tools = true;
+                                    updated_calls.push(call.clone());
                                 }
                             }
                         }
-                        if updated_tools {
+                        if !updated_calls.is_empty() {
+                            let msg_id = last.id.clone().unwrap_or_else(|| "unknown".to_string());
                             self.pending_results
-                                .push_back(DrainResult::ToolStatusUpdate(last.clone()));
+                                .push_back(DrainResult::ToolStatusUpdate {
+                                    message_id: msg_id,
+                                    tool_calls: updated_calls,
+                                });
                         }
                     }
 
@@ -3502,14 +3494,7 @@ impl ChatManager {
             }
         }
 
-        if let Some(msg) = self.updated_assistant_message.take() {
-            self.pending_results
-                .push_back(DrainResult::ToolStatusUpdate(msg));
-        }
-
-        
-        self
-            .pending_results
+        self.pending_results
             .pop_front()
             .unwrap_or(DrainResult::None)
     }
@@ -3636,6 +3621,9 @@ impl ChatManager {
         // 2. Add tool calls to history
         if let Some(last) = conversation.last_assistant_mut() {
             if let Some(calls) = tool_calls.clone() {
+                for call in &calls {
+                    last.append_tool_call_block(&call.id, &call.function.name);
+                }
                 last.tool_calls = Some(calls);
             }
 
@@ -3694,7 +3682,6 @@ impl ChatManager {
         }
         self.turn_generation = uuid::Uuid::new_v4();
         self.pending_results.clear();
-        self.updated_assistant_message = None;
     }
 
     pub fn stop_requested(&self) -> bool {

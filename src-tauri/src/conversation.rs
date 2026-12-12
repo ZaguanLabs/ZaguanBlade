@@ -120,19 +120,34 @@ impl ConversationHistory {
         results: &[(ToolCall, crate::tools::ToolResult)],
         truncate: bool,
     ) -> Option<ChatMessage> {
-        // Update tool call status in assistant messages when results arrive
-        let mut updated_assistant: Option<ChatMessage> = None;
+        let deltas = self.update_tool_call_status_deltas(results, truncate);
+        let last_updated_id = deltas.last().map(|(id, _)| id.as_str())?;
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == ChatRole::Assistant && m.id.as_deref() == Some(last_updated_id))
+            .cloned()
+    }
+
+    /// Update tool call status/result in assistant messages and return only the
+    /// changed `(assistant_message_id, updated_tool_calls)` deltas in arrival order.
+    pub fn update_tool_call_status_deltas(
+        &mut self,
+        results: &[(ToolCall, crate::tools::ToolResult)],
+        truncate: bool,
+    ) -> Vec<(String, Vec<ToolCall>)> {
+        let mut updates: Vec<(String, Vec<ToolCall>)> = Vec::new();
         for (call, result) in results {
             for msg in self.messages.iter_mut().rev() {
                 if msg.role != ChatRole::Assistant {
                     continue;
                 }
+                let mut updated_call: Option<ToolCall> = None;
                 let mut matched = false;
                 if let Some(ref mut tool_calls) = msg.tool_calls {
                     for tc in tool_calls.iter_mut() {
                         if tc.id == call.id {
-                            // Determine status based on result
-                            tc.status = Some(if result.success {
+                            let new_status = Some(if result.success {
                                 "complete".to_string()
                             } else if result.skipped {
                                 "skipped".to_string()
@@ -140,25 +155,40 @@ impl ConversationHistory {
                                 "error".to_string()
                             });
                             // RFC: Large Tool Result Handling - truncate in local mode
-                            tc.result = Some(if call.function.name.starts_with("mcp_") {
+                            let new_result = Some(if call.function.name.starts_with("mcp_") {
                                 result.content.clone()
                             } else if truncate {
                                 result.to_tool_content_truncated_for_tool(&call.function.name)
                             } else {
                                 result.to_tool_content_for_tool(&call.function.name)
                             });
+                            let changed = tc.status != new_status || tc.result != new_result;
+                            tc.status = new_status;
+                            tc.result = new_result;
+                            if changed {
+                                updated_call = Some(tc.clone());
+                            }
                             matched = true;
                             break;
                         }
                     }
                 }
                 if matched {
-                    updated_assistant = Some(msg.clone());
+                    if let Some(tc) = updated_call {
+                        let msg_id = msg.id.clone().unwrap_or_else(|| "unknown".to_string());
+                        if let Some((_, existing_calls)) =
+                            updates.iter_mut().find(|(id, _)| id == &msg_id)
+                        {
+                            existing_calls.push(tc);
+                        } else {
+                            updates.push((msg_id, vec![tc]));
+                        }
+                    }
                     break;
                 }
             }
         }
-        updated_assistant
+        updates
     }
 
     pub fn len(&self) -> usize {
@@ -186,7 +216,7 @@ impl ConversationHistory {
         self.messages.get(index)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ChatMessage> {
+    pub fn iter(&self) -> std::slice::Iter<'_, ChatMessage> {
         self.messages.iter()
     }
 
@@ -298,5 +328,95 @@ impl ConversationHistory {
             messages,
             storage_offset,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ToolFunction;
+    use crate::tools::ToolResult;
+
+    fn make_tool_call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            typ: "function".to_string(),
+            function: ToolFunction {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+            status: Some("executing".to_string()),
+            result: None,
+        }
+    }
+
+    #[test]
+    fn update_tool_call_status_deltas_targets_earlier_assistant_and_emits_only_changes() {
+        let mut history = ConversationHistory::new();
+
+        let mut assistant_1 = ChatMessage::new(ChatRole::Assistant, "First step".to_string());
+        assistant_1.id = Some("assistant-1".to_string());
+        assistant_1.tool_calls = Some(vec![
+            make_tool_call("tc-1", "read_file"),
+            make_tool_call("tc-2", "grep_search"),
+        ]);
+        history.push(assistant_1);
+
+        let mut assistant_2 = ChatMessage::new(ChatRole::Assistant, "Second step".to_string());
+        assistant_2.id = Some("assistant-2".to_string());
+        assistant_2.tool_calls = Some(vec![make_tool_call("tc-3", "write_file")]);
+        history.push(assistant_2);
+
+        let result_1 = ToolResult {
+            success: true,
+            content: "file contents".to_string(),
+            error: None,
+            skipped: false,
+        };
+
+        // Update a tool call in the earlier assistant message; must not stop on assistant-2
+        // and must emit only tc-1 (not untouched tc-2 or tc-3).
+        let deltas = history
+            .update_tool_call_status_deltas(&[(make_tool_call("tc-1", "read_file"), result_1.clone())], false);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].0, "assistant-1");
+        assert_eq!(deltas[0].1.len(), 1);
+        assert_eq!(deltas[0].1[0].id, "tc-1");
+        assert_eq!(deltas[0].1[0].status.as_deref(), Some("complete"));
+
+        // Re-applying identical result emits zero deltas (prevents duplicate IPC).
+        let duplicate_deltas = history
+            .update_tool_call_status_deltas(&[(make_tool_call("tc-1", "read_file"), result_1)], false);
+        assert!(duplicate_deltas.is_empty());
+
+        // Updating tc-2 (assistant-1) and tc-3 (assistant-2) emits grouped deltas without re-emitting tc-1.
+        let result_2 = ToolResult {
+            success: false,
+            content: String::new(),
+            error: Some("not found".to_string()),
+            skipped: false,
+        };
+        let result_3 = ToolResult {
+            success: true,
+            content: "written".to_string(),
+            error: None,
+            skipped: false,
+        };
+        let multi_deltas = history.update_tool_call_status_deltas(
+            &[
+                (make_tool_call("tc-2", "grep_search"), result_2),
+                (make_tool_call("tc-3", "write_file"), result_3),
+            ],
+            false,
+        );
+        assert_eq!(multi_deltas.len(), 2);
+        assert_eq!(multi_deltas[0].0, "assistant-1");
+        assert_eq!(multi_deltas[0].1.len(), 1);
+        assert_eq!(multi_deltas[0].1[0].id, "tc-2");
+        assert_eq!(multi_deltas[0].1[0].status.as_deref(), Some("error"));
+        assert_eq!(multi_deltas[1].0, "assistant-2");
+        assert_eq!(multi_deltas[1].1.len(), 1);
+        assert_eq!(multi_deltas[1].1[0].id, "tc-3");
+        assert_eq!(multi_deltas[1].1[0].status.as_deref(), Some("complete"));
     }
 }

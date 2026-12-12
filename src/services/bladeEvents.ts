@@ -35,7 +35,7 @@ function normalizeBladeEventTransport(transport: BladeEventTransport): BladeEven
     return transport.transport === 'Batch' ? transport.payload : [transport.payload];
 }
 
-function dispatchBladeEnvelope(envelope: BladeEventEnvelope): void {
+export function dispatchBladeEnvelope(envelope: BladeEventEnvelope): void {
     for (const subscriber of globalSubscribers.values()) {
         try {
             subscriber(envelope);

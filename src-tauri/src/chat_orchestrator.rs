@@ -14,6 +14,16 @@ const CHAT_EVENT_NOTIFY_FALLBACK_MS: u64 = 16;
 const CHAT_IDLE_NOTIFY_FALLBACK_MS: u64 = 50;
 const CHAT_CONTEXT_INFERENCE_TIMEOUT_MS: u64 = 300;
 
+static LOCAL_ARTIFACT_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct LocalArtifactSnapshot {
+    conversation_id: String,
+    title: String,
+    total_messages: i32,
+    message_offset: i32,
+    raw_messages: Vec<(String, &'static str, String)>,
+}
+
 fn extract_explicit_output_path(message: &str) -> Option<String> {
     message
         .split_whitespace()
@@ -822,8 +832,10 @@ pub async fn handle_send_message<R: Runtime>(
                 // This fixes the bug where the loop would break after continue_tool_batch
                 // because streaming=false but rx=Some(channel) - we're still waiting for events!
                 if !is_streaming && !has_rx {
-                    // Auto-save conversation before emitting done.
-                    {
+                    // Auto-save conversation delta before emitting done; run heavier
+                    // local artifact extraction + SQLite indexing off the completion
+                    // critical path and completely outside state.conversation.lock().
+                    let local_artifact_task: Option<(std::path::PathBuf, LocalArtifactSnapshot)> = {
                         {
                             let mut conversation = state.conversation.lock().unwrap();
                             conversation.metadata.session_id = session_id.clone();
@@ -862,78 +874,70 @@ pub async fn handle_send_message<R: Runtime>(
                                 println!("Auto-saved conversation: {}", id);
                             }
 
-                            // RFC-002: Also save to local artifacts if in local storage mode
+                            // RFC-002: Snapshot raw message strings briefly under lock so
+                            // code-reference extraction, moment extraction, JSON write, and
+                            // SQLite indexing can run in the background after CHAT_DONE.
                             if let Some(ws_path) = workspace_path {
                                 let settings =
                                     project_settings::load_project_settings_or_default(&ws_path);
-                                if settings.storage.mode == project_settings::StorageMode::Local || is_local_model_clone {
-                                    // Build the searchable artifact while the
-                                    // history lock is held, then release it
-                                    // before JSON and SQLite I/O.
-                                    let project_id = crate::project::get_or_create_project_id(&ws_path)
-                                        .unwrap_or_else(|_| "unknown".to_string());
-                                    let artifact = {
+                                if settings.storage.mode == project_settings::StorageMode::Local
+                                    || is_local_model_clone
+                                {
+                                    let snapshot = {
                                         let conversation = state.conversation.lock().unwrap();
                                         let title = if conversation.metadata.title.is_empty() {
                                             "Untitled".to_string()
                                         } else {
                                             conversation.metadata.title.clone()
                                         };
-                                        let mut artifact = local_artifacts::ConversationArtifact::new(
-                                            conversation.metadata.id.clone(),
-                                            project_id,
-                                            title,
-                                        );
-                                        for (index, message) in conversation.iter().enumerate() {
-                                            let role = match message.role {
-                                                crate::protocol::ChatRole::User => "user",
-                                                crate::protocol::ChatRole::Assistant => "assistant",
-                                                crate::protocol::ChatRole::System => "system",
-                                                crate::protocol::ChatRole::Tool => "tool",
-                                            };
-                                            artifact.messages.push(local_artifacts::Message {
-                                                id: message
+                                        let raw_messages = conversation
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(index, message)| {
+                                                let role = match message.role {
+                                                    crate::protocol::ChatRole::User => "user",
+                                                    crate::protocol::ChatRole::Assistant => {
+                                                        "assistant"
+                                                    }
+                                                    crate::protocol::ChatRole::System => "system",
+                                                    crate::protocol::ChatRole::Tool => "tool",
+                                                };
+                                                let id = message
                                                     .id
                                                     .clone()
-                                                    .unwrap_or_else(|| format!("msg_{index}")),
-                                                role: role.to_string(),
-                                                content: message.content.clone(),
-                                                timestamp: chrono::Utc::now().to_rfc3339(),
-                                                code_references:
-                                                    crate::conversation_memory::extract_code_references(
-                                                        &message.content,
-                                                    ),
-                                            });
+                                                    .unwrap_or_else(|| format!("msg_{index}"));
+                                                (id, role, message.content.clone())
+                                            })
+                                            .collect();
+                                        LocalArtifactSnapshot {
+                                            conversation_id: conversation.metadata.id.clone(),
+                                            title,
+                                            total_messages: i32::try_from(
+                                                conversation.metadata.message_count,
+                                            )
+                                            .unwrap_or(i32::MAX),
+                                            message_offset: i32::try_from(
+                                                conversation.storage_offset(),
+                                            )
+                                            .unwrap_or(i32::MAX),
+                                            raw_messages,
                                         }
-                                        artifact.metadata.total_messages =
-                                            i32::try_from(conversation.metadata.message_count)
-                                                .unwrap_or(i32::MAX);
-                                        artifact.metadata.message_offset =
-                                            i32::try_from(conversation.storage_offset())
-                                                .unwrap_or(i32::MAX);
-                                        artifact.moments =
-                                            crate::conversation_memory::extract_moments(
-                                                &artifact.messages,
-                                            );
-                                        artifact
                                     };
-
-                                    let artifact_store =
-                                        local_artifacts::LocalArtifactStore::new(&ws_path);
-                                    if let Err(e) = artifact_store.save_conversation(&artifact) {
-                                        eprintln!("[LOCAL] Failed to save local artifact: {}", e);
-                                    } else {
-                                        eprintln!("[LOCAL] Saved conversation to .zblade/artifacts/conversations/{}.json", artifact.conversation_id);
-                                    }
+                                    return Some((ws_path, snapshot));
                                 }
                             }
+                            None
                         })
                         .await;
 
-                        if let Err(e) = autosave_result {
-                            eprintln!("Failed to run auto-save conversation task: {}", e);
+                        match autosave_result {
+                            Ok(task) => task,
+                            Err(e) => {
+                                eprintln!("Failed to run auto-save conversation task: {}", e);
+                                None
+                            }
                         }
-                    }
+                    };
                     blade_event_scheduler::flush_now();
                     window
                         .emit(
@@ -943,6 +947,49 @@ pub async fn handle_send_message<R: Runtime>(
                             },
                         )
                         .unwrap_or_default();
+
+                    if let Some((ws_path, snapshot)) = local_artifact_task {
+                        tokio::task::spawn_blocking(move || {
+                            let _guard = LOCAL_ARTIFACT_SAVE_LOCK
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let project_id = crate::project::get_or_create_project_id(&ws_path)
+                                .unwrap_or_else(|_| "unknown".to_string());
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let mut artifact = local_artifacts::ConversationArtifact::new(
+                                snapshot.conversation_id,
+                                project_id,
+                                snapshot.title,
+                            );
+                            artifact.messages.reserve(snapshot.raw_messages.len());
+                            for (id, role, content) in snapshot.raw_messages {
+                                let code_references =
+                                    crate::conversation_memory::extract_code_references(&content);
+                                artifact.messages.push(local_artifacts::Message {
+                                    id,
+                                    role: role.to_string(),
+                                    content,
+                                    timestamp: now.clone(),
+                                    code_references,
+                                });
+                            }
+                            artifact.metadata.total_messages = snapshot.total_messages;
+                            artifact.metadata.message_offset = snapshot.message_offset;
+                            artifact.moments =
+                                crate::conversation_memory::extract_moments(&artifact.messages);
+
+                            let artifact_store =
+                                local_artifacts::LocalArtifactStore::new(&ws_path);
+                            if let Err(e) = artifact_store.save_conversation(&artifact) {
+                                eprintln!("[LOCAL] Failed to save local artifact: {}", e);
+                            } else {
+                                eprintln!(
+                                    "[LOCAL] Saved conversation to .zblade/artifacts/conversations/{}.json",
+                                    artifact.conversation_id
+                                );
+                            }
+                        });
+                    }
                     break;
                 }
 
@@ -1061,8 +1108,7 @@ pub async fn handle_send_message<R: Runtime>(
                     )
                     .unwrap_or_default();
                 break;
-            } else if let DrainResult::ToolCreated(msg, new_calls) = result {
-                let msg_id = msg.id.clone().unwrap_or_else(|| "unknown".to_string());
+            } else if let DrainResult::ToolCreated(msg_id, new_calls) = result {
                 for tc in &new_calls {
                     blade_event_scheduler::queue_tool_update(
                         &app_handle,
@@ -1136,37 +1182,36 @@ pub async fn handle_send_message<R: Runtime>(
                         },
                     )
                     .unwrap_or_default();
-            } else if let DrainResult::ToolStatusUpdate(msg) = result {
-                // v1.1: Emit ToolUpdate events via blade-event
-                if let Some(tool_calls) = &msg.tool_calls {
-                    let msg_id = msg.id.clone().unwrap_or_else(|| "unknown".to_string());
-                    for tc in tool_calls {
-                        // Emit update for each tool call
-                        // We emit indiscriminately here because the frontend will merge/update state based on ID
-                        let status = tc.status.clone().unwrap_or_else(|| "unknown".to_string());
+            } else if let DrainResult::ToolStatusUpdate {
+                message_id,
+                tool_calls,
+            } = result
+            {
+                // v1.1: Emit delta-only ToolUpdate events via blade-event
+                for tc in &tool_calls {
+                    let status = tc.status.clone().unwrap_or_else(|| "unknown".to_string());
 
-                        blade_event_scheduler::queue_tool_update(
-                            &app_handle,
-                            Some(msg_id.clone()),
-                            msg_id.clone(),
-                            tc.id.clone(),
-                            status,
-                            tc.result.clone(),
-                            Some(tc.clone()),
-                        );
-                    }
+                    blade_event_scheduler::queue_tool_update(
+                        &app_handle,
+                        Some(message_id.clone()),
+                        message_id.clone(),
+                        tc.id.clone(),
+                        status,
+                        tc.result.clone(),
+                        Some(tc.clone()),
+                    );
+                }
 
-                    if crate::telegram_service::has_active_interaction() {
-                        let app_handle_clone = app_handle.clone();
-                        let tool_calls_clone = tool_calls.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::telegram_service::update_telegram_tools(
-                                &app_handle_clone,
-                                &tool_calls_clone,
-                            )
-                            .await;
-                        });
-                    }
+                if crate::telegram_service::has_active_interaction() {
+                    let app_handle_clone = app_handle.clone();
+                    let tool_calls_clone = tool_calls;
+                    tauri::async_runtime::spawn(async move {
+                        crate::telegram_service::update_telegram_tools(
+                            &app_handle_clone,
+                            &tool_calls_clone,
+                        )
+                        .await;
+                    });
                 }
             } else if let DrainResult::Progress {
                 message,

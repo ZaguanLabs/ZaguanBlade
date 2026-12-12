@@ -62,8 +62,8 @@ impl LocalIndex {
         let db_path = index_dir.join("conversations.db");
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode for better concurrent access
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // Enable WAL mode and busy timeout for concurrent background writes
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
 
         let index = Self { conn };
         index.init_schema()?;
@@ -213,6 +213,128 @@ impl LocalIndex {
     // =========================================================================
     // Conversation Operations
     // =========================================================================
+
+    /// Atomically persist a conversation entry, its code references, and its
+    /// extracted moments in a single SQLite transaction.
+    pub fn save_conversation_index(
+        &mut self,
+        conv: &ConversationIndex,
+        code_refs: &[CodeReferenceIndex],
+        moments: &[MomentIndex],
+    ) -> SqliteResult<()> {
+        let tx = self.conn.transaction()?;
+
+        let conv_tags_json = serde_json::to_string(&conv.tags).unwrap_or_default();
+        tx.execute(
+            r#"
+            INSERT INTO conversations (id, project_id, title, created_at, updated_at, message_count, tags, artifact_path)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                updated_at = excluded.updated_at,
+                message_count = excluded.message_count,
+                tags = excluded.tags,
+                artifact_path = excluded.artifact_path
+            "#,
+            params![
+                conv.id,
+                conv.project_id,
+                conv.title,
+                conv.created_at,
+                conv.updated_at,
+                conv.message_count,
+                conv_tags_json,
+                conv.artifact_path,
+            ],
+        )?;
+
+        if !code_refs.is_empty() {
+            let mut insert_ref_stmt = tx.prepare(
+                r#"
+                INSERT OR IGNORE INTO code_references (conversation_id, message_id, file_path, start_line, end_line, context, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+            )?;
+            let mut update_ref_stmt = tx.prepare(
+                r#"
+                UPDATE code_references
+                SET context = ?6, created_at = ?7
+                WHERE conversation_id = ?1
+                  AND message_id = ?2
+                  AND file_path = ?3
+                  AND start_line = ?4
+                  AND end_line = ?5
+                "#,
+            )?;
+            let mut upsert_file_ref_stmt = tx.prepare(
+                r#"
+                INSERT INTO file_references (file_path, reference_count, first_referenced, last_referenced)
+                VALUES (?1, 1, ?2, ?2)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    reference_count = reference_count + 1,
+                    last_referenced = excluded.last_referenced
+                "#,
+            )?;
+
+            for ref_ in code_refs {
+                let inserted = insert_ref_stmt.execute(params![
+                    ref_.conversation_id,
+                    ref_.message_id,
+                    ref_.file_path,
+                    ref_.start_line,
+                    ref_.end_line,
+                    ref_.context,
+                    ref_.created_at,
+                ])?;
+                if inserted == 0 {
+                    update_ref_stmt.execute(params![
+                        ref_.conversation_id,
+                        ref_.message_id,
+                        ref_.file_path,
+                        ref_.start_line,
+                        ref_.end_line,
+                        ref_.context,
+                        ref_.created_at,
+                    ])?;
+                } else {
+                    upsert_file_ref_stmt.execute(params![ref_.file_path, ref_.created_at])?;
+                }
+            }
+        }
+
+        if !moments.is_empty() {
+            let mut upsert_moment_stmt = tx.prepare(
+                r#"
+                INSERT INTO moments (id, conversation_id, moment_type, content, context, tags, created_at, relevance_score, artifact_path)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(id) DO UPDATE SET
+                    content = excluded.content,
+                    context = excluded.context,
+                    tags = excluded.tags,
+                    relevance_score = excluded.relevance_score,
+                    artifact_path = excluded.artifact_path
+                "#,
+            )?;
+
+            for moment in moments {
+                let tags_json = serde_json::to_string(&moment.tags).unwrap_or_default();
+                upsert_moment_stmt.execute(params![
+                    moment.id,
+                    moment.conversation_id,
+                    moment.moment_type,
+                    moment.content,
+                    moment.context,
+                    tags_json,
+                    moment.created_at,
+                    moment.relevance_score,
+                    moment.artifact_path,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
 
     /// Insert or update a conversation in the index
     pub fn upsert_conversation(&self, conv: &ConversationIndex) -> SqliteResult<()> {

@@ -67,8 +67,8 @@ fn build_core_state_snapshot(state: &AppState) -> CoreStateSnapshot {
 
         ChatStateSnapshot {
             session_id: chat_manager.session_id.clone(),
-            message_count: conversation.len(),
-            is_generating: chat_manager.streaming,
+            message_count: conversation.absolute_len(),
+            is_generating: chat_manager.streaming || chat_manager.rx.is_some(),
             selected_model: None,
         }
     };
