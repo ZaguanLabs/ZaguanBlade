@@ -129,7 +129,7 @@ const CompactModelSelectorComponent: React.FC<CompactModelSelectorProps> = ({ mo
             {isOpen && (
                 <ThemedDropdownSurface
                     onWheel={(event) => event.stopPropagation()}
-                    className="fixed bottom-[52px] right-2 z-110 w-64 animate-in fade-in zoom-in-95 duration-100 origin-bottom-right"
+                    className="fixed bottom-[52px] right-2 z-110 w-64 duration-100 origin-bottom-right"
                     style={{
                         overscrollBehavior: 'contain',
                     }}

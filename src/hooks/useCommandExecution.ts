@@ -1,9 +1,10 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
-import { listen, emit } from '@tauri-apps/api/event';
+import { emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '../i18n';
 import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeNestedEventType } from '../services/bladeEvents';
+import { listenSafe } from '../services/tauriEvents';
 import { BLADE_TERMINAL_ID, BLADE_TERMINAL_TITLE } from '../constants/terminal';
 
 interface CommandExecution {
@@ -179,7 +180,7 @@ export function useCommandExecution() {
         title: string,
         cwd?: string,
         command?: string,
-        interactive = true,
+        _interactive = true,
         waitForReady = true,
         displayCommand?: string,
         externalProcess = false,
@@ -474,24 +475,17 @@ export function useCommandExecution() {
     }, [clearTerminalExitFallback, handleCommandComplete, releaseTerminalReservation]);
 
     useEffect(() => {
-        let unlistenStart: (() => void) | undefined;
-        let unlistenTerminalReady: (() => void) | undefined;
-        let unlistenBladeCmdExited: (() => void) | undefined;
-        let unlistenExit: (() => void) | undefined;
-        let unsubscribeTerminalOutput: (() => void) | undefined;
-
-        const setupListeners = async () => {
-            unlistenStart = await listen<{
-                command_id: string;
-                call_id: string;
-                command: string;
-                program?: string;
-                args?: string[];
-                shell?: boolean;
-                cwd?: string;
-                blocking?: boolean;
-                wait_ms_before_async?: number;
-            }>('command-execution-started', (event) => {
+        const unlistenStart = listenSafe<{
+            command_id: string;
+            call_id: string;
+            command: string;
+            program?: string;
+            args?: string[];
+            shell?: boolean;
+            cwd?: string;
+            blocking?: boolean;
+            wait_ms_before_async?: number;
+        }>('command-execution-started', (event) => {
                 console.debug('[CMD EXEC] Started:', event.payload);
 
                 const reservedTerminal = reserveTerminalForCommand(event.payload.call_id, event.payload.cwd);
@@ -533,7 +527,7 @@ export function useCommandExecution() {
                 }
             });
 
-            unlistenTerminalReady = await listen<{ id: string }>('terminal-ready', (event) => {
+        const unlistenTerminalReady = listenSafe<{ id: string }>('terminal-ready', (event) => {
                 const terminalId = event.payload.id;
                 updateTerminal(terminalId, terminal => {
                     if (terminal) {
@@ -553,7 +547,7 @@ export function useCommandExecution() {
                 resolveTerminalReady(terminalId);
             });
 
-            unlistenBladeCmdExited = await listen<BladeCmdExitedPayload>('blade-cmd-exited', (event) => {
+        const unlistenBladeCmdExited = listenSafe<BladeCmdExitedPayload>('blade-cmd-exited', (event) => {
                 const { terminal_id: terminalId, call_id: callId, exit_code: exitCode, output } = event.payload;
                 const pending = pendingCommandsRef.current.get(callId);
                 if (!pending || pending.terminalId !== terminalId) {
@@ -568,7 +562,7 @@ export function useCommandExecution() {
                 void handleCommandComplete(callId, output, exitCode);
             });
 
-            unsubscribeTerminalOutput = subscribeBladeNestedEventType('Terminal', 'Output', (payload) => {
+        const unsubscribeTerminalOutput = subscribeBladeNestedEventType('Terminal', 'Output', (payload) => {
                 const callId = activeTerminalCommandRef.current.get(payload.id);
                 if (!callId) {
                     return;
@@ -591,7 +585,7 @@ export function useCommandExecution() {
                 void handleCommandComplete(callId, finalOutput, 0);
             });
 
-            unlistenExit = subscribeBladeNestedEventType('Terminal', 'Exit', (payload) => {
+        const unlistenExit = subscribeBladeNestedEventType('Terminal', 'Exit', (payload) => {
                 const { id: terminalId, code: exitCode } = payload;
                 invalidateTerminal(terminalId);
                 resolveTerminalReady(terminalId);
@@ -626,9 +620,7 @@ export function useCommandExecution() {
                     terminalExitFallbackTimersRef.current.set(pending.callId, timeoutId);
                 }
             });
-        };
 
-        setupListeners();
         const terminalExitFallbackTimers = terminalExitFallbackTimersRef.current;
         const activeTerminalCommand = activeTerminalCommandRef.current;
         const commandOutputBuffers = commandOutputBuffersRef.current;
@@ -638,11 +630,11 @@ export function useCommandExecution() {
                 window.clearTimeout(timeoutId);
             }
             terminalExitFallbackTimers.clear();
-            if (unlistenStart) unlistenStart();
-            if (unlistenTerminalReady) unlistenTerminalReady();
-            if (unlistenBladeCmdExited) unlistenBladeCmdExited();
-            if (unlistenExit) unlistenExit();
-            if (unsubscribeTerminalOutput) unsubscribeTerminalOutput();
+            unlistenStart();
+            unlistenTerminalReady();
+            unlistenBladeCmdExited();
+            unlistenExit();
+            unsubscribeTerminalOutput();
             activeTerminalCommand.clear();
             commandOutputBuffers.clear();
         };

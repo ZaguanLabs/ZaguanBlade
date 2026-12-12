@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, createContext, useContext, useCallback } from 'react';
+import React, { useEffect, useRef, useState, createContext, useContext, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 /**
@@ -36,13 +36,12 @@ interface ContextMenuState {
     context?: unknown;
 }
 
-interface ContextMenuContextType {
+interface ContextMenuActionsType {
     showMenu: (position: ContextMenuPosition, items: ContextMenuItem[], context?: unknown) => void;
     hideMenu: () => void;
-    state: ContextMenuState;
 }
 
-const ContextMenuContext = createContext<ContextMenuContextType | null>(null);
+const ContextMenuContext = createContext<ContextMenuActionsType | null>(null);
 
 export const useContextMenu = () => {
     const context = useContext(ContextMenuContext);
@@ -53,7 +52,9 @@ export const useContextMenu = () => {
 };
 
 /**
- * Provider component that enables context menus throughout the app
+ * Provider component that enables context menus throughout the app.
+ * Only stable actions are placed in context so opening/closing a menu never
+ * re-renders consumers across the app shell.
  */
 export const ContextMenuProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [state, setState] = useState<ContextMenuState>({
@@ -76,10 +77,12 @@ export const ContextMenuProvider: React.FC<{ children: React.ReactNode }> = ({ c
         setState(prev => ({ ...prev, isOpen: false }));
     }, []);
 
+    const actions = useMemo<ContextMenuActionsType>(() => ({ showMenu, hideMenu }), [showMenu, hideMenu]);
+
     return (
-        <ContextMenuContext.Provider value={{ showMenu, hideMenu, state }}>
+        <ContextMenuContext.Provider value={actions}>
             {children}
-            {state.isOpen && <ContextMenuPortal />}
+            {state.isOpen && <ContextMenuPortal state={state} hideMenu={hideMenu} />}
         </ContextMenuContext.Provider>
     );
 };
@@ -87,9 +90,8 @@ export const ContextMenuProvider: React.FC<{ children: React.ReactNode }> = ({ c
 /**
  * The actual menu portal that renders at the root level
  */
-const ContextMenuPortal: React.FC = () => {
+const ContextMenuPortal: React.FC<{ state: ContextMenuState; hideMenu: () => void }> = ({ state, hideMenu }) => {
     const { t } = useTranslation();
-    const { state, hideMenu } = useContextMenu();
     const menuRef = useRef<HTMLDivElement>(null);
     const [adjustedPosition, setAdjustedPosition] = useState(state.position);
     const [activeIndex, setActiveIndex] = useState(-1);
@@ -190,7 +192,7 @@ const ContextMenuPortal: React.FC = () => {
             tabIndex={-1}
             aria-label={t('contextMenu.label')}
             aria-activedescendant={activeDescendantId}
-            className="fixed z-9999 min-w-[180px] max-w-[280px] py-1.5 bg-(--surface-overlay) border border-(--focus-ring) rounded-(--radius-popover) shadow-(--shadow-popover) animate-in fade-in zoom-in-95 duration-(--transition-fast) overflow-hidden"
+            className="fixed z-9999 min-w-[180px] max-w-[280px] py-1.5 bg-(--surface-overlay) border border-(--focus-ring) rounded-(--radius-popover) shadow-(--shadow-popover) duration-(--transition-fast) overflow-hidden"
             style={{
                 left: adjustedPosition.x,
                 top: adjustedPosition.y,

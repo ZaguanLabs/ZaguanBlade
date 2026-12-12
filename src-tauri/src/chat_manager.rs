@@ -1543,17 +1543,7 @@ impl ChatManager {
                             | crate::blade_ws_client::BladeWsEvent::HistoryDetailResponse {
                                 ..
                             }
-                            | crate::blade_ws_client::BladeWsEvent::ZlpResponse { .. }
-                            | crate::blade_ws_client::BladeWsEvent::ContextPackResponse {
-                                ..
-                            }
-                            | crate::blade_ws_client::BladeWsEvent::PairingTokenResponse {
-                                ..
-                            }
-                            | crate::blade_ws_client::BladeWsEvent::RemoteControlConnected {
-                                ..
-                            }
-                            | crate::blade_ws_client::BladeWsEvent::RemoteControlDisconnected => {}
+                            | crate::blade_ws_client::BladeWsEvent::ZlpResponse { .. } => {}
                         }
                     }
                 }
@@ -1848,7 +1838,7 @@ impl ChatManager {
                     };
                 } else {
                     let err_msg = if status.as_u16() == 401 {
-                        format!("Ollama authentication failed (401). Check your cloud API key in Settings.")
+                        "Ollama authentication failed (401). Check your cloud API key in Settings.".to_string()
                     } else {
                         format!(
                             "Ollama returned HTTP {}: {}",
@@ -1866,9 +1856,7 @@ impl ChatManager {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
                 let err_msg = if status.as_u16() == 401 {
-                    format!(
-                        "Ollama authentication failed (401). Check your cloud API key in Settings."
-                    )
+                    "Ollama authentication failed (401). Check your cloud API key in Settings.".to_string()
                 } else {
                     format!(
                         "Ollama returned HTTP {}: {}",
@@ -2725,7 +2713,7 @@ impl ChatManager {
 
         match selected.provider {
             ProviderId::Ollama => {
-                return OllamaRuntime
+                OllamaRuntime
                     .continue_after_tools(
                         self,
                         &batch,
@@ -2736,11 +2724,11 @@ impl ChatManager {
                         workspace,
                         is_local_mode,
                     )
-                    .map(|_| ());
+                    .map(|_| ())
             }
             ProviderId::OpenAiCompat => {
                 // Keep rx open; start a fresh openai-compat stream to continue after tools
-                return OpenAiCompatRuntime
+                OpenAiCompatRuntime
                     .continue_after_tools(
                         self,
                         &batch,
@@ -2751,10 +2739,10 @@ impl ChatManager {
                         workspace,
                         is_local_mode,
                     )
-                    .map(|_| ());
+                    .map(|_| ())
             }
             ProviderId::Zaguan => {
-                return ZaguanRuntime
+                ZaguanRuntime
                     .continue_after_tools(
                         self,
                         &batch,
@@ -2765,7 +2753,7 @@ impl ChatManager {
                         workspace,
                         is_local_mode,
                     )
-                    .map(|_| ());
+                    .map(|_| ())
             }
         }
     }
@@ -3454,11 +3442,11 @@ impl ChatManager {
                 .push_back(DrainResult::ToolStatusUpdate(msg));
         }
 
-        let result = self
+        
+        self
             .pending_results
             .pop_front()
-            .unwrap_or(DrainResult::None);
-        result
+            .unwrap_or(DrainResult::None)
     }
 
     fn process_incoming_chunk(
@@ -3654,7 +3642,7 @@ impl ChatManager {
         &self,
         calls: Vec<ToolCall>,
         content: Option<String>,
-        workspace: &PathBuf,
+        workspace: &std::path::Path,
         active_file: Option<String>,
         ai: &mut AiWorkflow,
     ) -> Option<PendingToolBatch> {

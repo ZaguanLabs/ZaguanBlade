@@ -356,7 +356,7 @@ pub async fn update_telegram_tools<R: tauri::Runtime>(
 
     let mut int_guard = ACTIVE_INTERACTION.lock().await;
     if let Some(int) = int_guard.as_mut() {
-        int.tool_status = tool_calls.iter().map(|tc| format_tool_call(tc)).collect();
+        int.tool_status = tool_calls.iter().map(format_tool_call).collect();
         let client = Client::new();
         // Force update on tool status changes
         flush_interaction(&client, &token, int, true).await;

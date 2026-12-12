@@ -1,7 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { emit, listen } from '@tauri-apps/api/event';
+import { emit } from '@tauri-apps/api/event';
 import { useOptionalStartupBootstrap } from './StartupBootstrapContext';
+import { listenSafe } from '../services/tauriEvents';
 import type { RemoteAiConfig } from '../types/settings';
 
 export const MIN_CONTENT_FONT_SIZE = 10;
@@ -48,6 +49,7 @@ function getZoomScopeTarget(target: EventTarget | null): FontSizeTarget | null {
 export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
     const bootstrapContext = useOptionalStartupBootstrap();
     const bootstrap = bootstrapContext?.bootstrap ?? null;
+    const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
     const [editorFontSize, setEditorFontSizeState] = useState(DEFAULT_EDITOR_FONT_SIZE);
     const [chatFontSize, setChatFontSizeState] = useState(DEFAULT_CHAT_FONT_SIZE);
     const latestRemoteSettingsRef = useRef<RemoteAiConfig | null>(null);
@@ -75,22 +77,21 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
             applySettings(bootstrap.remote_settings);
             return;
         }
+        if (isBootstrapLoading) {
+            return;
+        }
 
         void loadSettings().catch((error) => {
             console.error('[DisplaySettings] Failed to load display settings:', error);
         });
-    }, [applySettings, bootstrap, loadSettings]);
+    }, [applySettings, bootstrap, isBootstrapLoading, loadSettings]);
 
     useEffect(() => {
-        const unlistenPromise = listen('remote-settings-changed', () => {
+        return listenSafe('remote-settings-changed', () => {
             void loadSettings().catch((error) => {
                 console.error('[DisplaySettings] Failed to reload display settings:', error);
             });
         });
-
-        return () => {
-            unlistenPromise.then((unlisten) => unlisten());
-        };
     }, [loadSettings]);
 
     useEffect(() => {
@@ -182,13 +183,22 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
         return () => window.removeEventListener('wheel', handleWheel, { capture: true });
     }, [adjustFontSize]);
 
+    const setEditorFontSize = useCallback(
+        (fontSize: number) => setFontSizeForTarget('editor', fontSize),
+        [setFontSizeForTarget],
+    );
+    const setChatFontSize = useCallback(
+        (fontSize: number) => setFontSizeForTarget('chat', fontSize),
+        [setFontSizeForTarget],
+    );
+
     const value = useMemo<DisplaySettingsContextValue>(() => ({
         editorFontSize,
         chatFontSize,
-        setEditorFontSize: (fontSize: number) => setFontSizeForTarget('editor', fontSize),
-        setChatFontSize: (fontSize: number) => setFontSizeForTarget('chat', fontSize),
+        setEditorFontSize,
+        setChatFontSize,
         adjustFontSize,
-    }), [adjustFontSize, chatFontSize, editorFontSize, setFontSizeForTarget]);
+    }), [adjustFontSize, chatFontSize, editorFontSize, setChatFontSize, setEditorFontSize]);
 
     return (
         <DisplaySettingsContext.Provider value={value}>

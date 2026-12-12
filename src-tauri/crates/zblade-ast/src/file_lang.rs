@@ -4,7 +4,7 @@
 //! are the only pieces of it still used (by `context_pack`). Everything else in
 //! that project-indexer module was superseded by the symbol index and deleted.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 pub static CODE_EXTENSIONS: &[&str] = &[
     "go", "rs", "py", "js", "ts", "tsx", "jsx", "astro", "java", "c", "cpp", "h", "hpp", "cs",
@@ -12,7 +12,7 @@ pub static CODE_EXTENSIONS: &[&str] = &[
     "yml", "toml", "json", "xml", "html", "css", "scss", "less", "md",
 ];
 
-pub fn is_code_file(path: &PathBuf) -> bool {
+pub fn is_code_file(path: &Path) -> bool {
     if let Some(ext) = path.extension() {
         if let Some(ext_str) = ext.to_str() {
             return CODE_EXTENSIONS.contains(&ext_str);
@@ -21,7 +21,7 @@ pub fn is_code_file(path: &PathBuf) -> bool {
     false
 }
 
-pub fn detect_language(path: &PathBuf) -> String {
+pub fn detect_language(path: &Path) -> String {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| match ext {

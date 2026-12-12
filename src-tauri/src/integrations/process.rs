@@ -119,7 +119,7 @@ impl PreparedProcess {
             let mut bytes = Vec::new();
             for value in std::iter::once(executable.as_os_str())
                 .chain(std::iter::once(cwd.as_os_str()))
-                .chain(config.args.iter().map(|arg| std::ffi::OsStr::new(arg)))
+                .chain(config.args.iter().map(std::ffi::OsStr::new))
                 .chain(
                     env.iter()
                         .flat_map(|(key, value)| [key.as_os_str(), value.as_os_str()]),

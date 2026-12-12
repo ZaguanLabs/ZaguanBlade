@@ -77,11 +77,11 @@ impl EnvironmentInfo {
         let has_docker = check_command_exists("docker");
 
         // Get versions (these are quick operations)
-        let node_version = get_version("node", &["-v"]);
-        let python_version = get_version("python3", &["--version"])
-            .or_else(|| get_version("python", &["--version"]));
-        let go_version = get_version("go", &["version"]);
-        let rust_version = get_version("rustc", &["--version"]);
+        let node_version = get_version("node", ["-v"]);
+        let python_version = get_version("python3", ["--version"])
+            .or_else(|| get_version("python", ["--version"]));
+        let go_version = get_version("go", ["version"]);
+        let rust_version = get_version("rustc", ["--version"]);
 
         let local_date = Some(chrono::Local::now().format("%Y-%m-%d").to_string());
         let local_time = Some(chrono::Local::now().format("%H:%M:%S %z").to_string());
@@ -308,17 +308,13 @@ where
 
 /// Extract version number from various output formats
 fn extract_version(s: &str) -> Option<String> {
-    // Common patterns:
-    // v20.10.0
-    // Python 3.11.4
-    // go version go1.22.0 linux/amd64
-    // rustc 1.75.0 (82e1608df 2023-12-21)
-    // node v20.10.0
+    static VERSION_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"v?(\d+\.\d+(?:\.\d+)?)").unwrap());
 
-    // Try to find a version pattern like X.Y.Z or vX.Y.Z
-    let re = regex::Regex::new(r"v?(\d+\.\d+(?:\.\d+)?)").ok()?;
-    let caps = re.captures(s)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+    VERSION_RE
+        .captures(s)?
+        .get(1)
+        .map(|m| m.as_str().to_string())
 }
 
 #[cfg(test)]

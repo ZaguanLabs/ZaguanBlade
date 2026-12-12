@@ -4,7 +4,7 @@
 //! dropping the oldest bytes on a character boundary. Released terminals stop
 //! and vanish for the agent; the user keeps seeing their last output.
 use agent_client_protocol::{
-    schema::v1::{CreateTerminalRequest, TerminalExitStatus, TerminalOutputResponse},
+    v1::schema::{CreateTerminalRequest, TerminalExitStatus, TerminalOutputResponse},
     Error,
 };
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
@@ -190,7 +190,7 @@ fn leader(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
 }
 
 fn not_found() -> Error {
-    Error::resource_not_found(None)
+    agent_client_protocol::v1::schema::Error::resource_not_found(None).into()
 }
 
 fn invalid(message: &str) -> Error {
@@ -519,7 +519,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod process_tests {
     use super::*;
-    use agent_client_protocol::schema::v1::EnvVariable;
+    use agent_client_protocol::v1::schema::EnvVariable;
 
     fn terminals() -> (
         tempfile::TempDir,

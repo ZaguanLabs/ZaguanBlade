@@ -9,7 +9,7 @@ use super::{
     process::{PreparedProcess, SupervisedProcess},
     RuntimeError,
 };
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     McpServer, McpServerStdio, PermissionOptionKind, StopReason,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};

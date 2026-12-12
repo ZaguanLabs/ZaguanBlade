@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::tree_sitter::{
+use zblade_ast::tree_sitter::{
     Language, Symbol, SymbolRelationship, SymbolRelationshipType, SymbolType,
 };
 
@@ -1134,6 +1134,7 @@ fn split_go_bracket_group(rest: &str) -> Option<(&str, &str)> {
 ///   * composites over portable types: pointers, variadics, slices,
 ///     literal-length arrays, maps, chans, and `func` types with unnamed
 ///     portable params/results.
+///
 /// Anything else — notably a bare NON-universe identifier like `Config` — is
 /// non-portable: it resolves per-package, so textual equality across packages
 /// proves nothing. Unparseable text is non-portable (false negative over a
@@ -1332,7 +1333,7 @@ pub struct SymbolReference {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RustQualifiedCallRecord {
+pub struct RustQualifiedCallRecord {
     pub row_id: i64,
     pub source_symbol_id: String,
     pub target_name: String,
@@ -1341,7 +1342,7 @@ pub(crate) struct RustQualifiedCallRecord {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RustQualifiedCallUpdate {
+pub struct RustQualifiedCallUpdate {
     pub row_id: i64,
     pub target_symbol_id: Option<String>,
     pub resolution_strategy: Option<&'static str>,
@@ -2117,7 +2118,7 @@ impl SymbolStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
         let candidates = stmt
-            .query_map(params_from_iter(values), |row| row_to_semantic_anchor(row))?
+            .query_map(params_from_iter(values), row_to_semantic_anchor)?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         drop(conn);
@@ -2632,7 +2633,7 @@ impl SymbolStore {
         Ok(import_resolved.saturating_add(resolved))
     }
 
-    pub(crate) fn rust_qualified_call_records(
+    pub fn rust_qualified_call_records(
         &self,
     ) -> Result<Vec<RustQualifiedCallRecord>, SymbolStoreError> {
         let conn = self.conn.lock().unwrap();
@@ -2679,7 +2680,7 @@ impl SymbolStore {
             .collect())
     }
 
-    pub(crate) fn apply_rust_qualified_call_updates(
+    pub fn apply_rust_qualified_call_updates(
         &self,
         updates: &[RustQualifiedCallUpdate],
     ) -> Result<usize, SymbolStoreError> {
@@ -3585,8 +3586,7 @@ impl SymbolStore {
             .copied()
             .filter(|relationship_type| seen_types.insert(*relationship_type))
             .collect::<Vec<_>>();
-        let type_placeholders = std::iter::repeat("?")
-            .take(relationship_types.len())
+        let type_placeholders = std::iter::repeat_n("?", relationship_types.len())
             .collect::<Vec<_>>()
             .join(",");
         let mut sql = format!(
@@ -3866,7 +3866,7 @@ impl SymbolStore {
         )?;
 
         let symbols = stmt
-            .query_map(params![file_path], |row| row_to_symbol(row))?
+            .query_map(params![file_path], row_to_symbol)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(symbols)
@@ -3899,7 +3899,7 @@ impl SymbolStore {
         )?;
 
         let symbols = stmt
-            .query_map(params![fts_query, limit as i64], |row| row_to_symbol(row))?
+            .query_map(params![fts_query, limit as i64], row_to_symbol)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(symbols)
@@ -3982,10 +3982,7 @@ impl SymbolStore {
             }
         }
 
-        let where_clause = std::iter::repeat(
-            "(name LIKE ? OR qualified_name LIKE ? OR signature LIKE ? OR docstring LIKE ?)",
-        )
-        .take(search_patterns.len())
+        let where_clause = std::iter::repeat_n("(name LIKE ? OR qualified_name LIKE ? OR signature LIKE ? OR docstring LIKE ?)", search_patterns.len())
         .collect::<Vec<_>>()
         .join(" OR ");
         let sql = format!(
@@ -4205,8 +4202,7 @@ impl SymbolStore {
         let mut records = HashMap::with_capacity(unique_paths.len());
         let unique_paths = unique_paths.into_iter().collect::<Vec<_>>();
         for chunk in unique_paths.chunks(900) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let mut stmt = conn.prepare(&format!(
@@ -4238,7 +4234,7 @@ impl SymbolStore {
         )?;
 
         let records = stmt
-            .query_map([], |row| indexed_file_record_from_row(row))?
+            .query_map([], indexed_file_record_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(records)
@@ -4896,8 +4892,7 @@ impl SymbolStore {
             if anchors.len() >= limit {
                 break;
             }
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
@@ -4945,8 +4940,7 @@ impl SymbolStore {
         let mut symbols = HashMap::with_capacity(unique_ids.len());
         // Stay well under SQLite's default 999 bound-parameter limit per query.
         for chunk in unique_ids.chunks(900) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let mut stmt = conn.prepare(&format!(
@@ -5053,7 +5047,7 @@ fn semantic_heading_slug(value: &str) -> String {
 }
 
 fn row_to_symbol(row: &rusqlite::Row) -> rusqlite::Result<Symbol> {
-    use crate::tree_sitter::{Position, Range};
+    use zblade_ast::tree_sitter::{Position, Range};
 
     let symbol_type_str: String = row.get(3)?;
     let symbol_type = symbol_type_str
@@ -5099,7 +5093,7 @@ fn append_symbol_query_results(
 
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map(params_from_iter(values), |row| row_to_symbol(row))?
+        .query_map(params_from_iter(values), row_to_symbol)?
         .collect::<Result<Vec<_>, _>>()?;
 
     for symbol in rows {
@@ -5141,7 +5135,7 @@ fn ensure_column(
 ///
 /// Equal to `MIGRATIONS.len()`. A freshly-migrated database ends with
 /// `PRAGMA user_version` set to this value.
-pub(crate) const SYMBOL_STORE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+pub const SYMBOL_STORE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 #[cfg(test)]
 const LATEST_SCHEMA_VERSION: i64 = SYMBOL_STORE_SCHEMA_VERSION;
@@ -5494,7 +5488,7 @@ impl From<std::io::Error> for SymbolStoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree_sitter::{Position, Range};
+    use zblade_ast::tree_sitter::{Position, Range};
 
     fn create_test_symbol(name: &str, file_path: &str) -> Symbol {
         Symbol {
@@ -6749,7 +6743,7 @@ WHERE anchor.target_file_path IS NULL
         let store = SymbolStore::in_memory().unwrap();
         let symbol = create_test_symbol("authenticate", "auth.ts");
 
-        store.upsert_symbols(&[symbol.clone()]).unwrap();
+        store.upsert_symbols(std::slice::from_ref(&symbol)).unwrap();
 
         let retrieved = store.get_symbol(&symbol.id).unwrap();
         assert!(retrieved.is_some());
@@ -6837,7 +6831,7 @@ WHERE anchor.target_file_path IS NULL
         let mut symbol = create_test_symbol("findUser", "service.ts");
         symbol.qualified_name = "accounts::findUser".to_string();
         symbol.signature = Some("(id: UserId) -> AccountDto".to_string());
-        store.upsert_symbols(&[symbol.clone()]).unwrap();
+        store.upsert_symbols(std::slice::from_ref(&symbol)).unwrap();
 
         let by_qualified = store.search_by_name("accounts", 10).unwrap();
         assert_eq!(by_qualified.len(), 1);
@@ -7260,7 +7254,7 @@ WHERE anchor.target_file_path IS NULL
     fn test_replace_and_get_relationship_targets() {
         let store = SymbolStore::in_memory().unwrap();
         let symbol = create_test_symbol("caller", "test.ts");
-        store.upsert_symbols(&[symbol.clone()]).unwrap();
+        store.upsert_symbols(std::slice::from_ref(&symbol)).unwrap();
 
         store
             .replace_relationships_for_file(
@@ -7450,7 +7444,7 @@ WHERE anchor.target_file_path IS NULL
     fn test_delete_file_symbols_removes_relationships() {
         let store = SymbolStore::in_memory().unwrap();
         let symbol = create_test_symbol("caller", "test.ts");
-        store.upsert_symbols(&[symbol.clone()]).unwrap();
+        store.upsert_symbols(std::slice::from_ref(&symbol)).unwrap();
         store
             .replace_relationships_for_file(
                 "test.ts",
@@ -7470,7 +7464,7 @@ WHERE anchor.target_file_path IS NULL
     fn test_get_file_relationship_targets() {
         let store = SymbolStore::in_memory().unwrap();
         let symbol = create_test_symbol("caller", "test.ts");
-        store.upsert_symbols(&[symbol.clone()]).unwrap();
+        store.upsert_symbols(std::slice::from_ref(&symbol)).unwrap();
         store
             .replace_relationships_for_file(
                 "test.ts",

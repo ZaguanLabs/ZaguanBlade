@@ -1,8 +1,8 @@
 import React, { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import i18n, { normalizeAppLanguage } from '../i18n';
 import { useOptionalStartupBootstrap } from './StartupBootstrapContext';
+import { listenSafe } from '../services/tauriEvents';
 import type { RemoteAiConfig } from '../types/settings';
 
 function applyConfiguredLanguage(settings: RemoteAiConfig) {
@@ -20,36 +20,51 @@ function applyConfiguredLanguage(settings: RemoteAiConfig) {
 export const LanguageProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
     const bootstrapContext = useOptionalStartupBootstrap();
     const bootstrap = bootstrapContext?.bootstrap ?? null;
+    const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
 
     useEffect(() => {
-        let mounted = true;
+        if (bootstrap) {
+            applyConfiguredLanguage(bootstrap.remote_settings);
+            return;
+        }
+        if (isBootstrapLoading) {
+            return;
+        }
 
-        const loadLanguageSettings = async () => {
-            try {
-                const settings = await invoke<RemoteAiConfig>('get_remote_ai_settings');
+        let mounted = true;
+        void invoke<RemoteAiConfig>('get_remote_ai_settings')
+            .then((settings) => {
                 if (mounted) {
                     applyConfiguredLanguage(settings);
                 }
-            } catch (error) {
+            })
+            .catch((error) => {
                 console.error('[Language] Failed to load language settings:', error);
-            }
-        };
-
-        if (bootstrap) {
-            applyConfiguredLanguage(bootstrap.remote_settings);
-        } else {
-            void loadLanguageSettings();
-        }
-
-        const unlistenPromise = listen('remote-settings-changed', () => {
-            void loadLanguageSettings();
-        });
+            });
 
         return () => {
             mounted = false;
-            unlistenPromise.then((unlisten) => unlisten());
         };
-    }, [bootstrap]);
+    }, [bootstrap, isBootstrapLoading]);
+
+    useEffect(() => {
+        let mounted = true;
+        const unlisten = listenSafe('remote-settings-changed', () => {
+            void invoke<RemoteAiConfig>('get_remote_ai_settings')
+                .then((settings) => {
+                    if (mounted) {
+                        applyConfiguredLanguage(settings);
+                    }
+                })
+                .catch((error) => {
+                    console.error('[Language] Failed to load language settings:', error);
+                });
+        });
+        return () => {
+            mounted = false;
+            unlisten();
+        };
+    }, []);
 
     return <>{children}</>;
 };

@@ -38,13 +38,13 @@ pub mod ephemeral_documents;
 pub mod events;
 pub mod explorer;
 pub mod feature_flags;
-pub mod file_lang;
+pub use zblade_ast::{file_lang, stable_hash, tree_sitter};
+pub use zblade_index as symbol_index;
 pub mod file_state_sync;
 pub mod fs_watcher;
 pub mod git;
 pub mod gitignore_filter;
 pub mod history;
-pub mod idempotency;
 pub mod language_service;
 pub mod linux_webkit_workaround;
 pub mod local_artifacts;
@@ -64,16 +64,13 @@ pub mod screenshot;
 pub mod secrets;
 pub mod semantic_patch;
 pub mod sso;
-pub mod stable_hash;
 pub mod startup;
 pub mod startup_marks;
-pub mod symbol_index;
 mod symbol_wire;
 pub mod telegram_service;
 pub mod terminal;
 pub mod tool_execution;
 pub mod tools;
-pub mod tree_sitter;
 pub mod uncommitted_changes;
 pub mod utils;
 pub mod warmup;
@@ -85,15 +82,49 @@ pub mod ws_connection_manager;
 pub mod xml_parser;
 
 pub use app_state::AppState;
-use clap::Parser;
 
 /// ZaguanBlade - AI-Native Intelligent Code Editor
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[derive(Debug)]
 pub struct Cli {
     /// Optional path to open as workspace root
-    #[arg(value_name = "PATH")]
     pub path: Option<String>,
+}
+
+impl Cli {
+    pub fn parse() -> Self {
+        let mut args = std::env::args().skip(1);
+        let mut path = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!(
+                        "{} {}\n{}\n\nUsage: zblade [PATH]",
+                        env!("CARGO_PKG_NAME"),
+                        env!("CARGO_PKG_VERSION"),
+                        env!("CARGO_PKG_DESCRIPTION")
+                    );
+                    std::process::exit(0);
+                }
+                "-V" | "--version" => {
+                    println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
+                "--" => {
+                    if path.is_none() {
+                        path = args.next();
+                    }
+                    break;
+                }
+                _ if arg.starts_with('-') => {}
+                _ => {
+                    if path.is_none() {
+                        path = Some(arg);
+                    }
+                }
+            }
+        }
+        Self { path }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -139,7 +170,12 @@ pub fn run() {
                 use tauri::{Emitter, Manager};
                 let state = handle.state::<AppState>();
                 let config_path = crate::config::default_api_config_path();
-                let config = crate::config::load_api_config(&config_path);
+                let load_path = config_path.clone();
+                let config = tokio::task::spawn_blocking(move || {
+                    crate::config::load_api_config(&load_path)
+                })
+                .await
+                .unwrap_or_else(|_| crate::config::ApiConfig::default());
 
                 let default_ollama_url = crate::config::default_ollama_url();
                 let should_detect_local_ollama = {
@@ -184,9 +220,9 @@ pub fn run() {
                 if !config.telegram_bot_token.is_empty() {
                     // Start polling
                     let trimmed_token = config.telegram_bot_token.trim().to_string();
-                    let client = reqwest::Client::new();
-                    if let Ok(res) = client
-                        .get(&format!(
+                    if let Ok(res) = state
+                        .http_client
+                        .get(format!(
                             "https://api.telegram.org/bot{}/getMe",
                             trimmed_token
                         ))

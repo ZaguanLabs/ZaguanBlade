@@ -267,7 +267,7 @@ pub async fn new_conversation(
         state.with_conversation_store(|store| {
             let delta = {
                 let conversation = state.conversation.lock().unwrap();
-                if conversation.len() == 0 {
+                if conversation.is_empty() {
                     None
                 } else {
                     let start = store

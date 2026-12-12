@@ -378,7 +378,7 @@ pub async fn handle_send_message<R: Runtime>(
         .clone()
         .unwrap_or_default()
         .into_iter()
-        .map(|path| normalize_to_workspace(path))
+        .map(&normalize_to_workspace)
         .collect::<Vec<_>>();
     for mention in normalized_mentions.iter().filter(|mention| !mention.is_dir) {
         if !effective_open_files
@@ -388,7 +388,7 @@ pub async fn handle_send_message<R: Runtime>(
             effective_open_files.insert(0, mention.path.clone());
         }
     }
-    let mut effective_active_file = active_file.clone().map(|path| normalize_to_workspace(path));
+    let mut effective_active_file = active_file.clone().map(&normalize_to_workspace);
     if effective_active_file.is_none() {
         effective_active_file = normalized_mentions
             .iter()
@@ -427,7 +427,7 @@ pub async fn handle_send_message<R: Runtime>(
             }
         }
         .into_iter()
-        .map(|path| normalize_to_workspace(path))
+        .map(normalize_to_workspace)
         .collect();
     }
 
@@ -588,31 +588,31 @@ pub async fn handle_send_message<R: Runtime>(
             .map_err(|e| format!("Failed to lock workspace: {}", e))?;
         workspace.workspace.clone()
     };
+    let (storage_mode_from_settings, auto_approve_run_commands) = tokio::task::spawn_blocking({
+        let workspace_path = workspace_path.clone();
+        move || {
+            workspace_path
+                .as_ref()
+                .map(|p| {
+                    let settings = project_settings::load_project_settings_or_default(p);
+                    let mode = match settings.storage.mode {
+                        project_settings::StorageMode::Local => "local".to_string(),
+                        project_settings::StorageMode::Server => "server".to_string(),
+                    };
+                    (mode, settings.auto_approve_run_commands)
+                })
+                .unwrap_or_else(|| ("local".to_string(), false))
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        eprintln!("[CHAT] project settings task failed: {}", error);
+        ("local".to_string(), false)
+    });
     let storage_mode = if is_local_model {
         Some("local".to_string())
     } else {
-        Some(
-            tokio::task::spawn_blocking({
-                let workspace_path = workspace_path.clone();
-                move || {
-                    workspace_path
-                        .as_ref()
-                        .map(|p| {
-                            let settings = project_settings::load_project_settings_or_default(p);
-                            match settings.storage.mode {
-                                project_settings::StorageMode::Local => "local".to_string(),
-                                project_settings::StorageMode::Server => "server".to_string(),
-                            }
-                        })
-                        .unwrap_or_else(|| "local".to_string())
-                }
-            })
-            .await
-            .unwrap_or_else(|error| {
-                eprintln!("[CHAT] storage mode task failed: {}", error);
-                "local".to_string()
-            }),
-        )
+        Some(storage_mode_from_settings)
     };
     // Compute the active file's identity (content hash + dirty flag) off the
     // chat locks, reusing the warmup snapshot's exact bytes and policy so
@@ -694,8 +694,7 @@ pub async fn handle_send_message<R: Runtime>(
             .lock()
             .map_err(|e| format!("Failed to lock selected_model_index: {}", e))? = selected_model;
 
-        // We use reqwest Client
-        let http = reqwest::Client::new();
+        let http = state.http_client.clone();
 
         // Ensure workspace root is valid
         let ws = workspace_path.as_ref();
@@ -722,10 +721,6 @@ pub async fn handle_send_message<R: Runtime>(
                 state.document_service(),
                 uuid::Uuid::parse_str(&conversation.metadata.id),
             ) {
-                let yolo = crate::project_settings::load_project_settings_or_default(
-                    documents.workspace_root(),
-                )
-                .auto_approve_run_commands;
                 mgr.native_mcp = crate::integrations::native_turn::NativeMcpTurn::new(
                     state.integrations.clone(),
                     documents,
@@ -734,7 +729,7 @@ pub async fn handle_send_message<R: Runtime>(
                 )
                 .ok();
                 if let Some(turn) = &mgr.native_mcp {
-                    turn.set_auto_approve(yolo);
+                    turn.set_auto_approve(auto_approve_run_commands);
                 }
             }
         }
@@ -1391,7 +1386,7 @@ pub async fn handle_send_message<R: Runtime>(
                     workflow.handle_tool_calls(
                         blocking_ws_root
                             .as_ref()
-                            .map(|s| std::path::Path::new(s))
+                            .map(std::path::Path::new)
                             .unwrap_or_else(|| std::path::Path::new(".")),
                         calls,
                         content,
@@ -1455,77 +1450,6 @@ pub async fn handle_send_message<R: Runtime>(
                         }
 
                         // 2. Emit UI events
-
-                        // Handle Changes (file edits, new files, deletions)
-                        if !batch.changes.is_empty() {
-                            #[derive(serde::Serialize, Clone)]
-                            #[serde(tag = "change_type")]
-                            enum ChangeProposal {
-                                #[serde(rename = "patch")]
-                                Patch {
-                                    id: String,
-                                    path: String,
-                                    old_content: String,
-                                    new_content: String,
-                                },
-                                #[serde(rename = "multi_patch")]
-                                MultiPatch {
-                                    id: String,
-                                    path: String,
-                                    patches: Vec<crate::ai_workflow::PatchHunk>,
-                                },
-                                #[serde(rename = "new_file")]
-                                NewFile {
-                                    id: String,
-                                    path: String,
-                                    content: String,
-                                },
-                                #[serde(rename = "delete_file")]
-                                DeleteFile { id: String, path: String },
-                            }
-
-                            let proposals: Vec<ChangeProposal> = batch
-                                .changes
-                                .iter()
-                                .map(|change| match &change.change_type {
-                                    crate::ai_workflow::ChangeType::Patch {
-                                        old_content,
-                                        new_content,
-                                        ..
-                                    } => ChangeProposal::Patch {
-                                        id: change.call.id.clone(),
-                                        path: change.path.clone(),
-                                        old_content: old_content.clone(),
-                                        new_content: new_content.clone(),
-                                    },
-                                    crate::ai_workflow::ChangeType::MultiPatch { patches } => {
-                                        ChangeProposal::MultiPatch {
-                                            id: change.call.id.clone(),
-                                            path: change.path.clone(),
-                                            patches: patches.clone(),
-                                        }
-                                    }
-                                    crate::ai_workflow::ChangeType::NewFile { content } => {
-                                        ChangeProposal::NewFile {
-                                            id: change.call.id.clone(),
-                                            path: change.path.clone(),
-                                            content: content.clone(),
-                                        }
-                                    }
-                                    crate::ai_workflow::ChangeType::DeleteFile { .. } => {
-                                        ChangeProposal::DeleteFile {
-                                            id: change.call.id.clone(),
-                                            path: change.path.clone(),
-                                        }
-                                    }
-                                })
-                                .collect();
-
-                            window
-                                .emit(crate::events::event_names::PROPOSE_EDIT, proposals)
-                                .unwrap_or_default();
-                        }
-
                         // Handle Commands and Confirms
                         if !batch.commands.is_empty() || !batch.confirms.is_empty() {
                             let mut actions = Vec::new();
@@ -1698,140 +1622,28 @@ pub async fn handle_send_message<R: Runtime>(
                     } else if batch.loop_detected {
                         // Check if loop was detected - if so, stop the agentic loop
                         eprintln!("[AGENTIC LOOP] Stopping due to loop detection");
-
-                        let models = match load_available_models(&state).await {
-                            Ok(models) => models,
-                            Err(e) => {
-                                eprintln!("[ORCHESTRATOR] Failed to load models: {}", e);
-                                Vec::new()
-                            }
-                        };
-
-                        {
-                            let workspace_path = {
-                                let ws = state.workspace.lock().unwrap();
-                                ws.workspace.clone()
-                            };
-                            let is_local_mode = tokio::task::spawn_blocking({
-                                let workspace_path = workspace_path.clone();
-                                move || {
-                                    workspace_path
-                                        .as_ref()
-                                        .map(|ws| {
-                                            let settings =
-                                                project_settings::load_project_settings_or_default(
-                                                    ws,
-                                                );
-                                            matches!(
-                                                settings.storage.mode,
-                                                project_settings::StorageMode::Local
-                                            )
-                                        })
-                                        .unwrap_or(true)
-                                }
-                            })
-                            .await
-                            .unwrap_or_else(|error| {
-                                eprintln!("[CHAT] continue batch mode task failed: {}", error);
-                                true
-                            });
-
-                            let mut mgr = state.chat_manager.lock().unwrap();
-                            mgr.agentic_loop.stop("loop detected");
-                            // Still send the tool results back to the model so it can respond
-                            let mut conversation = state.conversation.lock().unwrap();
-                            let config = state.config.lock().unwrap();
-                            let selected_model_idx = *state.selected_model_index.lock().unwrap();
-                            let http = reqwest::Client::new();
-
-                            if mgr.turn_generation != orchestration_generation {
-                                break;
-                            }
-                            mgr.continue_tool_batch(
-                                batch,
-                                &mut conversation,
-                                &config,
-                                &models,
-                                selected_model_idx,
-                                workspace_path.as_ref(),
-                                is_local_mode,
-                                http,
-                            )
-                            .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
-                        }
-
-                        // Clear approved command roots after loop detection
-                        {
-                            let mut cache = state.approved_command_roots.lock().unwrap();
-                            cache.clear();
+                        let continued = resume_after_tool_batch(
+                            &state,
+                            batch,
+                            orchestration_generation,
+                            true,
+                        )
+                        .await;
+                        if !continued {
+                            break;
                         }
 
                         // Don't continue the loop - let it finish naturally
                     } else {
-                        let models = match load_available_models(&state).await {
-                            Ok(models) => models,
-                            Err(e) => {
-                                eprintln!("[ORCHESTRATOR] Failed to load models: {}", e);
-                                Vec::new()
-                            }
-                        };
-
-                        {
-                            let workspace_path = {
-                                let ws = state.workspace.lock().unwrap();
-                                ws.workspace.clone()
-                            };
-                            let is_local_mode = tokio::task::spawn_blocking({
-                                let workspace_path = workspace_path.clone();
-                                move || {
-                                    workspace_path
-                                        .as_ref()
-                                        .map(|ws| {
-                                            let settings =
-                                                project_settings::load_project_settings_or_default(
-                                                    ws,
-                                                );
-                                            matches!(
-                                                settings.storage.mode,
-                                                project_settings::StorageMode::Local
-                                            )
-                                        })
-                                        .unwrap_or(true)
-                                }
-                            })
-                            .await
-                            .unwrap_or_else(|error| {
-                                eprintln!("[CHAT] continue batch mode task failed: {}", error);
-                                true
-                            });
-
-                            let mut mgr = state.chat_manager.lock().unwrap();
-                            let mut conversation = state.conversation.lock().unwrap();
-                            let config = state.config.lock().unwrap();
-                            let selected_model_idx = *state.selected_model_index.lock().unwrap();
-                            let http = reqwest::Client::new();
-
-                            if mgr.turn_generation != orchestration_generation {
-                                break;
-                            }
-                            mgr.continue_tool_batch(
-                                batch,
-                                &mut conversation,
-                                &config,
-                                &models,
-                                selected_model_idx,
-                                workspace_path.as_ref(),
-                                is_local_mode,
-                                http,
-                            )
-                            .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
-                        }
-
-                        // Clear approved command roots after each AI response completes
-                        // This ensures each command batch requires fresh approval
-                        {
-                            let mut cache = state.approved_command_roots.lock().unwrap();
-                            cache.clear();
+                        let continued = resume_after_tool_batch(
+                            &state,
+                            batch,
+                            orchestration_generation,
+                            false,
+                        )
+                        .await;
+                        if !continued {
+                            break;
                         }
 
                         // Continue polling for the new response
@@ -1843,6 +1655,74 @@ pub async fn handle_send_message<R: Runtime>(
     });
 
     Ok(())
+}
+
+async fn resume_after_tool_batch(
+    state: &State<'_, AppState>,
+    batch: crate::ai_workflow::PendingToolBatch,
+    orchestration_generation: uuid::Uuid,
+    stop_loop: bool,
+) -> bool {
+    let models = match load_available_models(state).await {
+        Ok(models) => models,
+        Err(e) => {
+            eprintln!("[ORCHESTRATOR] Failed to load models: {}", e);
+            Vec::new()
+        }
+    };
+
+    let workspace_path = state.workspace_root();
+    let is_local_mode = tokio::task::spawn_blocking({
+        let workspace_path = workspace_path.clone();
+        move || {
+            workspace_path
+                .as_ref()
+                .map(|ws| {
+                    let settings = project_settings::load_project_settings_or_default(ws);
+                    matches!(settings.storage.mode, project_settings::StorageMode::Local)
+                })
+                .unwrap_or(true)
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        eprintln!("[CHAT] continue batch mode task failed: {}", error);
+        true
+    });
+
+    let http = state.http_client.clone();
+    {
+        let mut mgr = state.chat_manager.lock().unwrap();
+        if stop_loop {
+            mgr.agentic_loop.stop("loop detected");
+        }
+        if mgr.turn_generation != orchestration_generation {
+            return false;
+        }
+        let mut conversation = state.conversation.lock().unwrap();
+        let config = state.config.lock().unwrap();
+        let selected_model_idx = *state.selected_model_index.lock().unwrap();
+
+        mgr.continue_tool_batch(
+            batch,
+            &mut conversation,
+            &config,
+            &models,
+            selected_model_idx,
+            workspace_path.as_ref(),
+            is_local_mode,
+            http,
+        )
+        .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
+    }
+
+    // Clear approved command roots so each command batch requires fresh approval
+    {
+        let mut cache = state.approved_command_roots.lock().unwrap();
+        cache.clear();
+    }
+
+    true
 }
 
 #[cfg(test)]

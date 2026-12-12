@@ -167,7 +167,7 @@ fn bench_context_pack() {
     println!("BENCH_JSON {}", serde_json::to_string(&report).unwrap());
 
     assert!(
-        payload.primary_files.len() > 0 || payload.error.is_some(),
+        !payload.primary_files.is_empty() || payload.error.is_some(),
         "context pack should return results or an error"
     );
 }

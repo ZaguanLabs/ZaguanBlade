@@ -199,10 +199,7 @@ fn bounded_values(values: Vec<String>, max_count: usize, max_chars: usize) -> Ve
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    value.chars().take(max_chars).collect()
+    crate::utils::truncate_chars(value, max_chars)
 }
 
 #[cfg(test)]

@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next';
 import { StructureNode } from '../types/zlp';
 import { ZLPService } from '../services/zlp';
 import { ChevronRight, Box, FunctionSquare, Variable, Tag, FileText, Layout, Braces } from 'lucide-react';
-import { useEditor } from '../contexts/EditorContext';
 import { ScrollArea } from './ui/ScrollArea';
 
 interface OutlinePanelProps {

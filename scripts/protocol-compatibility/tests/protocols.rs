@@ -170,12 +170,13 @@ async fn mcp_legacy_fallback_after_rejected_discovery_parameters() {
 
 #[tokio::test]
 async fn acp_v1_services_permissions_and_updates_during_a_prompt() {
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
         RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
         SessionNotification, StopReason, TextContent,
     };
-    use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+    use agent_client_protocol::v1::ConnectionTo;
+    use agent_client_protocol::{Agent, ByteStreams, Client};
 
     let (client_transport, agent_transport) = tokio::io::duplex(16384);
     let notifications = Arc::new(AtomicUsize::new(0));
@@ -213,7 +214,7 @@ async fn acp_v1_services_permissions_and_updates_during_a_prompt() {
     let client = async move {
         let (input, output) = tokio::io::split(client_transport);
         Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: SessionNotification, _cx| {
                     assert_eq!(notification.session_id.to_string(), "fixture-session");

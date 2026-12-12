@@ -101,6 +101,7 @@ fn empty_snapshot() -> GitStatusSnapshot {
 }
 
 async fn generate_commit_message_via_openai_compat(
+    client: &reqwest::Client,
     api_config: &crate::config::ApiConfig,
     model_id: &str,
     prompt: &str,
@@ -111,7 +112,6 @@ async fn generate_commit_message_via_openai_compat(
 
     let body = build_openai_compat_commit_message_body(model_name, prompt);
 
-    let client = reqwest::Client::new();
     let response = client
         .post(&url)
         .json(&body)
@@ -641,6 +641,7 @@ fn resolve_model_id(models: &[registry::ModelInfo], requested_id: &str) -> Strin
 }
 
 async fn generate_commit_message_via_ollama(
+    client: &reqwest::Client,
     api_config: &crate::config::ApiConfig,
     model_id: &str,
     prompt: &str,
@@ -650,7 +651,6 @@ async fn generate_commit_message_via_ollama(
 
     let body = build_ollama_commit_message_body(model_name, prompt);
 
-    let client = reqwest::Client::new();
     let mut request = client.post(&url).json(&body);
 
     if api_config.ollama_cloud_enabled && !api_config.ollama_cloud_api_key.is_empty() {
@@ -790,11 +790,10 @@ fn collect_changes_for_message(root: &str) -> Result<CommitContext, String> {
             let last_commit_message = head_id.as_ref().and_then(|id| {
                 id.object()
                     .ok()
-                    .map(|o| {
+                    .and_then(|o| {
                         let c = o.into_commit();
                         c.decode().ok().map(|cr| cr.message().summary().to_string())
                     })
-                    .flatten()
             });
             let recent_commits: Vec<String> = head_id
                 .map(|id| {
@@ -1478,15 +1477,26 @@ Do NOT include analysis, reasoning, explanations, or multiple options."#,
         || resolved_model_id.starts_with("ollama/")
     {
         let api_config = { state.config.lock().unwrap().clone() };
-        return generate_commit_message_via_ollama(&api_config, &resolved_model_id, &prompt).await;
+        return generate_commit_message_via_ollama(
+            &state.http_client,
+            &api_config,
+            &resolved_model_id,
+            &prompt,
+        )
+        .await;
     }
 
     if matches!(resolved_provider, Some(providers::ProviderId::OpenAiCompat))
         || resolved_model_id.starts_with("openai-compat/")
     {
         let api_config = { state.config.lock().unwrap().clone() };
-        return generate_commit_message_via_openai_compat(&api_config, &resolved_model_id, &prompt)
-            .await;
+        return generate_commit_message_via_openai_compat(
+            &state.http_client,
+            &api_config,
+            &resolved_model_id,
+            &prompt,
+        )
+        .await;
     }
 
     let storage_mode = Some(

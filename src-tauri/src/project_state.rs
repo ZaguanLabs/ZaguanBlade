@@ -163,17 +163,6 @@ pub fn save_project_state(state: &ProjectState) -> Result<(), String> {
     Ok(())
 }
 
-/// Delete project state from disk
-pub fn delete_project_state(project_path: &str) -> Result<(), String> {
-    if let Some(state_path) = get_project_state_path(project_path) {
-        if state_path.exists() {
-            fs::remove_file(&state_path)
-                .map_err(|e| format!("Failed to delete state file: {}", e))?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

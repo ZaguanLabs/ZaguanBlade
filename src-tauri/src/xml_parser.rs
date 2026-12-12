@@ -1,5 +1,5 @@
-/// Parse XML-like tool call descriptions from Claude models
-/// These appear when Claude describes what it wants to do rather than making actual tool calls
+//! Parse XML-like tool call descriptions from Claude models.
+//! These appear when Claude describes what it wants to do rather than making actual tool calls.
 
 pub struct XmlToolCall {
     pub name: String,
@@ -239,28 +239,28 @@ fn parse_simple_xml_format(text: &str) -> Option<String> {
 
     if text.contains("<read_file>") {
         if let Some(path) = extract_tag_content(text, "path") {
-            let filename = path.split('/').last().unwrap_or(&path);
+            let filename = path.split('/').next_back().unwrap_or(&path);
             messages.push(format!("📖 Reading `{}`...", filename));
         }
     }
 
     if text.contains("<write_file>") {
         if let Some(path) = extract_tag_content(text, "path") {
-            let filename = path.split('/').last().unwrap_or(&path);
+            let filename = path.split('/').next_back().unwrap_or(&path);
             messages.push(format!("✍️ Writing to `{}`...", filename));
         }
     }
 
     if text.contains("<edit_file>") {
         if let Some(path) = extract_tag_content(text, "path") {
-            let filename = path.split('/').last().unwrap_or(&path);
+            let filename = path.split('/').next_back().unwrap_or(&path);
             messages.push(format!("✏️ Editing `{}`...", filename));
         }
     }
 
     if text.contains("<list_directory>") {
         if let Some(path) = extract_tag_content(text, "path") {
-            let dirname = path.split('/').last().unwrap_or(&path);
+            let dirname = path.split('/').next_back().unwrap_or(&path);
             messages.push(format!("📂 Listing `{}`...", dirname));
         }
     }
@@ -359,7 +359,7 @@ pub fn xml_to_status_message(text: &str) -> Option<String> {
                     .find(|(k, _)| k == "path")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("file");
-                format!("📖 Reading `{}`...", path.split('/').last().unwrap_or(path))
+                format!("📖 Reading `{}`...", path.split('/').next_back().unwrap_or(path))
             }
             "write_file" => {
                 let path = call
@@ -370,7 +370,7 @@ pub fn xml_to_status_message(text: &str) -> Option<String> {
                     .unwrap_or("file");
                 format!(
                     "✍️ Writing to `{}`...",
-                    path.split('/').last().unwrap_or(path)
+                    path.split('/').next_back().unwrap_or(path)
                 )
             }
             "edit_file" => {
@@ -380,7 +380,7 @@ pub fn xml_to_status_message(text: &str) -> Option<String> {
                     .find(|(k, _)| k == "path")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("file");
-                format!("✏️ Editing `{}`...", path.split('/').last().unwrap_or(path))
+                format!("✏️ Editing `{}`...", path.split('/').next_back().unwrap_or(path))
             }
             "list_directory" => {
                 let path = call
@@ -389,7 +389,7 @@ pub fn xml_to_status_message(text: &str) -> Option<String> {
                     .find(|(k, _)| k == "path")
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("directory");
-                format!("📂 Listing `{}`...", path.split('/').last().unwrap_or(path))
+                format!("📂 Listing `{}`...", path.split('/').next_back().unwrap_or(path))
             }
             "grep_search" => {
                 let pattern = call

@@ -34,66 +34,12 @@ const isTerminalResearchStage = (stage: string): boolean => {
 export function useLayoutEvents({
     setTabs,
     setActiveTabId,
-    setAiEditedFilePaths,
-    setUnseenAiEditedFilePaths,
+    setAiEditedFilePaths: _setAiEditedFilePaths,
+    setUnseenAiEditedFilePaths: _setUnseenAiEditedFilePaths,
     processingFilesRef,
     setConversation,
 }: UseLayoutEventsOptions) {
     const [researchProgress, setResearchProgress] = useState<ResearchProgress | null>(null);
-
-    // Auto-open files when edit proposals arrive (without stealing focus)
-    useEffect(() => {
-        if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
-
-        const unlistenPromise = listen<{ id: string; path: string; old_content: string; new_content: string }[]>('propose-edit', (event) => {
-            if (event.payload.length === 0) return;
-
-            const editedPaths = event.payload.map(edit => edit.path);
-
-            setAiEditedFilePaths(prev => {
-                const next = new Set(prev);
-                for (const path of editedPaths) next.add(path);
-                return next;
-            });
-
-            setUnseenAiEditedFilePaths(prev => {
-                const next = new Set(prev);
-                for (const path of editedPaths) next.add(path);
-                return next;
-            });
-
-            setTabs(prev => {
-                let next = prev;
-
-                for (const path of editedPaths) {
-                    const existingTab = next.find(t => t.type === 'file' && t.path === path);
-                    if (existingTab) continue;
-
-                    const filename = path.split('/').pop() || path;
-                    const newTab: Tab = {
-                        id: `file-${path}`,
-                        title: filename,
-                        type: 'file',
-                        path,
-                    };
-
-                    if (next === prev) {
-                        next = [...prev, newTab];
-                    } else {
-                        next.push(newTab);
-                    }
-                }
-
-                return next;
-            });
-        });
-
-        return () => {
-            unlistenPromise
-                .then(unlisten => unlisten())
-                .catch(console.error);
-        };
-    }, [setTabs, setAiEditedFilePaths, setUnseenAiEditedFilePaths]);
 
     // Listen for open-file, open-ephemeral-document, research-progress, change-applied events
     useEffect(() => {

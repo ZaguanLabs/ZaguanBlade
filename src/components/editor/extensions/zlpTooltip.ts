@@ -8,7 +8,7 @@ import i18n from "../../../i18n";
  * Displays type info, documentation, and other metadata when hovering over symbols
  */
 export function zlpHoverTooltip(filename: string): Extension {
-    return hoverTooltip(async (view, pos, side) => {
+    return hoverTooltip(async (view, pos) => {
         if (!filename) return null;
 
         try {

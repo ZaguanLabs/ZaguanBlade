@@ -64,20 +64,6 @@ pub async fn open_workspace_logic(
             ws.set_workspace(std::path::PathBuf::from(&blocking_path));
         }
 
-        // Re-discover git repository for new workspace
-        let new_git_dir = match gix::discover(&blocking_path) {
-            Ok(repo) => {
-                let git_path = repo.path().to_path_buf();
-                eprintln!("[GIT] Discovered repository at: {:?}", git_path);
-                Some(git_path)
-            }
-            Err(e) => {
-                eprintln!("[GIT] No repository found: {}", e);
-                None
-            }
-        };
-        *state.git_dir.write().unwrap() = new_git_dir;
-
         // Ensure project-local .zblade exists for workspace-scoped persistence
         let workspace_root = std::path::PathBuf::from(&blocking_path);
         crate::project_settings::init_zblade_dir(&workspace_root)?;
@@ -114,7 +100,7 @@ pub async fn open_workspace(
     state: tauri::State<'_, AppState>,
     window: tauri::Window,
 ) -> Result<(), String> {
-    open_workspace_logic(path, &*state, &window.app_handle()).await
+    open_workspace_logic(path, &state, window.app_handle()).await
 }
 
 pub fn list_files_logic(
@@ -140,7 +126,7 @@ pub async fn list_files(
 ) -> Result<Vec<crate::explorer::FileEntry>, String> {
     tokio::task::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
-        list_files_logic(path, &*state)
+        list_files_logic(path, &state)
     })
     .await
     .map_err(|e| format!("list files task failed: {}", e))?
@@ -155,7 +141,7 @@ pub async fn search_workspace_paths(
 ) -> Result<Vec<WorkspacePathMatch>, String> {
     tokio::task::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
-        search_workspace_paths_logic(query, limit, &*state)
+        search_workspace_paths_logic(query, limit, &state)
     })
     .await
     .map_err(|e| format!("search workspace paths task failed: {}", e))?
@@ -169,7 +155,7 @@ pub async fn write_file_content(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     let requested_path = std::path::PathBuf::from(&path);
-    let resolved_path = resolve_path_under_workspace_async(&*state, requested_path).await?;
+    let resolved_path = resolve_path_under_workspace_async(&state, requested_path).await?;
 
     fs::write(&resolved_path, content)
         .await

@@ -14,7 +14,7 @@ use notify::RecommendedWatcher;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64},
+    atomic::AtomicBool,
     Arc, Mutex, RwLock,
 };
 
@@ -53,24 +53,9 @@ fn get_or_try_init_arc<T>(
     Ok(value)
 }
 
-pub struct FrontendWatchdogState {
-    pub last_ping_ms: AtomicU64,
-    pub last_recovery_ms: AtomicU64,
-    pub recovery_attempts: AtomicU64,
-}
-
-impl FrontendWatchdogState {
-    fn new() -> Self {
-        Self {
-            last_ping_ms: AtomicU64::new(0),
-            last_recovery_ms: AtomicU64::new(0),
-            recovery_attempts: AtomicU64::new(0),
-        }
-    }
-}
-
 pub struct AppState {
     pub integrations: Arc<crate::integrations::runtime::IntegrationRuntime>,
+    pub http_client: reqwest::Client,
     pub chat_manager: Mutex<ChatManager>,
     pub conversation: Mutex<ConversationHistory>,
     pub conversation_store: Mutex<Option<conversation_store::ConversationStore>>,
@@ -93,8 +78,7 @@ pub struct AppState {
     pub executing_commands: std::sync::Arc<
         Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     >,
-    pub idempotency_cache: crate::idempotency::IdempotencyCache, // v1.1: Idempotency support
-    pub warmup_client: warmup::WarmupClient,                     // v2.1: Cache warmup
+    pub warmup_client: warmup::WarmupClient, // v2.1: Cache warmup
     pub user_id: Mutex<Option<String>>, // Authenticated user ID from WebSocket
     pub protocol_version_emitted: AtomicBool, // Track protocol version broadcast
     pub startup_services_started: AtomicBool, // Delay heavy startup work until frontend is ready
@@ -109,8 +93,6 @@ pub struct AppState {
     pub active_tab_id: Mutex<Option<String>>,          // Headless: active tab ID
     pub ws_connection: Arc<WsConnectionManager>,       // Persistent WebSocket connection to zcoderd
     pub pending_error_feedback: Mutex<Option<String>>, // Recovery hint to prepend to next user message
-    pub git_dir: RwLock<Option<PathBuf>>,              // Path to .git directory for gix::open()
-    pub frontend_watchdog: FrontendWatchdogState,
     pub remote_control: crate::remote_control::RemoteControlService,
 }
 
@@ -162,6 +144,7 @@ impl AppState {
         let ws_connection = Arc::new(WsConnectionManager::new(blade_url, config.api_key.clone()));
 
         Self {
+            http_client: reqwest::Client::new(),
             chat_manager: Mutex::new(ChatManager::new(50)),
             integrations: Arc::new(crate::integrations::runtime::IntegrationRuntime::new(
                 config::default_global_config_dir(),
@@ -186,7 +169,6 @@ impl AppState {
             selection_end_line: Mutex::new(None),
             approved_command_roots: Mutex::new(std::collections::HashSet::new()),
             executing_commands: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
-            idempotency_cache: crate::idempotency::IdempotencyCache::default(), // 24h TTL
             warmup_client, // v2.1: Cache warmup
             fs_watcher: Mutex::new(None),
             protocol_version_emitted: AtomicBool::new(false),
@@ -201,8 +183,6 @@ impl AppState {
             active_tab_id: Mutex::new(None),
             ws_connection,
             pending_error_feedback: Mutex::new(None),
-            git_dir: RwLock::new(None),
-            frontend_watchdog: FrontendWatchdogState::new(),
             remote_control: crate::remote_control::RemoteControlService::new(),
         }
     }
@@ -253,45 +233,19 @@ impl AppState {
     }
 
     pub fn history_service(&self) -> Result<Arc<crate::history::HistoryService>, String> {
-        if let Some(service) = self
-            .history_service
-            .read()
-            .map_err(|e| format!("Failed to lock history service: {}", e))?
-            .clone()
-        {
-            return Ok(service);
-        }
-
-        let project_data_dir = self.ensure_project_data_dir()?;
-        let service = Arc::new(crate::history::HistoryService::new(&project_data_dir));
-
-        let mut guard = self
-            .history_service
-            .write()
-            .map_err(|e| format!("Failed to write history service: {}", e))?;
-        Ok(guard.get_or_insert_with(|| service).clone())
+        get_or_try_init_arc(&self.history_service, "history service", || {
+            let project_data_dir = self.ensure_project_data_dir()?;
+            Ok(crate::history::HistoryService::new(&project_data_dir))
+        })
     }
 
     pub fn worktree(&self) -> Result<Arc<WorktreeStore>, String> {
-        if let Some(store) = self
-            .worktree
-            .read()
-            .map_err(|e| format!("Failed to lock worktree store: {}", e))?
-            .clone()
-        {
-            return Ok(store);
-        }
-
-        let workspace_root = self
-            .workspace_root()
-            .ok_or_else(|| "No workspace open".to_string())?;
-        let store = Arc::new(WorktreeStore::new(workspace_root)?);
-
-        let mut guard = self
-            .worktree
-            .write()
-            .map_err(|e| format!("Failed to write worktree store: {}", e))?;
-        Ok(guard.get_or_insert_with(|| store).clone())
+        get_or_try_init_arc(&self.worktree, "worktree store", || {
+            let workspace_root = self
+                .workspace_root()
+                .ok_or_else(|| "No workspace open".to_string())?;
+            WorktreeStore::new(workspace_root)
+        })
     }
 
     /// Live documents have no dependency on the symbol database or index workers.

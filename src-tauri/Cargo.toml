@@ -1,3 +1,18 @@
+[workspace]
+members = [".", "crates/zblade-ast", "crates/zblade-index"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", features = ["clock", "serde"] }
+glob = "0.3"
+# Pinned: newer rusqlite / libsqlite3-sys break the build (see AGENTS.md).
+rusqlite = { version = "=0.39.0", features = ["bundled"] }
+tree-sitter = "0.27.2"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+tempfile = "3.27.0"
+
 [package]
 name = "zblade"
 version = "1.1.0"
@@ -12,60 +27,55 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "zblade_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.3", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.4", features = [] }
-tauri-plugin-opener = "2.7.2"
-tauri-plugin-fs = "2.7.1"
-tauri-plugin-dialog = "2.8.3"
-tauri-plugin-notification = "2.7.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.154"
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
+zblade-ast = { path = "crates/zblade-ast" }
+zblade-index = { path = "crates/zblade-index" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde_yaml = "0.9"
 # M4.3 — span-preserving YAML reader for correct config-key line/col positions
 # (serde_yaml 0.9 discards source spans). Small, purpose-built to retain
 # per-node line/col markers; tolerates duplicate keys.
 marked-yaml = "0.8"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
-tokio = { version = "1.53.3", features = ["rt", "rt-multi-thread", "fs", "process", "net", "sync", "time", "macros", "io-util"] }
-chrono = { version = "0.4", features = ["clock", "serde"] }
-regex = "1.12.2"
-walkdir = "2.5.0"
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "fs", "process", "net", "sync", "time", "macros", "io-util"] }
+chrono = { workspace = true }
+regex = "1.13.2"
+walkdir = "3.1.1"
 directories = "6.0.0"
 futures-util = "0.3.34"
 portable-pty = "0.9.0"
 
-tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
-uuid = { version = "1.28.0", features = ["v4", "serde"] }
-clap = { version = "4.6.7", features = ["derive"] }
-glob = "0.3"
-rusqlite = { version = "0.39", features = ["bundled"] }
-notify = "8"
-ignore = "0.4.33"
-similar = "3.2.0"
-gix = "0.89.0"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+glob = { workspace = true }
+rusqlite = { workspace = true }
+notify = "9.0.0"
+ignore = "0.4.35"
+similar = "3.2.1"
+gix = { version = "0.91.0", default-features = false, features = ["revision", "blob-diff", "sha1"] }
 keyring = "4.2.0"
-rmcp = { version = "=3.5.1", default-features = false, features = ["auth", "client", "transport-async-rw", "transport-streamable-http-client"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["auth", "client", "transport-async-rw", "transport-streamable-http-client"] }
 oauth2 = { version = "5.0.0", default-features = false }
-async-trait = "0.1.91"
+async-trait = "0.1.92"
 sse-stream = "=0.2.6"
-bytes = "1.12.1"
-agent-client-protocol = { version = "=3.3.0", default-features = false }
+bytes = "1.12.2"
+agent-client-protocol = { version = "=5.9.0", default-features = false }
 tokio-util = { version = "0.7.20", features = ["compat", "rt"] }
-process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
 
-# Tree-sitter for AST parsing (ZLP - Zaguán Language Protocol)
-tree-sitter = "0.27.1"
-tree-sitter-rust = "0.24.2"
-tree-sitter-typescript = "0.23.2"
-tree-sitter-javascript = "0.25"
-tree-sitter-python = "0.25"
-tree-sitter-go = "0.25.0"
-tree-sitter-cpp = "0.23.4"
+# Tree-sitter core types used by language_service (grammars live in zblade-ast)
+tree-sitter = { workspace = true }
 
 # M5.6 — mimalloc returns freed memory to the OS promptly (glibc malloc retains
 # it), lowering steady-state peak RSS during large indexes (e.g. the kernel).
@@ -73,25 +83,31 @@ mimalloc = "0.1.52"
 
 # Warmup context prefetch — the zcoderd warmup contract requires a SHA-256
 # hash of the exact sent bytes on every content-bearing bundle item.
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 
 # M6 CL1 — xxh3: a version-stable content hash for persisted fingerprints
 # (indexed_files.file_hash, the reconcile checkpoint, the project-state filename).
 # Unlike std's SipHash DefaultHasher, xxh3 output is fixed across Rust toolchains.
-xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+xxhash-rust = { workspace = true }
 
 base64 = "0.23.1"
-xcap = "0.9.8"
+xcap = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [features]
 default = []
 devtools = ["tauri/devtools"]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 panic = "abort" # Strip expensive panic clean-up logic
-codegen-units = 1 # Compile more slowly, but better optimization
-lto = true # Enable Link Time Optimization
+codegen-units = 16 # Parallel LLVM codegen; ThinLTO still optimizes across CGUs
+lto = "thin" # Parallel Link Time Optimization (much faster builds than fat LTO)
 opt-level = 3 # Optimize for speed
 strip = "symbols" # Strip debug symbols and symbol tables from the shipped binary
 
@@ -103,55 +119,16 @@ strip = false
 debug = true
 
 [dev-dependencies]
-tempfile = "3.24.0"
+tempfile = { workspace = true }
 
-# Lint debt inventory from the first strict clippy run (rust 1.97.0, CI gate
-# added 2026-07-10, first triggered by the v0.9.0 tag): 160 findings across
-# these families, all pre-existing. They are allowed here so `-D warnings`
-# stays a hard gate for NEW lint classes while the debt is paid down
-# incrementally — remove entries as their findings are fixed. The clippy
-# version is pinned in .github/workflows/release.yml; bump both together.
-# clippy.toml's disallowed_types/disallowed_methods are NOT allowed here:
-# those are deliberate project rules.
-[lints.clippy]
-cloned_ref_to_slice_refs = "allow"
-collapsible_if = "allow"
-derivable_impls = "allow"
-doc_lazy_continuation = "allow"
-double_ended_iterator_last = "allow"
-empty_line_after_doc_comments = "allow"
-explicit_auto_deref = "allow"
-field_reassign_with_default = "allow"
-inherent_to_string = "allow"
+[lints]
+workspace = true
+
+# Remaining structural clippy allows — all other lint families are enforced
+# strictly via `-D warnings`. `clippy.toml`'s disallowed_types/disallowed_methods
+# are deliberate project rules and are never allowed here.
+[workspace.lints.clippy]
 large_enum_variant = "allow"
-len_without_is_empty = "allow"
-len_zero = "allow"
-let_and_return = "allow"
-manual_clamp = "allow"
-manual_ok_err = "allow"
-manual_pattern_char_comparison = "allow"
-manual_repeat_n = "allow"
-manual_strip = "allow"
-map_flatten = "allow"
-match_like_matches_macro = "allow"
-missing_const_for_thread_local = "allow"
-multiple_bound_locations = "allow"
-needless_borrow = "allow"
-needless_borrows_for_generic_args = "allow"
-needless_return = "allow"
-new_without_default = "allow"
-obfuscated_if_else = "allow"
-ptr_arg = "allow"
-question_mark = "allow"
-redundant_closure = "allow"
-redundant_field_names = "allow"
 result_large_err = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
-unnecessary_map_or = "allow"
-unnecessary_sort_by = "allow"
-unnecessary_unwrap = "allow"
-useless_conversion = "allow"
-useless_format = "allow"
-while_let_loop = "allow"
-while_let_on_iterator = "allow"

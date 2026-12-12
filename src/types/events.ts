@@ -43,9 +43,6 @@ export const EventNames = {
   
   // === File Edit Workflow ===
   
-  /** File edit proposed by AI, needs user review */
-  PROPOSE_EDIT: 'propose-edit',
-  
   /** Change successfully applied to disk */
   CHANGE_APPLIED: 'change-applied',
   

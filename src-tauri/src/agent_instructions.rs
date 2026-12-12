@@ -301,10 +301,7 @@ fn display_path(workspace_root: &Path, path: &Path) -> String {
 }
 
 fn truncate_chars(value: String, max_chars: usize) -> (String, bool) {
-    if value.chars().count() <= max_chars {
-        return (value, false);
-    }
-    (value.chars().take(max_chars).collect(), true)
+    crate::utils::truncate_chars_flagged(value, max_chars)
 }
 
 #[cfg(test)]

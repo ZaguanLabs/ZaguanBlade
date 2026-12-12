@@ -68,7 +68,7 @@ interface ChatViewportProps {
     onLoadOlderMessages?: () => Promise<void>;
 }
 
-export const ChatViewport: React.FC<ChatViewportProps> = ({
+const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     messages,
     loading,
     pendingActions,
@@ -643,3 +643,5 @@ export const ChatViewport: React.FC<ChatViewportProps> = ({
         </div>
     );
 };
+
+export const ChatViewport = React.memo(ChatViewportComponent);

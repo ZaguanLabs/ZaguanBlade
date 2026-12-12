@@ -1,12 +1,10 @@
-'use client';
 import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { subscribeBladeEvents } from '../../services/bladeEvents';
-import { X, Play, Pause, Trash2, Activity, ArrowRight, Clock, Box } from 'lucide-react';
-import { BladeEvent, BladeEventEnvelope } from '../../types/blade';
+import { X, Play, Pause, Trash2, Activity, ArrowRight, Clock } from 'lucide-react';
+import { BladeEvent } from '../../types/blade';
 
-// Should be stripped in production or hidden
-const IS_DEV = process.env.NODE_ENV === 'development';
+const IS_DEV = import.meta.env.DEV;
 
 interface LogEntry {
     id: string; // Event ID
@@ -31,7 +29,7 @@ export const ProtocolExplorer: React.FC = () => {
     }, [logs, isPaused]);
 
     useEffect(() => {
-        if (!IS_DEV) return;
+        if (!IS_DEV || !isOpen) return;
 
         const unsubscribe = subscribeBladeEvents((envelope) => {
             if (isPaused) return;
@@ -48,7 +46,7 @@ export const ProtocolExplorer: React.FC = () => {
         });
 
         return () => { unsubscribe(); };
-    }, [isPaused]);
+    }, [isOpen, isPaused]);
 
     if (!IS_DEV) return null;
 

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listenSafe } from '../services/tauriEvents';
 
 export interface HistoryEntry {
     id: string;
@@ -38,27 +38,17 @@ export function useFileHistory(filePath: string | null) {
 
     // Listen to history-entry-added
     useEffect(() => {
-        let unlisten: (() => void) | undefined;
-
-        const setupListener = async () => {
-            unlisten = await listen<{ entry: HistoryEntry }>('history-entry-added', (event) => {
-                // Check if the added entry matches current file
-                // Backend sends absolute path. Ensure string comparison works.
-                if (filePath && event.payload.entry.file_path === filePath) {
-                    setHistory(prev => {
-                        const newEntry = event.payload.entry;
-                        const newList = [newEntry, ...prev];
-                        return newList.sort((a, b) => b.timestamp - a.timestamp);
-                    });
-                }
-            });
-        };
-
-        setupListener();
-
-        return () => {
-            if (unlisten) unlisten();
-        };
+        return listenSafe<{ entry: HistoryEntry }>('history-entry-added', (event) => {
+            // Check if the added entry matches current file
+            // Backend sends absolute path. Ensure string comparison works.
+            if (filePath && event.payload.entry.file_path === filePath) {
+                setHistory(prev => {
+                    const newEntry = event.payload.entry;
+                    const newList = [newEntry, ...prev];
+                    return newList.sort((a, b) => b.timestamp - a.timestamp);
+                });
+            }
+        });
     }, [filePath]);
 
     const revertToSnapshot = async (snapshotId: string) => {

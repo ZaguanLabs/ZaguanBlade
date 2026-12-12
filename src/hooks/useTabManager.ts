@@ -44,7 +44,7 @@ export interface AppBarTab {
     isDeletedOnDisk?: boolean;
 }
 
-export function useTabManager(uncommittedChanges: UncommittedChange[]) {
+export function useTabManager(_uncommittedChanges: UncommittedChange[]) {
     const [activeTabId, setActiveTabId] = useState<string | null>(null);
     const [tabs, setTabs] = useState<Tab[]>([]);
     const [aiEditedFilePaths, setAiEditedFilePaths] = useState<Set<string>>(new Set());
@@ -135,21 +135,6 @@ export function useTabManager(uncommittedChanges: UncommittedChange[]) {
             return next;
         });
     }, [activeTabId, tabs]);
-
-    const hasPendingVirtualChanges = useCallback((path?: string) => {
-        if (!path) return false;
-        return uncommittedChanges.some(change =>
-            change.file_path === path
-            || change.file_path.endsWith(path)
-            || path.endsWith(change.file_path)
-        );
-    }, [uncommittedChanges]);
-
-    // Memoize uncommitted changes count and paths to avoid frequent recomputation
-    const uncommittedChangesMetadata = useMemo(() => ({
-        count: uncommittedChanges.length,
-        paths: new Set(uncommittedChanges.map(c => c.file_path)),
-    }), [uncommittedChanges]);
 
     const handleTabClick = useCallback((tabId: string) => {
         setActiveTabId(tabId);

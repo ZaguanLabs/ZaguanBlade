@@ -252,7 +252,7 @@ export const GraphInspector: React.FC<GraphInspectorProps> = ({
     return (
         <aside
             aria-label={t('graphInspector.title')}
-            className="fixed inset-y-0 right-0 z-50 flex w-96 flex-col border-l border-(--border-subtle) bg-(--bg-panel) shadow-(--shadow-xl) animate-in slide-in-from-right duration-(--transition-base)"
+            className="fixed inset-y-0 right-0 z-50 flex w-96 flex-col border-l border-(--border-subtle) bg-(--bg-panel) shadow-(--shadow-xl) duration-(--transition-base)"
         >
             <header className="flex min-h-12 items-center justify-between border-b border-(--border-subtle) bg-(--bg-app) px-3">
                 <div className="flex min-w-0 items-center gap-1.5 text-(--fg-primary)">

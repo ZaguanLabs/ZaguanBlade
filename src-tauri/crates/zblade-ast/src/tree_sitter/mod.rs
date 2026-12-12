@@ -16,11 +16,9 @@ pub use parser::{
     ExtractionCapabilities, Language, LanguageCapability, ParserKind, SupportLevel,
     TreeSitterGrammar, TreeSitterParser,
 };
-pub(crate) use symbol::{
-    collect_extraction_facts, extract_symbol_relationships_with_facts,
-    extract_symbols_with_facts, stable_symbol_id,
-};
 pub use symbol::{
-    call_form, extract_symbol_relationships, extract_symbols, Position, Range, Symbol,
-    SymbolExtractor, SymbolRelationship, SymbolRelationshipType, SymbolType, unresolved_reason,
+    call_form, collect_extraction_facts, extract_symbol_relationships,
+    extract_symbol_relationships_with_facts, extract_symbols, extract_symbols_with_facts,
+    stable_symbol_id, unresolved_reason, ExtractionFacts, Position, Range, Symbol,
+    SymbolExtractor, SymbolRelationship, SymbolRelationshipType, SymbolType,
 };

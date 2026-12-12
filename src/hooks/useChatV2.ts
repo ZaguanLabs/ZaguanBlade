@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeEventType, waitForBladeEvent } from '../services/bladeEvents';
+import { listenSafe } from '../services/tauriEvents';
 import { EditorFacade, isBackendAuthoritative } from '../services/editorFacade';
 import { ensureProblemCaptureStarted, getActiveDiagnostics } from '../services/problemStore';
 import { useEditorActions } from '../contexts/EditorContext';
@@ -1246,16 +1246,12 @@ export function useChatV2(options: UseChatV2Options = {}) {
             return;
         }
 
-        const unlistenPromise = listen('local-ai-settings-changed', () => {
+        return listenSafe('local-ai-settings-changed', () => {
             void loadHiddenLocalModels();
             void refreshModels().catch((error) => {
                 console.error('[useChatV2] Failed to refresh models after local AI settings changed:', error);
             });
         });
-
-        return () => {
-            unlistenPromise.then((unlisten) => unlisten());
-        };
     }, [refreshModels, loadHiddenLocalModels]);
 
     useEffect(() => {
@@ -1470,19 +1466,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
             );
         }
 
-        let unlistenDone: (() => void) | undefined;
-        let unlistenError: (() => void) | undefined;
-        let unlistenContextLength: (() => void) | undefined;
-        let unlistenMessageTooLarge: (() => void) | undefined;
-        let unlistenPermission: (() => void) | undefined;
-        let unlistenApprovalRequest: (() => void) | undefined;
-        let unlistenCommand: (() => void) | undefined;
-        let unlistenToolCompleted: (() => void) | undefined;
-        let unlistenTodoUpdated: (() => void) | undefined;
-        let unlistenBladeEvent: (() => void) | undefined;
-
-        const setupListeners = async () => {
-            unlistenDone = await listen<ChatDonePayload>('chat-done', (event) => {
+        const unlistenDone = listenSafe<ChatDonePayload>('chat-done', (event) => {
                 const finishReason = event.payload?.finish_reason || 'stop';
                 dispatchInFlightRef.current = false;
                 dispatch({ type: 'loading/set', loading: false });
@@ -1517,7 +1501,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 pendingTimeoutsRef.current.push(settleTodosTimer);
             });
 
-            unlistenError = await listen<ChatErrorPayload>('chat-error', (event) => {
+        const unlistenError = listenSafe<ChatErrorPayload>('chat-error', (event) => {
                 const errorText = formatChatErrorPayload(event.payload);
                 const inFlightToolCallIds = Array.from(new Set(
                     messagesRef.current.flatMap((message) => (message.tool_calls || [])
@@ -1539,7 +1523,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 dispatch({ type: 'error/set', error: errorText });
             });
 
-            unlistenContextLength = await listen<ContextLengthExceededPayload>('context-length-exceeded', (event) => {
+        const unlistenContextLength = listenSafe<ContextLengthExceededPayload>('context-length-exceeded', (event) => {
                 finalizeActiveStreamingMessages();
                 toolActivityRef.current = null;
                 lastToolActivityDispatchAtRef.current = Date.now();
@@ -1558,7 +1542,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 ]);
             });
 
-            unlistenMessageTooLarge = await listen<MessageTooLargePayload>('message-too-large', (event) => {
+        const unlistenMessageTooLarge = listenSafe<MessageTooLargePayload>('message-too-large', (event) => {
                 finalizeActiveStreamingMessages();
                 toolActivityRef.current = null;
                 lastToolActivityDispatchAtRef.current = Date.now();
@@ -1577,7 +1561,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 ]);
             });
 
-            unlistenPermission = await listen<RequestConfirmationPayload>('request-confirmation', (event) => {
+        const unlistenPermission = listenSafe<RequestConfirmationPayload>('request-confirmation', (event) => {
                 if (
                     autoApproveRunCommandsRef.current
                     && event.payload.actions.length > 0
@@ -1608,7 +1592,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 decision: payload.decision,
             });
 
-            unlistenApprovalRequest = await listen<ApprovalRequestPayload>(EventNames.APPROVAL_REQUEST, (event) => {
+        const unlistenApprovalRequest = listenSafe<ApprovalRequestPayload>(EventNames.APPROVAL_REQUEST, (event) => {
                 const request = normalizeApprovalRequest(event.payload);
                 if (autoApproveRunCommandsRef.current && request.toolName === 'run_command') {
                     markToolCallsExecutingLocallyRef.current([request.toolCallId]);
@@ -1639,7 +1623,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 }));
             });
 
-            unlistenCommand = await listen<{
+        const unlistenCommand = listenSafe<{
                 command: string;
                 cwd?: string;
                 output: string;
@@ -1726,7 +1710,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 applyDeferredRunCommandCompletion(callId);
             });
 
-            unlistenToolCompleted = await listen<ToolExecutionCompletedPayload>('tool-execution-completed', (event) => {
+        const unlistenToolCompleted = listenSafe<ToolExecutionCompletedPayload>('tool-execution-completed', (event) => {
                 const { tool_name: toolName, tool_call_id: toolCallId, success, skipped } = event.payload;
                 const nextStatus: 'complete' | 'error' | 'skipped' = skipped
                     ? 'skipped'
@@ -1766,7 +1750,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 }
             });
 
-            unlistenTodoUpdated = await listen<{ todos: TodoItem[] }>(EventNames.TODO_UPDATED, (event) => {
+        const unlistenTodoUpdated = listenSafe<{ todos: TodoItem[] }>(EventNames.TODO_UPDATED, (event) => {
                 const todos = event.payload.todos;
                 dispatch({ type: 'todos/set', todos });
                 const allCompleted = todos.length > 0 && todos.every((todo) => todo.status === 'completed');
@@ -1780,7 +1764,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 pendingTimeoutsRef.current.push(timer);
             });
 
-            unlistenBladeEvent = subscribeBladeEventType('Chat', (event) => {
+        const unlistenBladeEvent = subscribeBladeEventType('Chat', (event) => {
                 const chatEvent = event.event.payload as { type: string; payload: any };
                 if (chatEvent.type === 'MessageDelta') {
                     if (ignoredChatEventIdsRef.current.has(chatEvent.payload.id)) {
@@ -2095,21 +2079,17 @@ export function useChatV2(options: UseChatV2Options = {}) {
                     return;
                 }
             });
-        };
-
-        void setupListeners();
-
         return () => {
-            unlistenDone?.();
-            unlistenError?.();
-            unlistenContextLength?.();
-            unlistenMessageTooLarge?.();
-            unlistenPermission?.();
-            unlistenApprovalRequest?.();
-            unlistenCommand?.();
-            unlistenToolCompleted?.();
-            unlistenTodoUpdated?.();
-            unlistenBladeEvent?.();
+            unlistenDone();
+            unlistenError();
+            unlistenContextLength();
+            unlistenMessageTooLarge();
+            unlistenPermission();
+            unlistenApprovalRequest();
+            unlistenCommand();
+            unlistenToolCompleted();
+            unlistenTodoUpdated();
+            unlistenBladeEvent();
             if (flushFrameRef.current !== null) {
                 window.cancelAnimationFrame(flushFrameRef.current);
                 flushFrameRef.current = null;

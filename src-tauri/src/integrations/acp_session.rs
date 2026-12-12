@@ -12,15 +12,16 @@ use super::{
     RuntimeError,
 };
 use agent_client_protocol::{
-    schema::{
-        v1::{
+    schema::ProtocolVersion,
+    v1::{
+        schema::{
             AuthCapabilities, AuthMethod, AuthMethodTerminal, AuthenticateRequest,
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
             CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
             ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode,
             ElicitationScope, ElicitationUrlCapabilities, EmbeddedResource,
-            EmbeddedResourceResource, ErrorCode, FileSystemCapabilities, ImageContent,
+            EmbeddedResourceResource, FileSystemCapabilities, ImageContent,
             Implementation, InitializeRequest, InitializeResponse, KillTerminalRequest,
             KillTerminalResponse, LoadSessionRequest, McpServer, NewSessionRequest,
             NewSessionResponse, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus,
@@ -34,9 +35,9 @@ use agent_client_protocol::{
             WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
             WriteTextFileResponse,
         },
-        ProtocolVersion,
+        ConnectionTo, Responder,
     },
-    Agent, ByteStreams, Client, ConnectionTo, Responder,
+    Agent, ByteStreams, Client, ErrorCode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -380,7 +381,7 @@ impl ToolCallView {
         }
     }
 
-    fn set_locations(&mut self, locations: &[agent_client_protocol::schema::v1::ToolCallLocation]) {
+    fn set_locations(&mut self, locations: &[agent_client_protocol::v1::schema::ToolCallLocation]) {
         self.locations = locations
             .iter()
             .take(MAX_TOOL_ITEMS)
@@ -1034,7 +1035,7 @@ impl AcpSession {
                 )
             }};
         }
-        let builder = Client.builder();
+        let builder = Client.v1();
         let builder = terminal_request!(builder, CreateTerminalRequest, Create);
         let builder = terminal_request!(builder, TerminalOutputRequest, Output);
         let builder = terminal_request!(builder, WaitForTerminalExitRequest, Wait);
@@ -1480,7 +1481,7 @@ impl Actor {
                         .await
                         .map_err(|_| RuntimeError::TimedOut)?
                         .map_err(|error| match error.code {
-                            ErrorCode::AuthRequired => RuntimeError::AuthorizationDenied,
+                            ErrorCode::AUTH_REQUIRED => RuntimeError::AuthorizationDenied,
                             _ => RuntimeError::AuthorizationFailed,
                         })?;
                         open_session(&connection, &snapshot, setup, &replaying).await
@@ -1653,8 +1654,8 @@ impl Actor {
                     Err(error) => (self.sink)(AcpEvent::TurnFailed {
                         turn,
                         error: match error.code {
-                            ErrorCode::AuthRequired => RuntimeError::AuthenticationRequired,
-                            ErrorCode::RequestCancelled => RuntimeError::Cancelled,
+                            ErrorCode::AUTH_REQUIRED => RuntimeError::AuthenticationRequired,
+                            ErrorCode::REQUEST_CANCELLED => RuntimeError::Cancelled,
                             _ => RuntimeError::ProtocolFailed,
                         },
                     }),
@@ -2045,7 +2046,7 @@ impl Actor {
 
 fn merge(
     call: &mut ToolCallView,
-    fields: &agent_client_protocol::schema::v1::ToolCallUpdateFields,
+    fields: &agent_client_protocol::v1::schema::ToolCallUpdateFields,
 ) {
     if let Some(title) = &fields.title {
         call.title = clip(title, MAX_DESCRIPTION);
@@ -2061,6 +2062,20 @@ fn merge(
     }
     if let Some(content) = &fields.content {
         call.set_content(content);
+    }
+}
+
+pub(super) fn map_initialize_error(error: agent_client_protocol::Error) -> RuntimeError {
+    if error.code == ErrorCode::INVALID_REQUEST
+        && error
+            .data
+            .as_ref()
+            .and_then(|data| data.as_str())
+            .is_some_and(|text| text.contains("ACP protocol version"))
+    {
+        RuntimeError::UnsupportedVersion
+    } else {
+        RuntimeError::ProtocolFailed
     }
 }
 
@@ -2093,7 +2108,7 @@ async fn open(
     )
     .await
     .map_err(|_| RuntimeError::TimedOut)?
-    .map_err(|_| RuntimeError::ProtocolFailed)?;
+    .map_err(map_initialize_error)?;
     if response.protocol_version != ProtocolVersion::V1 {
         return Err(RuntimeError::UnsupportedVersion);
     }
@@ -2133,7 +2148,7 @@ async fn open_session(
     replaying: &AtomicBool,
 ) -> Result<Opened, RuntimeError> {
     let refused = |error: agent_client_protocol::Error| match error.code {
-        ErrorCode::AuthRequired => RuntimeError::AuthenticationRequired,
+        ErrorCode::AUTH_REQUIRED => RuntimeError::AuthenticationRequired,
         _ => RuntimeError::ProtocolFailed,
     };
     let earlier = setup
@@ -2218,7 +2233,7 @@ async fn new_session(
     .await
     .map_err(|_| RuntimeError::TimedOut)?
     .map_err(|error| match error.code {
-        ErrorCode::AuthRequired => RuntimeError::AuthenticationRequired,
+        ErrorCode::AUTH_REQUIRED => RuntimeError::AuthenticationRequired,
         _ => RuntimeError::ProtocolFailed,
     })?;
     let id = response.session_id.to_string();
@@ -2234,8 +2249,8 @@ async fn configure(
     change: ConfigChange,
 ) -> Result<Applied, RuntimeError> {
     let refused = |error: agent_client_protocol::Error| match error.code {
-        ErrorCode::InvalidParams => RuntimeError::InvalidArguments,
-        ErrorCode::AuthRequired => RuntimeError::AuthenticationRequired,
+        ErrorCode::INVALID_PARAMS => RuntimeError::InvalidArguments,
+        ErrorCode::AUTH_REQUIRED => RuntimeError::AuthenticationRequired,
         _ => RuntimeError::ProtocolFailed,
     };
     let (config_id, value) = match change {
@@ -2934,7 +2949,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn session_new_carries_the_servers_the_agent_can_use() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             EnvVariable, HttpHeader, McpServerHttp, McpServerStdio,
         };
         let (client, agent) = tokio::io::duplex(1 << 20);

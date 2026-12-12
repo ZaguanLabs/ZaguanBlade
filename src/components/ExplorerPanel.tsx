@@ -1,10 +1,9 @@
-'use client';
 import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
 import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeNestedEventType } from '../services/bladeEvents';
+import { listenSafe } from '../services/tauriEvents';
 import { FileEntry } from '../types/blade';
 import { FileExplorer } from './FileExplorer';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -23,7 +22,7 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, acti
     const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [refreshKey, setRefreshKey] = useState(0);
-    const [outlineHeight, setOutlineHeight] = useState(300); // Fixed height for outline for now
+    const outlineHeight = 300; // Fixed height for outline for now
 
     const loadRoot = React.useCallback(async () => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
@@ -65,24 +64,19 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, acti
 
     useEffect(() => {
         // Listen for refresh requests from backend
-        let unlistenFn: (() => void) | undefined;
         let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-        const setupListener = async () => {
-            unlistenFn = await listen('refresh-explorer', () => {
-                if (debounceTimer) clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(() => {
-                    console.debug('[EXPLORER] Refresh event received (debounced)');
-                    setRefreshKey(prev => prev + 1);
-                    loadRoot();
-                    debounceTimer = null;
-                }, 500);
-            });
-        };
-        setupListener();
+        const unlisten = listenSafe('refresh-explorer', () => {
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => {
+                console.debug('[EXPLORER] Refresh event received (debounced)');
+                setRefreshKey(prev => prev + 1);
+                loadRoot();
+                debounceTimer = null;
+            }, 500);
+        });
 
         return () => {
-            if (unlistenFn) unlistenFn();
+            unlisten();
             if (debounceTimer) clearTimeout(debounceTimer);
         };
     }, [loadRoot]);

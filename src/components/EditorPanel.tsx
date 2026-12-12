@@ -1,4 +1,3 @@
-'use client';
 import React, { useState, useEffect, useRef, Suspense, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -56,8 +55,8 @@ const WelcomePage: React.FC<{
     const compactEmptyStatesV1 = readDebugFlag('compactEmptyStatesV1');
 
     const openSettingsSection = (section?: 'account' | 'localai') => {
-        if (onOpenSettings) {
-            document.dispatchEvent(new CustomEvent('open-settings', { detail: { section } }));
+        if (!section && onOpenSettings) {
+            onOpenSettings();
             return;
         }
         document.dispatchEvent(new CustomEvent('open-settings', { detail: { section } }));
@@ -98,7 +97,7 @@ const WelcomePage: React.FC<{
 
     if (compactEmptyStatesV1) {
         return (
-            <div className="h-full bg-(--bg-editor) p-6 text-left text-(--fg-primary) animate-in fade-in duration-(--transition-base)">
+            <div className="h-full bg-(--bg-editor) p-6 text-left text-(--fg-primary) duration-(--transition-base)">
                 <div className="max-w-2xl">
                     <div className="flex items-center gap-3 border-b border-(--separator-subtle) pb-4">
                         <img
@@ -169,7 +168,7 @@ const WelcomePage: React.FC<{
     }
 
     return (
-        <div className="h-full flex flex-col items-center justify-center bg-(--bg-editor) text-center p-8 animate-in fade-in duration-(--transition-slow)">
+        <div className="h-full flex flex-col items-center justify-center bg-(--bg-editor) text-center p-8 duration-(--transition-slow)">
             <div className="max-w-xl w-full">
                 <div className="mb-8 flex justify-center">
                     <img

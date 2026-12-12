@@ -31,7 +31,10 @@ export function shouldShowIndexStatusCue(indexHealth: IndexHealthSnapshot | null
 }
 
 /** Minimal shape of i18next's `t`, so this util stays framework-light and testable. */
-export type IndexStatusTranslate = (key: string, options?: Record<string, unknown>) => string;
+export type IndexStatusTranslate = {
+    (key: string): string;
+    (key: string, options: Record<string, unknown>): string;
+};
 
 export function formatIndexStatusLabel(
     indexHealth: IndexHealthSnapshot,

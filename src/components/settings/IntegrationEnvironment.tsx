@@ -83,8 +83,9 @@ function SecretField({ integrationId, name, revision, canSave, onStored }: { int
     const generation = useRef(0);
     useEffect(() => {
         setValue(''); setStatus(null); setBusy(false);
-        generation.current++;
-        return () => { generation.current++; };
+        const ref = generation;
+        ref.current++;
+        return () => { ref.current++; };
     }, [integrationId, name, revision, canSave]);
     const save = async (remove: boolean) => {
         if (!canSave || !revision || busy) return;

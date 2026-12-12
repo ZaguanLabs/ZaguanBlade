@@ -54,7 +54,7 @@ impl UncommittedChangeTracker {
     pub fn get_all(&self) -> Vec<UncommittedChange> {
         let changes = self.changes.lock().unwrap();
         let mut result: Vec<_> = changes.values().cloned().collect();
-        result.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        result.sort_by_key(|a| a.timestamp);
         result
     }
 

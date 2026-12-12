@@ -1,4 +1,4 @@
-import React, { useMemo, useCallback, useState, useRef, useEffect } from 'react';
+import React, { useCallback, useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useTree } from '@headless-tree/react';
 import {
@@ -15,7 +15,7 @@ import { FileEntry } from '../types/blade';
 import { Folder, ChevronRight, FileCode, FileText, FileBox, Search, FilePlus, FolderPlus, Pencil, Trash2, Copy, Scissors, Clipboard, Terminal, Loader2 } from 'lucide-react';
 import { useContextMenu, ContextMenuItem } from './ui/ContextMenu';
 import { ConfirmModal } from './ui/Modal';
-import { listen, emit } from '@tauri-apps/api/event';
+import { emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { ScrollArea } from './ui/ScrollArea';
 
@@ -892,7 +892,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
                                     ${item.isFocused() ? 'ring-1 ring-inset ring-(--border-focus)' : ''}
                                 `}
                                 style={{ paddingLeft: `${(item.getItemMeta().level) * 12 + 8}px` }}
-                                onClick={(e) => {
+                                onClick={() => {
                                     // Don't handle click if renaming
                                     if (item.isRenaming?.()) return;
                                     

@@ -1,4 +1,3 @@
-use crate::blade_protocol::ContextPackPayload;
 use crate::environment::EnvironmentInfo;
 use crate::protocol::CognitiveInterruptPayload;
 use futures_util::{SinkExt, StreamExt};
@@ -194,24 +193,6 @@ pub enum BladeWsEvent {
         include_project_index_min: Option<bool>,
         response_type: String,
     },
-    /// Context pack response destined for zcoderd
-    ContextPackResponse {
-        id: String,
-        payload: ContextPackPayload,
-    },
-    /// Pairing token received from relay server
-    PairingTokenResponse {
-        token: String,
-        bot_username: String,
-        expires_in: u64,
-    },
-    /// Remote control connection status update from relay
-    RemoteControlConnected {
-        telegram_username: String,
-        telegram_chat_id: String,
-    },
-    /// Remote control disconnected
-    RemoteControlDisconnected,
 }
 
 /// Workspace information sent to zcoderd
@@ -1871,53 +1852,6 @@ impl BladeWsClient {
                         "fast_context_response".to_string()
                     },
                 });
-            }
-            "pairing_token_response" => {
-                let token = msg
-                    .payload
-                    .get("token")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let bot_username = msg
-                    .payload
-                    .get("bot_username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ZaguanAIBot") // Default if not provided
-                    .to_string();
-                let expires_in = msg
-                    .payload
-                    .get("expires_in")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(300);
-
-                let _ = tx.send(BladeWsEvent::PairingTokenResponse {
-                    token,
-                    bot_username,
-                    expires_in,
-                });
-            }
-            "remote_control_connected" => {
-                let telegram_username = msg
-                    .payload
-                    .get("telegram_username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let telegram_chat_id = msg
-                    .payload
-                    .get("telegram_chat_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let _ = tx.send(BladeWsEvent::RemoteControlConnected {
-                    telegram_username,
-                    telegram_chat_id,
-                });
-            }
-            "remote_control_disconnected" => {
-                let _ = tx.send(BladeWsEvent::RemoteControlDisconnected);
             }
             _ => {
                 // Intentionally ignore unknown message types.

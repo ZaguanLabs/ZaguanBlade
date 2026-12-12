@@ -1,4 +1,3 @@
-'use client';
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ToolCall } from '../types/chat';
@@ -6,7 +5,6 @@ import { McpToolResult } from './McpToolResult';
 import { CommandSessionDisplay } from './CommandSessionDisplay';
 import { Zap, CheckCircle2, XCircle, Loader2, Copy, Check, ChevronRight, ChevronDown, RotateCcw, StopCircle, FileSearch, ShieldAlert, GitBranch } from 'lucide-react';
 
-const COMPLETE_FADE_DELAY_MS = 250;
 const COMPLETE_VISUAL_HOLD_MS = 1100;
 
 interface ToolCallDisplayProps {

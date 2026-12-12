@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import {
@@ -10,7 +9,7 @@ import {
     type ControlsConfig,
     type StreamdownProps,
 } from 'streamdown';
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import oneDark from 'react-syntax-highlighter/dist/esm/styles/prism/one-dark';
 import { Copy, Check } from 'lucide-react';
 import { SyntaxHighlighter } from './SyntaxHighlighter';
 import { createIncrementalMarkdownBlockParser } from '../utils/streamRendering';
@@ -100,91 +99,37 @@ function enqueueSyntaxHighlight(task: () => void): () => void {
     };
 }
 
-// Memoized CodeBlock - only re-renders when language or value changes
-const CodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
+interface CodeBlockShellProps {
+    language: string;
+    value: string;
+    contentClassName?: string;
+    children: React.ReactNode;
+}
+
+const CodeBlockShell: React.FC<CodeBlockShellProps> = ({ language, value, contentClassName, children }) => {
     const { t } = useTranslation();
     const [copied, setCopied] = useState(false);
-    const [shouldHighlight, setShouldHighlight] = useState(false);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
-        setShouldHighlight(false);
-        if (!language || language === 'text' || value.length > MAX_HIGHLIGHTED_CODE_CHARACTERS) {
-            return;
-        }
-        return enqueueSyntaxHighlight(() => setShouldHighlight(true));
-    }, [language, value]);
+        return () => {
+            if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+            }
+        };
+    }, []);
 
     const handleCopy = useCallback(async () => {
         try {
             await navigator.clipboard.writeText(value);
             setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
-        } catch (err) {
-            console.error('Failed to copy code:', err);
-        }
-    }, [value]);
-
-    const displayLanguage = language || 'text';
-
-    return (
-        <div className="group relative my-3 rounded-[calc(var(--panel-radius)*0.75)] overflow-hidden border border-(--markdown-border) bg-(--markdown-block-bg)">
-            {/* Header with language label and copy button */}
-            <div className="flex items-center justify-between px-3 py-1.5 border-b border-(--markdown-border)" style={{ backgroundColor: 'var(--markdown-block-header-bg)' }}>
-                <span className="text-[10px] font-mono text-(--markdown-marker) uppercase tracking-wider">
-                    {displayLanguage}
-                </span>
-                <button
-                    type="button"
-                    onClick={handleCopy}
-                    className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px] text-(--markdown-marker) hover:text-(--markdown-heading) transition-colors"
-                    style={{ backgroundColor: copied ? 'color-mix(in srgb, var(--accent-ai) 14%, transparent)' : undefined }}
-                    title={t('common.copy')}
-                >
-                    {copied ? (
-                        <>
-                            <Check aria-hidden="true" className="w-3 h-3 text-(--markdown-link)" />
-                            <span className="text-(--markdown-link)">{t('common.copied')}</span>
-                        </>
-                    ) : (
-                        <>
-                            <Copy aria-hidden="true" className="w-3 h-3" />
-                            <span>{t('common.copy')}</span>
-                        </>
-                    )}
-                </button>
-            </div>
-
-            {/* Code content */}
-            <div className="overflow-x-auto">
-                {shouldHighlight ? (
-                    <SyntaxHighlighter
-                        language={language}
-                        style={customTheme}
-                        customStyle={codeBlockCustomStyle}
-                        codeTagProps={{ style: codeTagStyle }}
-                    >
-                        {value}
-                    </SyntaxHighlighter>
-                ) : (
-                    <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent px-4 py-3 text-[0.92em] leading-relaxed text-(--markdown-body)">
-                        <code style={codeTagStyle}>{value}</code>
-                    </pre>
-                )}
-            </div>
-        </div>
-    );
-});
-CodeBlock.displayName = 'CodeBlock';
-
-const PlainCodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
-    const { t } = useTranslation();
-    const [copied, setCopied] = useState(false);
-
-    const handleCopy = useCallback(async () => {
-        try {
-            await navigator.clipboard.writeText(value);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
+            if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+            }
+            copyTimerRef.current = setTimeout(() => {
+                copyTimerRef.current = null;
+                setCopied(false);
+            }, 2000);
         } catch (err) {
             console.error('Failed to copy code:', err);
         }
@@ -218,15 +163,53 @@ const PlainCodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
                     )}
                 </button>
             </div>
-
-            <div className="overflow-x-auto px-4 py-3">
-                <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent p-0 text-[0.92em] leading-relaxed text-(--markdown-body)">
-                    <code style={codeTagStyle}>{value}</code>
-                </pre>
+            <div className={contentClassName ?? 'overflow-x-auto'}>
+                {children}
             </div>
         </div>
     );
+};
+
+// Memoized CodeBlock - only re-renders when language or value changes
+const CodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
+    const [shouldHighlight, setShouldHighlight] = useState(false);
+
+    useEffect(() => {
+        setShouldHighlight(false);
+        if (!language || language === 'text' || value.length > MAX_HIGHLIGHTED_CODE_CHARACTERS) {
+            return;
+        }
+        return enqueueSyntaxHighlight(() => setShouldHighlight(true));
+    }, [language, value]);
+
+    return (
+        <CodeBlockShell language={language} value={value}>
+            {shouldHighlight ? (
+                <SyntaxHighlighter
+                    language={language}
+                    style={customTheme}
+                    customStyle={codeBlockCustomStyle}
+                    codeTagProps={{ style: codeTagStyle }}
+                >
+                    {value}
+                </SyntaxHighlighter>
+            ) : (
+                <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent px-4 py-3 text-[0.92em] leading-relaxed text-(--markdown-body)">
+                    <code style={codeTagStyle}>{value}</code>
+                </pre>
+            )}
+        </CodeBlockShell>
+    );
 });
+CodeBlock.displayName = 'CodeBlock';
+
+const PlainCodeBlock = React.memo<CodeBlockProps>(({ language, value }) => (
+    <CodeBlockShell language={language} value={value} contentClassName="overflow-x-auto px-4 py-3">
+        <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent p-0 text-[0.92em] leading-relaxed text-(--markdown-body)">
+            <code style={codeTagStyle}>{value}</code>
+        </pre>
+    </CodeBlockShell>
+));
 PlainCodeBlock.displayName = 'PlainCodeBlock';
 
 // Simple inline code - no need for heavy memoization
@@ -436,6 +419,16 @@ const lightweightMarkdownComponents = {
     },
 };
 
+const staticStreamdownComponents = {
+    ...markdownComponents,
+    pre({ children }: { children?: React.ReactNode }) {
+        return <>{children}</>;
+    },
+    inlineCode({ children }: { children?: React.ReactNode }) {
+        return <InlineCode>{children}</InlineCode>;
+    },
+} as StreamdownComponents;
+
 const streamdownComponents = {
     ...lightweightMarkdownComponents,
     pre({ children }: { children?: React.ReactNode }) {
@@ -461,21 +454,21 @@ const reasoningRemendOptions = {
     linkMode: 'text-only',
 } as const satisfies NonNullable<StreamdownProps['remend']>;
 
-function renderMarkdownBody(content: string, components: typeof markdownComponents) {
-    return (
-        <ReactMarkdown
-            remarkPlugins={remarkPlugins}
-            components={components}
-        >
-            {content}
-        </ReactMarkdown>
-    );
-}
-
 const MarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ content, className = '' }) => {
     return (
         <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
-            {renderMarkdownBody(content, markdownComponents)}
+            <Streamdown
+                mode="static"
+                remarkPlugins={remarkPlugins}
+                components={staticStreamdownComponents}
+                controls={streamdownControls}
+                animated={false}
+                isAnimating={false}
+                lineNumbers={false}
+                parseIncompleteMarkdown={false}
+            >
+                {content}
+            </Streamdown>
         </div>
     );
 };

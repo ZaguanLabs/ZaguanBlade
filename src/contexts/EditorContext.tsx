@@ -65,10 +65,16 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const cursorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const selectionDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    // Initialize EditorFacade on mount
+    const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
+    const bootstrapFeatureFlags = bootstrapContext?.bootstrap?.feature_flags ?? null;
+
+    // Initialize EditorFacade once startup bootstrap finishes (avoids redundant get_feature_flags IPC)
     useEffect(() => {
-        initEditorFacade(bootstrapContext?.bootstrap?.feature_flags ?? null).catch(console.error);
-    }, [bootstrapContext?.bootstrap?.feature_flags]);
+        if (isBootstrapLoading) {
+            return;
+        }
+        initEditorFacade(bootstrapFeatureFlags).catch(console.error);
+    }, [bootstrapFeatureFlags, isBootstrapLoading]);
 
     // Listen for backend EditorEvent updates when backend authority is enabled
     useEffect(() => {

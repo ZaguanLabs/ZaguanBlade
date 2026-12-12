@@ -33,9 +33,6 @@ pub mod event_names {
 
     // === File Edit Workflow ===
 
-    /// File edit proposed by AI, needs user review
-    pub const PROPOSE_EDIT: &str = "propose-edit";
-
     /// Change successfully applied to disk
     pub const CHANGE_APPLIED: &str = "change-applied";
 
@@ -171,15 +168,6 @@ pub struct StructuredAction {
     pub root_command: Option<String>,
     pub cwd_outside_workspace: Option<bool>,
     pub is_generic_tool: bool,
-}
-
-/// Payload for propose-edit event
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProposeEditPayload {
-    pub id: String,
-    pub path: String,
-    pub old_content: String,
-    pub new_content: String,
 }
 
 /// Todo item for task progress tracking

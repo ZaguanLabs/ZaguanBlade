@@ -6,10 +6,10 @@ Run from the repository root:
 bun run test:protocols
 ```
 
-This standalone test crate checks `rmcp = 3.5.1` and
-`agent-client-protocol = 3.3.0`, matching Blade's application SDK versions.
+This standalone test crate checks `rmcp = 3.13.0` and
+`agent-client-protocol = 5.9.0`, matching Blade's application SDK versions.
 Its independent lockfile makes the checks reproducible. ACP's unstable v2
-feature is disabled; SDK version 3.3.0 is tested with stable wire protocol v1.
+feature is disabled; SDK version 5.9.0 is tested with stable wire protocol v1.
 
 Raw JSON peers exercise MCP discovery for 2026-07-28, automatic fallback to
 2025-11-25 after rejected discovery, tool discovery and structured tool results.

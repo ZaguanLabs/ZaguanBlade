@@ -92,7 +92,7 @@ pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapSt
         let has_zblade_directory = workspace_root
             .as_ref()
             .map(|path| crate::project_settings::has_zblade_dir(path));
-        let core_state = build_core_state_snapshot(&*state);
+        let core_state = build_core_state_snapshot(&state);
         let feature_flags = state.feature_flags.snapshot();
         let remote_settings = state.config.lock().unwrap().remote_config();
         let user_id = state.user_id.lock().unwrap().clone();

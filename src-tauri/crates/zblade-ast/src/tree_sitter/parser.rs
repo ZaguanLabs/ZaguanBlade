@@ -140,7 +140,7 @@ fn parse_with_timeout(parser: &mut Parser, code: &str, old_tree: Option<&Tree>) 
     };
     let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
     parser.parse_with_options(
-        &mut |i, _| (i < len).then(|| &bytes[i..]).unwrap_or_default(),
+        &mut |i, _| if i < len { &bytes[i..] } else { Default::default() },
         old_tree,
         Some(options),
     )

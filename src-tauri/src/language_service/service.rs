@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use super::rust_project;
 
 thread_local! {
-    static INDEXING_PARSER: RefCell<Option<TreeSitterParser>> = RefCell::new(None);
+    static INDEXING_PARSER: RefCell<Option<TreeSitterParser>> = const { RefCell::new(None) };
 }
 
 const ANCHOR_ONLY_EXTRACTOR_VERSION: u32 = 1;
@@ -1658,7 +1658,7 @@ impl LanguageService {
                                 let final_event = batch_completed == batch.len();
                                 let should_emit = final_event
                                     || last_emit
-                                        .map_or(true, |at| at.elapsed() >= UI_EMIT_INTERVAL);
+                                        .is_none_or(|at| at.elapsed() >= UI_EMIT_INTERVAL);
                                 if should_emit {
                                     let done = completed_files + batch_completed;
                                     health.queued_files = total_queued.saturating_sub(done);
@@ -2554,7 +2554,7 @@ impl LanguageService {
                 .get_semantic_anchors_in_file(file_path, 1)?
                 .is_empty()
             {
-                let mut anchors = extract_semantic_anchors(file_path, &content);
+                let mut anchors = extract_semantic_anchors(file_path, content);
                 attach_semantic_anchor_context(&mut anchors, &symbols);
                 self.lifetime.check()?;
                 let db_write_start = std::time::Instant::now();
@@ -2611,7 +2611,7 @@ impl LanguageService {
             mut relationships,
             content: extraction_content,
             language: extraction_language,
-        } = self.extract_file_symbols_and_relationships(file_path, &content, language)?;
+        } = self.extract_file_symbols_and_relationships(file_path, content, language)?;
         // M5.7 — cap pathological files before adding the file-root symbol (so the
         // root is always retained). Truncated symbols simply aren't indexed; any
         // relationship pointing at a dropped symbol stays unresolved (handled).
@@ -2625,7 +2625,7 @@ impl LanguageService {
             );
             extracted_symbols.truncate(MAX_SYMBOLS_PER_FILE);
         }
-        let symbols = self.with_file_root_symbol(file_path, &content, extracted_symbols);
+        let symbols = self.with_file_root_symbol(file_path, content, extracted_symbols);
         let parse_extract_ms = parse_extract_start.elapsed().as_millis() as u64;
 
         let relationship_start = std::time::Instant::now();
@@ -2640,7 +2640,7 @@ impl LanguageService {
 
         self.lifetime.check()?;
         // Delete old symbols and insert new ones
-        let mut semantic_anchors = extract_semantic_anchors(file_path, &content);
+        let mut semantic_anchors = extract_semantic_anchors(file_path, content);
         attach_semantic_anchor_context(&mut semantic_anchors, &symbols);
         let relationship_ms = relationship_start.elapsed().as_millis() as u64;
 
@@ -2650,7 +2650,7 @@ impl LanguageService {
             file_path,
             &hash,
             index_metadata.map(|metadata| metadata.file_size),
-            Some(source_line_count(&content)),
+            Some(source_line_count(content)),
             index_metadata.map(|metadata| metadata.modified_at),
             extractor_version,
             &symbols,
@@ -5385,10 +5385,7 @@ impl LanguageService {
                     return Some(ts.id.clone());
                 }
             }
-            current_id = match current.parent_id.as_ref() {
-                Some(id) => id,
-                None => return None,
-            };
+            current_id = current.parent_id.as_ref()?;
         }
     }
 
@@ -9515,7 +9512,7 @@ fn is_probable_translation_usage_key(value: &str) -> bool {
     }
     trimmed
         .split('.')
-        .all(|segment| is_translation_key_segment(segment))
+        .all(is_translation_key_segment)
 }
 
 fn is_translation_key_segment(segment: &str) -> bool {
@@ -11931,7 +11928,7 @@ fn collect_github_actions_step_keys(
 }
 
 fn yaml_mapping_get<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Value> {
-    map.get(&serde_yaml::Value::String(key.to_string()))
+    map.get(serde_yaml::Value::String(key.to_string()))
 }
 
 fn collect_toml_config_keys(content: &str, entries: &mut Vec<ConfigKeyEntry>) {
@@ -14502,14 +14499,13 @@ fn identifier_tokens(text: &str) -> HashSet<String> {
             continue;
         }
 
-        if ch.is_ascii_uppercase() && !current.is_empty() {
-            if previous_was_lower_or_digit
+        if ch.is_ascii_uppercase() && !current.is_empty()
+            && (previous_was_lower_or_digit
                 || (previous_was_upper
-                    && chars.peek().is_some_and(|next| next.is_ascii_lowercase()))
+                    && chars.peek().is_some_and(|next| next.is_ascii_lowercase())))
             {
                 push_identifier_token(&mut tokens, &mut current);
             }
-        }
 
         current.push(ch.to_ascii_lowercase());
         previous_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
@@ -18110,8 +18106,10 @@ export function loadPosts() {
     #[test]
     fn supported_language_files_can_include_gitignored_files_when_allowed() {
         let (service, temp_dir) = create_test_service();
-        let mut settings = project_settings::ProjectSettings::default();
-        settings.allow_gitignored_files = true;
+        let settings = project_settings::ProjectSettings {
+            allow_gitignored_files: true,
+            ..Default::default()
+        };
         project_settings::save_project_settings(temp_dir.path(), &settings).unwrap();
 
         fs::write(temp_dir.path().join(".gitignore"), "generated/\n").unwrap();

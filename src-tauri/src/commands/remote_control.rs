@@ -36,9 +36,9 @@ pub async fn set_telegram_bot_token(
         return Err("Bot token cannot be empty".to_string());
     }
 
-    let client = reqwest::Client::new();
-    let res = client
-        .get(&format!(
+    let res = state
+        .http_client
+        .get(format!(
             "https://api.telegram.org/bot{}/getMe",
             trimmed_token
         ))
@@ -65,11 +65,22 @@ pub async fn set_telegram_bot_token(
         .ok_or_else(|| "Telegram accepted the token but returned no bot details".to_string())?
         .username;
 
-    // Save token in config
-    let config_path = default_api_config_path();
-    let mut config = load_api_config(&config_path);
-    config.telegram_bot_token = trimmed_token.clone();
-    if let Err(e) = save_api_config(&config_path, &config) {
+    // Update in-memory config and persist off the async runtime
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.telegram_bot_token = trimmed_token.clone();
+    }
+    let token_to_save = trimmed_token.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        let config_path = default_api_config_path();
+        let mut config = load_api_config(&config_path);
+        config.telegram_bot_token = token_to_save;
+        save_api_config(&config_path, &config)
+    })
+    .await
+    .map_err(|e| format!("save bot token task failed: {}", e))
+    .and_then(|res| res)
+    {
         eprintln!("Failed to save bot token: {}", e);
     }
 
@@ -92,11 +103,18 @@ pub async fn disconnect_remote_control(
 ) -> Result<RemoteControlStatus, String> {
     state.remote_control.disconnect().await;
 
-    // Clear config
-    let config_path = default_api_config_path();
-    let mut config = load_api_config(&config_path);
-    config.telegram_bot_token = String::new();
-    let _ = save_api_config(&config_path, &config);
+    // Clear in-memory and persisted config off the async runtime
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.telegram_bot_token.clear();
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let config_path = default_api_config_path();
+        let mut config = load_api_config(&config_path);
+        config.telegram_bot_token.clear();
+        let _ = save_api_config(&config_path, &config);
+    })
+    .await;
 
     // Stop polling
     crate::telegram_service::stop_polling().await;

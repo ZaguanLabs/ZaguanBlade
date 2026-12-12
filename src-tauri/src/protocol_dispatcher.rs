@@ -14,7 +14,7 @@ fn emit_blade_event(
     causality_id: Option<String>,
     event: blade_protocol::BladeEvent,
 ) {
-    blade_event_scheduler::emit_blade_event(&window.app_handle(), causality_id, event);
+    blade_event_scheduler::emit_blade_event(window.app_handle(), causality_id, event);
 }
 
 fn emit_system_event(window: &tauri::Window, intent_id: uuid::Uuid, event: SystemEvent) {
@@ -51,6 +51,62 @@ fn sync_open_files_from_tabs(state: &AppState) {
         open_file_paths_from_tabs(&tabs)
     };
     *state.open_files.lock().unwrap() = open_files;
+}
+
+fn hydrate_loaded_conversation(
+    state: &AppState,
+    window: &tauri::Window,
+    intent_id: uuid::Uuid,
+    conversation_id: String,
+    full_conversation: blade_protocol::FullConversation,
+) {
+    eprintln!(
+        "[History] Loaded {} messages for session {}",
+        full_conversation.messages.len(),
+        full_conversation.session_id
+    );
+
+    {
+        let mut conversation = state.conversation.lock().unwrap();
+        conversation.clear();
+        conversation.metadata.id = conversation_id;
+        conversation.metadata.session_id = Some(full_conversation.session_id.clone());
+        conversation.metadata.title = full_conversation.title.clone();
+
+        for msg in &full_conversation.messages {
+            let role = match msg.role.as_str() {
+                "user" => crate::protocol::ChatRole::User,
+                "assistant" => crate::protocol::ChatRole::Assistant,
+                "system" => crate::protocol::ChatRole::System,
+                "tool" => crate::protocol::ChatRole::Tool,
+                _ => crate::protocol::ChatRole::User,
+            };
+
+            let mut chat_msg = crate::protocol::ChatMessage::new(role, msg.content.clone());
+            if let Some(ref tc_val) = msg.tool_calls {
+                if let Ok(tool_calls) =
+                    serde_json::from_value::<Vec<crate::protocol::ToolCall>>(tc_val.clone())
+                {
+                    chat_msg.tool_calls = Some(tool_calls);
+                }
+            }
+            chat_msg.tool_call_id = msg.tool_call_id.clone();
+            conversation.push(chat_msg);
+        }
+    }
+
+    {
+        let mut mgr = state.chat_manager.lock().unwrap();
+        mgr.session_id = Some(full_conversation.session_id.clone());
+    }
+
+    emit_blade_event(
+        window,
+        Some(intent_id.to_string()),
+        blade_protocol::BladeEvent::History(blade_protocol::HistoryEvent::ConversationLoaded(
+            Box::new(full_conversation),
+        )),
+    );
 }
 
 #[cfg(test)]
@@ -110,54 +166,16 @@ pub async fn dispatch(
     }
 
     let intent_id = envelope.message.id;
-    let idempotency_key = envelope.message.idempotency_key.clone();
     let intent = envelope.message.intent;
 
-    // 2. Idempotency Check (v1.1)
-    if let Some(ref key) = idempotency_key {
-        if let Some((cached_intent_id, cached_result)) = state.idempotency_cache.check(key) {
-            println!(
-                "[BladeProtocol] Idempotency hit for key '{}' (original intent_id: {})",
-                key, cached_intent_id
-            );
-
-            // Return cached result
-            match cached_result {
-                crate::idempotency::IdempotencyResult::Success => {
-                    emit_system_event(
-                        &window,
-                        intent_id,
-                        SystemEvent::ProcessCompleted { intent_id },
-                    );
-                    return Ok(());
-                }
-                crate::idempotency::IdempotencyResult::Failed { error } => {
-                    let blade_error = BladeError::Internal {
-                        trace_id: cached_intent_id.to_string(),
-                        message: error,
-                    };
-                    emit_system_event(
-                        &window,
-                        intent_id,
-                        SystemEvent::IntentFailed {
-                            intent_id,
-                            error: blade_error.clone(),
-                        },
-                    );
-                    return Err(blade_error);
-                }
-            }
-        }
-    }
-
-    // 3. Emit ProtocolVersion on first dispatch
+    // 2. Emit ProtocolVersion on first dispatch
     if !state.protocol_version_emitted.swap(true, Ordering::SeqCst) {
         let protocol_version_event = SystemEvent::ProtocolVersion {
             supported: vec![Version::CURRENT],
             current: Version::CURRENT,
         };
         blade_event_scheduler::emit_blade_event(
-            &window.app_handle(),
+            window.app_handle(),
             None,
             blade_protocol::BladeEvent::System(protocol_version_event),
         );
@@ -288,7 +306,7 @@ pub async fn dispatch(
             blade_protocol::FileIntent::Read { path } => {
                 let requested_path = std::path::PathBuf::from(&path);
                 let resolved_path =
-                    files::resolve_path_under_workspace_async(&*state, requested_path)
+                    files::resolve_path_under_workspace_async(&state, requested_path)
                         .await
                         .map_err(|e| BladeError::ResourceNotFound {
                             id: path.clone() + " (" + &e + ")",
@@ -300,7 +318,7 @@ pub async fn dispatch(
                             &window,
                             Some(intent_id.to_string()),
                             blade_protocol::BladeEvent::File(blade_protocol::FileEvent::Content {
-                                path: path,
+                                path,
                                 data: content,
                             }),
                         );
@@ -311,7 +329,7 @@ pub async fn dispatch(
                             &window,
                             Some(intent_id.to_string()),
                             blade_protocol::BladeEvent::File(blade_protocol::FileEvent::Content {
-                                path: path,
+                                path,
                                 data: String::new(),
                             }),
                         );
@@ -325,7 +343,7 @@ pub async fn dispatch(
             blade_protocol::FileIntent::Write { path, content } => {
                 let requested_path = std::path::PathBuf::from(&path);
                 let resolved_path =
-                    files::resolve_path_under_workspace_async(&*state, requested_path)
+                    files::resolve_path_under_workspace_async(&state, requested_path)
                         .await
                         .map_err(|e| blade_protocol::BladeError::Internal {
                             trace_id: intent_id.to_string(),
@@ -338,7 +356,7 @@ pub async fn dispatch(
                             &window,
                             Some(intent_id.to_string()),
                             blade_protocol::BladeEvent::File(blade_protocol::FileEvent::Written {
-                                path: path,
+                                path,
                             }),
                         );
                         Ok(())
@@ -354,7 +372,7 @@ pub async fn dispatch(
                 let blocking_path = path.clone();
                 match tokio::task::spawn_blocking(move || {
                     let state = blocking_app_handle.state::<AppState>();
-                    files::list_files_logic(blocking_path, &*state)
+                    files::list_files_logic(blocking_path, &state)
                 })
                 .await
                 .map_err(|e| blade_protocol::BladeError::Internal {
@@ -376,7 +394,7 @@ pub async fn dispatch(
                             &window,
                             Some(intent_id.to_string()),
                             blade_protocol::BladeEvent::File(blade_protocol::FileEvent::Listing {
-                                path: path,
+                                path,
                                 entries: protocol_entries,
                             }),
                         );
@@ -390,7 +408,7 @@ pub async fn dispatch(
             }
             blade_protocol::FileIntent::Create { path, is_dir } => {
                 let resolved_path = files::resolve_path_under_workspace_async(
-                    &*state,
+                    &state,
                     std::path::PathBuf::from(&path),
                 )
                 .await
@@ -428,7 +446,7 @@ pub async fn dispatch(
                                 is_dir,
                             }),
                         );
-                        blade_event_scheduler::queue_refresh_explorer(&window.app_handle());
+                        blade_event_scheduler::queue_refresh_explorer(window.app_handle());
                         Ok(())
                     }
                     Err(e) => Err(blade_protocol::BladeError::Internal {
@@ -439,7 +457,7 @@ pub async fn dispatch(
             }
             blade_protocol::FileIntent::Delete { path } => {
                 let resolved_path = files::resolve_path_under_workspace_async(
-                    &*state,
+                    &state,
                     std::path::PathBuf::from(&path),
                 )
                 .await
@@ -467,7 +485,7 @@ pub async fn dispatch(
                                 path: path.clone(),
                             }),
                         );
-                        blade_event_scheduler::queue_refresh_explorer(&window.app_handle());
+                        blade_event_scheduler::queue_refresh_explorer(window.app_handle());
                         Ok(())
                     }
                     Err(e) => Err(blade_protocol::BladeError::Internal {
@@ -478,7 +496,7 @@ pub async fn dispatch(
             }
             blade_protocol::FileIntent::Rename { old_path, new_path } => {
                 let resolved_old = files::resolve_path_under_workspace_async(
-                    &*state,
+                    &state,
                     std::path::PathBuf::from(&old_path),
                 )
                 .await
@@ -487,7 +505,7 @@ pub async fn dispatch(
                     message: e,
                 })?;
                 let resolved_new = files::resolve_path_under_workspace_async(
-                    &*state,
+                    &state,
                     std::path::PathBuf::from(&new_path),
                 )
                 .await
@@ -506,7 +524,7 @@ pub async fn dispatch(
                                 new_path: new_path.clone(),
                             }),
                         );
-                        blade_event_scheduler::queue_refresh_explorer(&window.app_handle());
+                        blade_event_scheduler::queue_refresh_explorer(window.app_handle());
                         Ok(())
                     }
                     Err(e) => Err(blade_protocol::BladeError::Internal {
@@ -882,28 +900,6 @@ pub async fn dispatch(
             }
         }
         BladeIntent::Workflow(workflow_intent) => match workflow_intent {
-            blade_protocol::WorkflowIntent::ApproveAction { action_id } => {
-                println!(
-                    "[BladeProtocol] Deprecated intent: ApproveAction({})",
-                    action_id
-                );
-                Ok(())
-            }
-            blade_protocol::WorkflowIntent::ApproveAll { batch_id } => {
-                println!(
-                    "[BladeProtocol] Deprecated intent: ApproveAll({})",
-                    batch_id
-                );
-                Ok(())
-            }
-            blade_protocol::WorkflowIntent::RejectAction { action_id } => {
-                println!(
-                    "[BladeProtocol] Deprecated intent: RejectAction({})",
-                    action_id
-                );
-                Ok(())
-            }
-            blade_protocol::WorkflowIntent::RejectAll { batch_id: _ } => Ok(()),
             blade_protocol::WorkflowIntent::ApproveTool { approved } => {
                 tools::approve_tool_decision(
                     if approved {
@@ -1009,82 +1005,61 @@ pub async fn dispatch(
                 println!("[History] ListConversations: project={}", project_id);
 
                 let is_local = state.is_local_model_active().await;
-                if is_local {
-                    match state.with_conversation_store(|store| Ok(store.list_conversations())) {
-                        Ok(conversations) => {
-                            let summaries = conversations
+                let conversations_result = if is_local {
+                    let blocking_app_handle = app_handle.clone();
+                    let project_id_for_list = project_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let state = blocking_app_handle.state::<AppState>();
+                        let conversations =
+                            state.with_conversation_store(|store| Ok(store.list_conversations()))?;
+                        Ok::<Vec<blade_protocol::ConversationSummary>, String>(
+                            conversations
                                 .into_iter()
                                 .map(|c| blade_protocol::ConversationSummary {
                                     id: c.id,
-                                    project_id: project_id.clone(),
+                                    project_id: project_id_for_list.clone(),
                                     title: c.title,
                                     created_at: c.created_at.to_rfc3339(),
                                     last_active_at: c.updated_at.to_rfc3339(),
                                     message_count: c.message_count as u32,
                                     preview: String::new(),
                                 })
-                                .collect();
-
-                            emit_blade_event(
-                                &window,
-                                Some(intent_id.to_string()),
-                                blade_protocol::BladeEvent::History(
-                                    blade_protocol::HistoryEvent::ConversationList {
-                                        conversations: summaries,
-                                    },
-                                ),
-                            );
-
-                            Ok(())
-                        }
-                        Err(e) => {
-                            let error = blade_protocol::BladeError::Internal {
-                                trace_id: intent_id.to_string(),
-                                message: e,
-                            };
-                            emit_system_event(
-                                &window,
-                                intent_id,
-                                blade_protocol::SystemEvent::IntentFailed {
-                                    intent_id,
-                                    error: error.clone(),
-                                },
-                            );
-                            Err(error)
-                        }
-                    }
+                                .collect(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("list conversations task failed: {}", e))
+                    .and_then(|res| res)
                 } else {
                     let ws_manager = state.ws_connection.clone();
+                    ws_manager.request_history_list(project_id).await
+                };
 
-                    match ws_manager.request_history_list(project_id).await {
-                        Ok(conversations) => {
-                            emit_blade_event(
-                                &window,
-                                Some(intent_id.to_string()),
-                                blade_protocol::BladeEvent::History(
-                                    blade_protocol::HistoryEvent::ConversationList {
-                                        conversations,
-                                    },
-                                ),
-                            );
-
-                            Ok(())
-                        }
-                        Err(e) => {
-                            let error = blade_protocol::BladeError::Internal {
-                                trace_id: intent_id.to_string(),
-                                message: e,
-                            };
-                            emit_system_event(
-                                &window,
+                match conversations_result {
+                    Ok(conversations) => {
+                        emit_blade_event(
+                            &window,
+                            Some(intent_id.to_string()),
+                            blade_protocol::BladeEvent::History(
+                                blade_protocol::HistoryEvent::ConversationList { conversations },
+                            ),
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let error = blade_protocol::BladeError::Internal {
+                            trace_id: intent_id.to_string(),
+                            message: e,
+                        };
+                        emit_system_event(
+                            &window,
+                            intent_id,
+                            blade_protocol::SystemEvent::IntentFailed {
                                 intent_id,
-                                blade_protocol::SystemEvent::IntentFailed {
-                                    intent_id,
-                                    error: error.clone(),
-                                },
-                            );
-                            Err(error)
-                        }
+                                error: error.clone(),
+                            },
+                        );
+                        Err(error)
                     }
                 }
             }
@@ -1092,190 +1067,72 @@ pub async fn dispatch(
                 println!("[History] LoadConversation: session={}", session_id);
 
                 let is_local = state.is_local_model_active().await;
-                if is_local {
-                    match state
-                        .with_conversation_store(|store| store.load_conversation(&session_id))
-                    {
-                        Ok(stored) => {
-                            let messages = stored
-                                .messages
-                                .into_iter()
-                                .map(|m| blade_protocol::HistoryMessage {
-                                    role: m.role,
-                                    content: m.content,
-                                    tool_calls: None,
-                                    tool_call_id: m.tool_call_id,
-                                    created_at: chrono::Utc::now().to_rfc3339(),
-                                })
-                                .collect();
+                let loaded = if is_local {
+                    let blocking_app_handle = app_handle.clone();
+                    let session_id_for_load = session_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let state = blocking_app_handle.state::<AppState>();
+                        let stored = state.with_conversation_store(|store| {
+                            store.load_conversation(&session_id_for_load)
+                        })?;
+                        let messages = stored
+                            .messages
+                            .into_iter()
+                            .map(|m| blade_protocol::HistoryMessage {
+                                role: m.role,
+                                content: m.content,
+                                tool_calls: None,
+                                tool_call_id: m.tool_call_id,
+                                created_at: chrono::Utc::now().to_rfc3339(),
+                            })
+                            .collect();
 
-                            let ws_path = state.workspace_root();
-                            let project_id = ws_path
-                                .as_deref()
-                                .and_then(|p| crate::project::get_or_create_project_id(p).ok())
-                                .unwrap_or_else(|| "unknown".to_string());
+                        let ws_path = state.workspace_root();
+                        let project_id = ws_path
+                            .as_deref()
+                            .and_then(|p| crate::project::get_or_create_project_id(p).ok())
+                            .unwrap_or_else(|| "unknown".to_string());
 
-                            let full_conversation = blade_protocol::FullConversation {
-                                session_id: stored.metadata.session_id.unwrap_or(session_id),
-                                project_id,
-                                title: stored.metadata.title,
-                                created_at: stored.metadata.created_at.to_rfc3339(),
-                                last_active_at: stored.metadata.updated_at.to_rfc3339(),
-                                message_count: stored.metadata.message_count as u32,
-                                messages,
-                            };
-
-                            eprintln!(
-                                "[History] Loaded {} messages locally for session {}",
-                                full_conversation.messages.len(),
-                                full_conversation.session_id
-                            );
-
-                            {
-                                let mut conversation = state.conversation.lock().unwrap();
-
-                                conversation.clear();
-
-                                conversation.metadata.id = stored.metadata.id.clone();
-                                conversation.metadata.session_id =
-                                    Some(full_conversation.session_id.clone());
-                                conversation.metadata.title = full_conversation.title.clone();
-
-                                for msg in &full_conversation.messages {
-                                    let role = match msg.role.as_str() {
-                                        "user" => crate::protocol::ChatRole::User,
-                                        "assistant" => crate::protocol::ChatRole::Assistant,
-                                        "system" => crate::protocol::ChatRole::System,
-                                        "tool" => crate::protocol::ChatRole::Tool,
-                                        _ => crate::protocol::ChatRole::User,
-                                    };
-
-                                    let mut chat_msg = crate::protocol::ChatMessage::new(
-                                        role,
-                                        msg.content.clone(),
-                                    );
-
-                                    if let Some(ref tc_val) = msg.tool_calls {
-                                        if let Ok(tool_calls) = serde_json::from_value::<
-                                            Vec<crate::protocol::ToolCall>,
-                                        >(
-                                            tc_val.clone()
-                                        ) {
-                                            chat_msg.tool_calls = Some(tool_calls);
-                                        }
-                                    }
-
-                                    chat_msg.tool_call_id = msg.tool_call_id.clone();
-
-                                    conversation.push(chat_msg);
-                                }
-
-                                eprintln!("[History] Updated backend conversation state locally");
-                            }
-
-                            {
-                                let mut mgr = state.chat_manager.lock().unwrap();
-                                mgr.session_id = Some(full_conversation.session_id.clone());
-                                eprintln!(
-                                    "[History] Updated ChatManager session_id locally to {}",
-                                    full_conversation.session_id
-                                );
-                            }
-
-                            emit_blade_event(
-                                &window,
-                                Some(intent_id.to_string()),
-                                blade_protocol::BladeEvent::History(
-                                    blade_protocol::HistoryEvent::ConversationLoaded(
-                                        full_conversation,
-                                    ),
-                                ),
-                            );
-                            Ok(())
-                        }
-                        Err(e) => Err(blade_protocol::BladeError::Internal {
-                            trace_id: intent_id.to_string(),
-                            message: e,
-                        }),
-                    }
+                        let full_conversation = blade_protocol::FullConversation {
+                            session_id: stored.metadata.session_id.unwrap_or(session_id_for_load),
+                            project_id,
+                            title: stored.metadata.title,
+                            created_at: stored.metadata.created_at.to_rfc3339(),
+                            last_active_at: stored.metadata.updated_at.to_rfc3339(),
+                            message_count: stored.metadata.message_count as u32,
+                            messages,
+                        };
+                        Ok::<(String, blade_protocol::FullConversation), String>((
+                            stored.metadata.id,
+                            full_conversation,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| format!("load conversation task failed: {}", e))
+                    .and_then(|res| res)
                 } else {
                     let ws_manager = state.ws_connection.clone();
+                    ws_manager
+                        .request_history_detail(session_id)
+                        .await
+                        .map(|full| (uuid::Uuid::new_v4().to_string(), full))
+                };
 
-                    match ws_manager.request_history_detail(session_id).await {
-                        Ok(full_conversation) => {
-                            eprintln!(
-                                "[History] Loaded {} messages for session {}",
-                                full_conversation.messages.len(),
-                                full_conversation.session_id
-                            );
-
-                            {
-                                let mut conversation = state.conversation.lock().unwrap();
-
-                                conversation.clear();
-
-                                conversation.metadata.id = uuid::Uuid::new_v4().to_string();
-                                conversation.metadata.session_id =
-                                    Some(full_conversation.session_id.clone());
-                                conversation.metadata.title = full_conversation.title.clone();
-
-                                for msg in &full_conversation.messages {
-                                    let role = match msg.role.as_str() {
-                                        "user" => crate::protocol::ChatRole::User,
-                                        "assistant" => crate::protocol::ChatRole::Assistant,
-                                        "system" => crate::protocol::ChatRole::System,
-                                        "tool" => crate::protocol::ChatRole::Tool,
-                                        _ => crate::protocol::ChatRole::User,
-                                    };
-
-                                    let mut chat_msg = crate::protocol::ChatMessage::new(
-                                        role,
-                                        msg.content.clone(),
-                                    );
-
-                                    if let Some(ref tc_val) = msg.tool_calls {
-                                        if let Ok(tool_calls) = serde_json::from_value::<
-                                            Vec<crate::protocol::ToolCall>,
-                                        >(
-                                            tc_val.clone()
-                                        ) {
-                                            chat_msg.tool_calls = Some(tool_calls);
-                                        }
-                                    }
-
-                                    chat_msg.tool_call_id = msg.tool_call_id.clone();
-
-                                    conversation.push(chat_msg);
-                                }
-
-                                eprintln!("[History] Updated backend conversation state");
-                            }
-
-                            {
-                                let mut mgr = state.chat_manager.lock().unwrap();
-                                mgr.session_id = Some(full_conversation.session_id.clone());
-                                eprintln!(
-                                    "[History] Updated ChatManager session_id to {}",
-                                    full_conversation.session_id
-                                );
-                            }
-
-                            emit_blade_event(
-                                &window,
-                                Some(intent_id.to_string()),
-                                blade_protocol::BladeEvent::History(
-                                    blade_protocol::HistoryEvent::ConversationLoaded(
-                                        full_conversation,
-                                    ),
-                                ),
-                            );
-                            Ok(())
-                        }
-                        Err(e) => Err(blade_protocol::BladeError::Internal {
-                            trace_id: intent_id.to_string(),
-                            message: e,
-                        }),
+                match loaded {
+                    Ok((conversation_id, full_conversation)) => {
+                        hydrate_loaded_conversation(
+                            &state,
+                            &window,
+                            intent_id,
+                            conversation_id,
+                            full_conversation,
+                        );
+                        Ok(())
                     }
+                    Err(e) => Err(blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: e,
+                    }),
                 }
             }
         },
@@ -1363,7 +1220,7 @@ pub async fn dispatch(
                     })?;
 
                 if let Some(event) = maybe_event {
-                    blade_event_scheduler::emit_envelope(&window.app_handle(), event);
+                    blade_event_scheduler::emit_envelope(window.app_handle(), event);
                 }
                 Ok(())
             }

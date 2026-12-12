@@ -89,7 +89,7 @@ fn execute_tool_inner<R: Runtime>(
     let workspace_path = context
         .workspace_root
         .as_ref()
-        .map(|s| Path::new(s))
+        .map(Path::new)
         .unwrap_or_else(|| Path::new("."));
 
     let editor_state = tools::EditorState {
@@ -144,14 +144,11 @@ pub fn execute_tool_with_context<R: Runtime>(
     execute_tool_inner(context, tool_name, args)
 }
 
-pub fn execute_tool_with_default_timeout<R: Runtime>(
+pub fn execute_tool_with_default_timeout<R: Runtime + 'static>(
     context: &ToolExecutionContext<R>,
     tool_name: &str,
     args: &str,
-) -> ToolResult
-where
-    R: 'static,
-{
+) -> ToolResult {
     let workspace_root = context.workspace_root.clone();
     let editor_state = build_editor_state(context);
     let tool_name_owned = tool_name.to_string();

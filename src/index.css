@@ -1,7 +1,8 @@
 @import "./styles/theme.css";
-@import "tailwindcss";
+@import "tailwindcss" source("../src");
 @import "streamdown/styles.css";
 
+@source "../index.html";
 @source "../node_modules/streamdown/dist/*.js";
 
 @theme {

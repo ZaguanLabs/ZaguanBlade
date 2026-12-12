@@ -250,10 +250,6 @@ pub struct FileEntry {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "type", content = "payload")]
 pub enum WorkflowIntent {
-    ApproveAction { action_id: String },
-    ApproveAll { batch_id: String },
-    RejectAction { action_id: String },
-    RejectAll { batch_id: String },
     ApproveTool { approved: bool },
     ApproveToolDecision { decision: String },
 }
@@ -553,7 +549,7 @@ pub enum HistoryEvent {
     ConversationList {
         conversations: Vec<ConversationSummary>,
     },
-    ConversationLoaded(FullConversation),
+    ConversationLoaded(Box<FullConversation>),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -814,17 +810,14 @@ pub struct ProjectDirectorySummary {
 /// Confidence level for context pack results
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ContextPackConfidence {
     High,
     Medium,
+    #[default]
     Low,
 }
 
-impl Default for ContextPackConfidence {
-    fn default() -> Self {
-        Self::Low
-    }
-}
 
 /// A file result in a context pack response
 #[derive(Debug, Serialize, Deserialize, Clone)]

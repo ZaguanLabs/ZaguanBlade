@@ -267,7 +267,7 @@ function findActiveAssistantTextStreamIndex(messages: ChatMessageType[]): number
 
 export function deriveMessageRenderSegments(
     message: ChatMessageType,
-    pendingActions?: StructuredAction[] | null,
+    _pendingActions?: StructuredAction[] | null,
 ): DerivedRenderSegment[] {
     if (!message.blocks || message.blocks.length === 0) {
         return [];

@@ -1,6 +1,31 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
+import { readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+
+function minifyDistLocaleJson(): Plugin {
+    return {
+        name: 'minify-dist-locale-json',
+        apply: 'build',
+        closeBundle() {
+            const localesDir = join(process.cwd(), 'dist', 'locales');
+            if (!existsSync(localesDir)) return;
+            const walk = (dir: string) => {
+                for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                    const full = join(dir, entry.name);
+                    if (entry.isDirectory()) {
+                        walk(full);
+                    } else if (entry.name.endsWith('.json')) {
+                        const minified = JSON.stringify(JSON.parse(readFileSync(full, 'utf8')));
+                        writeFileSync(full, minified);
+                    }
+                }
+            };
+            walk(localesDir);
+        },
+    };
+}
 
 const isNodeModulePackage = (id: string, packageName: string): boolean => {
     const normalizedId = id.replace(/\\/g, '/');
@@ -13,6 +38,7 @@ const isNodeModulePackage = (id: string, packageName: string): boolean => {
 export default defineConfig(async () => ({
     plugins: [
         react(),
+        minifyDistLocaleJson(),
         ...(process.env.BUNDLE_ANALYZE === '1'
             ? [(await import("rollup-plugin-visualizer")).visualizer({
                 filename: 'benchmarks/bundle-stats.html',
@@ -60,14 +86,7 @@ export default defineConfig(async () => ({
     },
     build: {
         chunkSizeWarningLimit: 1200,
-        minify: 'terser' as const,
-        terserOptions: {
-            compress: {
-                drop_console: false,
-                drop_debugger: true,
-                pure_funcs: ['console.debug']
-            }
-        },
+        minify: 'oxc' as const,
         cssCodeSplit: true,
         rollupOptions: {
             output: {
@@ -107,11 +126,7 @@ export default defineConfig(async () => ({
                         if (id.includes('pdfjs-dist')) {
                             return undefined;
                         }
-                        if (
-                            id.includes('/react-router') ||
-                            id.includes('@remix-run') ||
-                            id.includes('i18next')
-                        ) {
+                        if (id.includes('i18next')) {
                             return 'vendor-react';
                         }
                     }

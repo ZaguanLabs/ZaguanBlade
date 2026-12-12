@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use super::store::{SymbolStore, SymbolStoreError};
-use crate::tree_sitter::{Symbol, SymbolType};
+use zblade_ast::tree_sitter::{Symbol, SymbolType};
 use serde::{Deserialize, Serialize};
 
 /// Structured search query
@@ -177,8 +177,8 @@ pub fn execute_search(
     let limit = query.limit.unwrap_or(50);
 
     // Simple case: get symbols in a specific file
-    if query.text.is_none() && query.file_path.is_some() {
-        let symbols = store.get_symbols_in_file(query.file_path.as_ref().unwrap())?;
+    if let (None, Some(file_path)) = (&query.text, query.file_path.as_deref()) {
+        let symbols = store.get_symbols_in_file(file_path)?;
         let results = filter_symbols(symbols, query)
             .into_iter()
             .take(limit)
@@ -255,7 +255,7 @@ fn filter_symbols(symbols: Vec<Symbol>, query: &SearchQuery) -> Vec<Symbol> {
         .collect()
 }
 
-pub(crate) fn symbol_matches_query_filters(symbol: &Symbol, query: &SearchQuery) -> bool {
+pub fn symbol_matches_query_filters(symbol: &Symbol, query: &SearchQuery) -> bool {
     if !query
         .symbol_types
         .as_deref()
@@ -374,9 +374,7 @@ fn search_candidate_limit(query: &SearchQuery, result_limit: usize) -> usize {
     if query_has_post_candidate_filters(query) {
         result_limit
             .saturating_mul(24)
-            .max(base)
-            .max(100)
-            .min(1_000)
+            .clamp(base.max(100), 1_000)
     } else {
         base
     }
@@ -641,7 +639,7 @@ pub fn explain_symbol_score(symbol: &Symbol, query: &str) -> Option<ScoreBreakdo
     score_symbol(symbol, &query).map(|(_, breakdown)| breakdown)
 }
 
-pub(crate) fn score_symbol_query(
+pub fn score_symbol_query(
     symbol: &Symbol,
     query: &str,
 ) -> Option<(f32, ScoreBreakdown)> {
@@ -943,8 +941,8 @@ fn push_token(tokens: &mut Vec<String>, current: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol_index::store::SymbolStore;
-    use crate::tree_sitter::{Position, Range};
+    use crate::store::SymbolStore;
+    use zblade_ast::tree_sitter::{Position, Range};
 
     fn create_test_symbol(name: &str, symbol_type: SymbolType) -> Symbol {
         create_test_symbol_in_file(name, symbol_type, "test.ts")

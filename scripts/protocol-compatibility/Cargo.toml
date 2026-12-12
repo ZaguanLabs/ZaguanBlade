@@ -8,11 +8,11 @@ publish = false
 # Check broader SDK feature sets in a separate dependency graph while keeping
 # the shared SDK versions aligned with the application.
 [dev-dependencies]
-rmcp = { version = "=3.5.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "auth", "elicitation"] }
-agent-client-protocol = { version = "=3.3.0", default-features = false }
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "io-util", "time", "process"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "auth", "elicitation"] }
+agent-client-protocol = { version = "=5.9.0", default-features = false }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "io-util", "time", "process"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [[test]]
 name = "protocols"

@@ -45,45 +45,20 @@ impl FeatureFlags {
         Self::default()
     }
 
-    // Editor authority
-
     pub fn editor_backend_authority(&self) -> bool {
         self.editor_backend_authority.load(Ordering::Relaxed)
     }
-
-    pub fn set_editor_backend_authority(&self, value: bool) {
-        self.editor_backend_authority
-            .store(value, Ordering::Relaxed);
-    }
-
-    // Tabs authority
 
     pub fn tabs_backend_authority(&self) -> bool {
         self.tabs_backend_authority.load(Ordering::Relaxed)
     }
 
-    pub fn set_tabs_backend_authority(&self, value: bool) {
-        self.tabs_backend_authority.store(value, Ordering::Relaxed);
-    }
-
-    // Composite tools
-
     pub fn composite_tools_enabled(&self) -> bool {
         self.composite_tools_enabled.load(Ordering::Relaxed)
     }
 
-    pub fn set_composite_tools_enabled(&self, value: bool) {
-        self.composite_tools_enabled.store(value, Ordering::Relaxed);
-    }
-
-    // grep_search timeout enforcement
-
     pub fn grep_timeout_enforced(&self) -> bool {
         self.grep_timeout_enforced.load(Ordering::Relaxed)
-    }
-
-    pub fn set_grep_timeout_enforced(&self, value: bool) {
-        self.grep_timeout_enforced.store(value, Ordering::Relaxed);
     }
 
     /// Returns a serializable snapshot of current flag values

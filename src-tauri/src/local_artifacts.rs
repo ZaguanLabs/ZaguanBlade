@@ -63,6 +63,7 @@ fn default_relevance() -> f64 {
 
 /// Conversation metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct ConversationMetadata {
     #[serde(default)]
     pub total_messages: i32,
@@ -78,17 +79,6 @@ pub struct ConversationMetadata {
     pub tags: Vec<String>,
 }
 
-impl Default for ConversationMetadata {
-    fn default() -> Self {
-        Self {
-            total_messages: 0,
-            message_offset: 0,
-            total_tokens: 0,
-            models_used: Vec::new(),
-            tags: Vec::new(),
-        }
-    }
-}
 
 /// Full conversation artifact stored in .zblade/artifacts/conversations/
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -263,7 +263,7 @@ fn build_active_file_snapshot(
     allow_gitignored: bool,
 ) -> ActiveFileSnapshot {
     let path_str = path.to_string_lossy().to_string();
-    let language_id = Some(crate::file_lang::detect_language(&path.to_path_buf()));
+    let language_id = Some(crate::file_lang::detect_language(path));
     let disk_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     let omitted = |reason: &str, source: SnapshotSource| ActiveFileSnapshot {

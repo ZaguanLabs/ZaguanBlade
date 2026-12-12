@@ -42,7 +42,6 @@ interface ChatPanelProps {
     setChatMode: (mode: ChatMode) => void;
     pendingActions: StructuredAction[] | null;
     pendingApprovalRequest: HookApprovalRequest | null;
-    waitingForApproval: boolean;
     approveToolDecision: (decision: string) => void;
     respondToApprovalRequest: (approved: boolean) => void;
     approveSingleCommand: (callId: string) => void;
@@ -156,7 +155,6 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
     setChatMode,
     pendingActions,
     pendingApprovalRequest,
-    waitingForApproval,
     approveToolDecision,
     approveSingleCommand,
     skipSingleCommand,
@@ -261,6 +259,12 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
         onImplementPlan(latestPlanText);
     }, [latestPlanText, onImplementPlan]);
 
+    const handleApproveCommand = useCallback(() => approveToolDecision('approve_once'), [approveToolDecision]);
+    const handleSkipCommand = useCallback(() => approveToolDecision('reject'), [approveToolDecision]);
+    const handleApproveApprovalRequest = useCallback(() => respondToApprovalRequest(true), [respondToApprovalRequest]);
+    const handleDenyApprovalRequest = useCallback(() => respondToApprovalRequest(false), [respondToApprovalRequest]);
+    const handlePrefillConsumed = useCallback(() => setComposerPrefill(null), []);
+
     return (
         <div
             className="flex h-full flex-col bg-(--bg-app) font-sans text-(--fg-primary)"
@@ -308,12 +312,12 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
                     toolActivity={toolActivity}
                     chatActivities={chatActivities}
                     researchProgress={researchProgress}
-                    onApproveCommand={() => approveToolDecision('approve_once')}
-                    onSkipCommand={() => approveToolDecision('reject')}
+                    onApproveCommand={handleApproveCommand}
+                    onSkipCommand={handleSkipCommand}
                     onApproveSingleCommand={approveSingleCommand}
                     onSkipSingleCommand={skipSingleCommand}
-                    onApproveApprovalRequest={() => respondToApprovalRequest(true)}
-                    onDenyApprovalRequest={() => respondToApprovalRequest(false)}
+                    onApproveApprovalRequest={handleApproveApprovalRequest}
+                    onDenyApprovalRequest={handleDenyApprovalRequest}
                     onUndoTool={onUndoTool}
                     onStopCommand={stopCommandExecution}
                     onOpenFile={onOpenFile}
@@ -411,7 +415,7 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
                 setChatMode={setChatMode}
                 disabled={!canUseAi}
                 prefillRequest={composerPrefill}
-                onPrefillConsumed={() => setComposerPrefill(null)}
+                onPrefillConsumed={handlePrefillConsumed}
             />}
             </>}
         </div>

@@ -185,42 +185,42 @@ fn render_with_line_numbers(content: &str) -> String {
 }
 
 fn is_batch_read_only_tool(tool_name: &str) -> bool {
-    match tool_name {
+    matches!(
+        tool_name,
         "get_editor_state"
-        | "fast_context"
-        | "symbol_search"
-        | "semantic_anchor_search"
-        | "symbol_resolve"
-        | "symbol_related"
-        | "symbol_references"
-        | "edit_impact"
-        | "symbol_graph"
-        | "symbol_trace"
-        | "symbol_path"
-        | "symbol_query"
-        | "symbol_architecture"
-        | "symbol_schema"
-        | "symbol_outline"
-        | "read_file"
-        | "read_file_range"
-        | "list_skills"
-        | "load_skill"
-        | "read_many_files"
-        | "grep_search"
-        | "rg"
-        | "codebase_search"
-        | "list_dir"
-        | "list_directory"
-        | "get_workspace_structure"
-        | "find_files"
-        | "find_files_glob"
-        | "glob"
-        | "get_file_info"
-        | "get_project_index_overview"
-        | "get_project_index_chunk"
-        | "codebase_investigator" => true,
-        _ => false,
-    }
+            | "fast_context"
+            | "symbol_search"
+            | "semantic_anchor_search"
+            | "symbol_resolve"
+            | "symbol_related"
+            | "symbol_references"
+            | "edit_impact"
+            | "symbol_graph"
+            | "symbol_trace"
+            | "symbol_path"
+            | "symbol_query"
+            | "symbol_architecture"
+            | "symbol_schema"
+            | "symbol_outline"
+            | "read_file"
+            | "read_file_range"
+            | "list_skills"
+            | "load_skill"
+            | "read_many_files"
+            | "grep_search"
+            | "rg"
+            | "codebase_search"
+            | "list_dir"
+            | "list_directory"
+            | "get_workspace_structure"
+            | "find_files"
+            | "find_files_glob"
+            | "glob"
+            | "get_file_info"
+            | "get_project_index_overview"
+            | "get_project_index_chunk"
+            | "codebase_investigator"
+    )
 }
 
 /// RFC: Large Tool Result Handling - Size limits
@@ -3725,16 +3725,11 @@ fn command_session_tool<R: tauri::Runtime>(
     // Poll until we have new output, the process exits, or we hit the deadline.
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let mut collected = String::new();
-    loop {
-        match tm.bg_poll(&session_id) {
-            Some((delta, new_status)) => {
-                if !delta.is_empty() {
-                    collected.push_str(&delta);
-                }
-                status = new_status;
-            }
-            None => break, // vanished mid-poll
+    while let Some((delta, new_status)) = tm.bg_poll(&session_id) {
+        if !delta.is_empty() {
+            collected.push_str(&delta);
         }
+        status = new_status;
         let done = matches!(status, BgStatus::Exited(_));
         if !collected.is_empty() || done || Instant::now() >= deadline {
             break;
@@ -5662,6 +5657,7 @@ fn symbol_language_diagnostics(path: Option<&str>, result_count: usize) -> Vec<S
 ///   unindexed/unsupported files (e.g. .svelte/.vue/.mdx) are invisible no
 ///   matter how good the target language's extractor is;
 /// - Rust `usage` extraction covers file-local constants only.
+///
 /// Until a per-language, per-kind coverage certification exists, the honest
 /// ceiling for a fresh, supported, non-truncated, nothing-suppressed empty is
 /// `partial_coverage` (false negatives over false positives).
@@ -5746,11 +5742,7 @@ fn paginate_tool_results<T>(items: Vec<T>, offset: usize, limit: usize) -> (Vec<
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-
-    value.chars().take(max_chars).collect::<String>()
+    crate::utils::truncate_chars(value, max_chars)
 }
 
 fn symbol_inventory_entry_to_json(
@@ -7944,17 +7936,14 @@ fn edit_impact_tool<R: tauri::Runtime>(
 
         let remaining_trace_edges = trace_edge_limit.saturating_sub(traced_edge_count);
         if remaining_trace_edges > 0 {
-            let trace = match service.trace_symbol_graph(
+            let trace = service.trace_symbol_graph(
                 symbol,
                 &relationship_types,
                 crate::language_service::SymbolTraceDirection::Incoming,
                 max_depth,
                 remaining_trace_edges.min(200),
                 per_node_limit,
-            ) {
-                Ok(trace) => Some(trace),
-                Err(_) => None,
-            };
+            ).ok();
 
             if let Some(trace) = trace {
                 trace_truncated |= trace.truncated;

@@ -1,4 +1,3 @@
-'use client';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Braces, Check, Loader2, ShieldAlert, X } from 'lucide-react';

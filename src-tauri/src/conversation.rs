@@ -15,6 +15,12 @@ pub struct ConversationHistory {
     pub metadata: ConversationMetadata,
 }
 
+impl Default for ConversationHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConversationHistory {
     pub fn new() -> Self {
         Self {
@@ -154,6 +160,10 @@ impl ConversationHistory {
         self.messages.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.messages.clear();
         self.storage_offset = 0;
@@ -191,7 +201,7 @@ impl ConversationHistory {
 
         let is_qwen = model.to_lowercase().contains("qwen");
 
-        let take_len = if exclude_last_assistant && self.messages.len() > 0 {
+        let take_len = if exclude_last_assistant && !self.messages.is_empty() {
             if self.messages[self.messages.len() - 1].role == ChatRole::Assistant {
                 self.messages.len() - 1
             } else {

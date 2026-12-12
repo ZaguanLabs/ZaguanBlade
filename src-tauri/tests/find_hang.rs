@@ -102,7 +102,7 @@ fn find_hang() {
                 eprintln!("[find_hang] *** {rel}");
                 eprintln!("[find_hang] *** (was file #{i} of {})", files.len());
                 eprintln!("\n[find_hang] slowest completed files so far:");
-                slowest.sort_by(|a, b| b.0.cmp(&a.0));
+                slowest.sort_by_key(|b| std::cmp::Reverse(b.0));
                 for (ms, p) in slowest.iter().take(20) {
                     eprintln!("    {ms:>7} ms  {p}");
                 }
@@ -117,7 +117,7 @@ fn find_hang() {
     }
 
     eprintln!("\n[find_hang] NO HANG. Slowest files:");
-    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    slowest.sort_by_key(|b| std::cmp::Reverse(b.0));
     for (ms, p) in slowest.iter().take(30) {
         eprintln!("    {ms:>7} ms  {p}");
     }

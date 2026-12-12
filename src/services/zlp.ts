@@ -1,7 +1,7 @@
 import i18n from '../i18n';
 import { BladeDispatcher } from './blade';
 import { subscribeBladeNestedEventType } from './bladeEvents';
-import type { ZLPStructureResponse, ZLPValidationError, ZLPValidationResponse, StructureNode } from '../types/zlp';
+import type { ZLPStructureResponse, ZLPValidationError, StructureNode } from '../types/zlp';
 
 export class ZLPService {
     private static TIMEOUT_MS = 15000;
@@ -64,11 +64,12 @@ export class ZLPService {
     static async send<T = any>(method: string, params: any): Promise<T> {
         const id = crypto.randomUUID();
         let unsubscribe: (() => void) | undefined;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
         // Create the promise that will resolve when the event arrives
         const responsePromise = new Promise<T>((resolve, reject) => {
             // 1. Setup Timeout
-            const timeoutId = setTimeout(() => {
+            timeoutId = setTimeout(() => {
                 if (unsubscribe) unsubscribe();
                 reject(new Error(i18n.t('errors.zlpTimeout', {
                     defaultValue: "ZLP Request '{{method}}' timed out after {{timeout}}ms",
@@ -80,7 +81,7 @@ export class ZLPService {
             // 2. Setup Listener
             unsubscribe = subscribeBladeNestedEventType('Language', 'ZlpResponse', (payload) => {
                 if (payload.original_request_id === id) {
-                    clearTimeout(timeoutId);
+                    if (timeoutId !== undefined) clearTimeout(timeoutId);
                     if (unsubscribe) unsubscribe();
 
                     const zlpResult = payload.result as any;
@@ -102,8 +103,11 @@ export class ZLPService {
                 payload: { data: { method, params } }
             }, id);
         } catch (e) {
-            // If dispatch fails, cleanup and throw
+            // If dispatch fails, cleanup both timer and listener so nothing leaks
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
             if (unsubscribe) unsubscribe();
+            // Suppress unhandled rejection if responsePromise already rejected
+            void responsePromise.catch(() => {});
             throw e;
         }
 

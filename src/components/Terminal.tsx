@@ -6,7 +6,8 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
 import { invoke } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit } from "@tauri-apps/api/event";
+import { listenSafe } from "../services/tauriEvents";
 import { BladeDispatcher } from "../services/blade";
 import { subscribeBladeNestedEventType } from "../services/bladeEvents";
 import { TerminalBuffer } from "../utils/eventBuffer";
@@ -594,16 +595,13 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
 
             term.write(`\x1b[2K\r$ ${normalizedCommand}\r\n`);
         };
-        let unlistenDisplayCommand: (() => void) | undefined;
-        listen<{ id: string; command: string }>('terminal-display-command', (event) => {
+        const unlistenDisplayCommand = listenSafe<{ id: string; command: string }>('terminal-display-command', (event) => {
             if (event.payload.id !== id) {
                 return;
             }
 
             writeDisplayCommand(event.payload.command);
-        }).then((unlisten) => {
-            unlistenDisplayCommand = unlisten;
-        }).catch(console.error);
+        });
 
         // 2. Setup backend PTY
         const initBackend = async () => {

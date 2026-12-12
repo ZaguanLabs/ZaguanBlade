@@ -203,7 +203,7 @@ fn scope_rank(scope: &str) -> i32 {
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
+    crate::utils::truncate_chars(value, max_chars)
 }
 
 #[cfg(test)]

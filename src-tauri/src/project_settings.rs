@@ -109,13 +109,9 @@ pub struct PrivacySettings {
 
 /// Editor settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct EditorSettings {}
 
-impl Default for EditorSettings {
-    fn default() -> Self {
-        Self {}
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillConfig {

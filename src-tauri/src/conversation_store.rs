@@ -787,7 +787,7 @@ impl ConversationStore {
     /// List all conversations, sorted by most recent first
     pub fn list_conversations(&self) -> Vec<ConversationMetadata> {
         let mut conversations = self.index.conversations.clone();
-        conversations.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        conversations.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
         conversations
     }
 
@@ -1026,8 +1026,7 @@ pub fn generate_title(first_message: &str) -> String {
 
     // Handle slash commands
     // Handle slash commands
-    if trimmed.starts_with('/') {
-        let without_slash = &trimmed[1..];
+    if let Some(without_slash) = trimmed.strip_prefix('/') {
         if let Some(first_char) = without_slash.chars().next() {
             return format!("{}{}", first_char.to_uppercase(), &without_slash[1..]);
         }

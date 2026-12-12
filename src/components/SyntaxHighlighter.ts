@@ -1,4 +1,5 @@
-import { PrismLight } from 'react-syntax-highlighter';
+import type {} from 'react-syntax-highlighter';
+import PrismLight from 'react-syntax-highlighter/dist/esm/prism-light';
 import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
 import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp';
 import css from 'react-syntax-highlighter/dist/esm/languages/prism/css';

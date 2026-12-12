@@ -226,6 +226,12 @@ pub struct TerminalManager {
     pub bg_jobs: Arc<Mutex<HashMap<String, BgJob>>>,
 }
 
+impl Default for TerminalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TerminalManager {
     pub fn new() -> Self {
         Self {
@@ -508,7 +514,7 @@ fn strip_ansi_escapes(input: &str) -> String {
 
         match chars.next() {
             Some('[') => {
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if ('@'..='~').contains(&next) {
                         break;
                     }
@@ -516,7 +522,7 @@ fn strip_ansi_escapes(input: &str) -> String {
             }
             Some(']') => {
                 let mut prev_was_esc = false;
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if next == '\u{7}' || (prev_was_esc && next == '\\') {
                         break;
                     }

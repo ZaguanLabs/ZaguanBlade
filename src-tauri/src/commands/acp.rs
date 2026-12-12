@@ -426,7 +426,7 @@ async fn create_conversation(
         state.with_conversation_store(|store| {
             let delta = {
                 let conversation = state.conversation.lock().unwrap();
-                (conversation.len() > 0).then(|| {
+                (!conversation.is_empty()).then(|| {
                     let start = store
                         .changed_tail_start(&conversation.metadata.id, conversation.absolute_len());
                     ConversationDelta::from_history(&conversation, start)

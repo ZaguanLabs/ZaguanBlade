@@ -586,11 +586,24 @@ fn path_in_scope(path: &str, scope: &str) -> bool {
 }
 
 fn should_skip_component(name: &str) -> bool {
-    match name {
-        ".git" | ".zblade" | "node_modules" | "target" | "dist" | "build" | "__pycache__"
-        | ".svn" | "vendor" | ".next" | ".nuxt" | ".venv" | "venv" | ".cargo" | ".rustup" => true,
-        _ => false,
-    }
+    matches!(
+        name,
+        ".git"
+            | ".zblade"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".svn"
+            | "vendor"
+            | ".next"
+            | ".nuxt"
+            | ".venv"
+            | "venv"
+            | ".cargo"
+            | ".rustup"
+    )
 }
 
 fn path_match_rank(query: &str, rel_path: &str) -> Option<(u8, usize, usize)> {

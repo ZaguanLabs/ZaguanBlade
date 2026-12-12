@@ -1,4 +1,3 @@
-"use client";
 
 import React, { useState, useEffect, forwardRef, useImperativeHandle, useCallback, Suspense } from "react";
 import { useTranslation } from 'react-i18next';

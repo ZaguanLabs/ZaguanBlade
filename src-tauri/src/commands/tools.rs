@@ -659,9 +659,7 @@ fn try_execute_builtin_command(
             ))
         }
         "rm" => {
-            let Some((recursive, force, paths)) = parse_rm_flags(&args) else {
-                return None;
-            };
+            let (recursive, force, paths) = parse_rm_flags(&args)?;
 
             let mut output = String::new();
             for path in paths {
@@ -912,7 +910,7 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
 
     if !has_pending_commands {
         eprintln!("[APPROVAL] No pending commands, checking batch completion");
-        check_batch_completion(&*state);
+        check_batch_completion(&state);
     } else {
         eprintln!(
             "[APPROVAL] Waiting for {} command(s) to complete via terminal",
@@ -1070,7 +1068,7 @@ pub async fn approve_single_command<R: Runtime>(
         }
 
         // Check if all commands have been processed
-        check_batch_completion(&*state);
+        check_batch_completion(&state);
     })
     .await
     {
@@ -1153,7 +1151,7 @@ pub fn submit_command_result(
     }
     drop(batch_guard);
 
-    check_batch_completion(&*state);
+    check_batch_completion(&state);
     Ok(())
 }
 

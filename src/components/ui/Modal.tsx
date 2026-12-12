@@ -58,11 +58,11 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         : 'bg-(--accent-ai) text-(--fg-bright) hover:brightness-110';
 
     return (
-        <div className="fixed inset-0 z-9999 flex items-center justify-center animate-in fade-in duration-(--transition-fast)">
+        <div className="fixed inset-0 z-9999 flex items-center justify-center duration-(--transition-fast)">
             {/* Backdrop */}
             <div
                 aria-hidden="true"
-                className="absolute inset-0 bg-black/70 animate-in fade-in duration-(--transition-base)"
+                className="absolute inset-0 bg-black/70 duration-(--transition-base)"
                 onClick={onCancel}
             />
 
@@ -72,7 +72,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
                 aria-modal="true"
                 aria-labelledby={titleId}
                 aria-describedby={messageId}
-                className="relative bg-(--surface-overlay) border border-(--focus-ring) rounded-(--radius-dialog) shadow-(--shadow-dialog) w-full max-w-md mx-4 animate-in fade-in zoom-in-95 duration-(--transition-base) overflow-hidden"
+                className="relative bg-(--surface-overlay) border border-(--focus-ring) rounded-(--radius-dialog) shadow-(--shadow-dialog) w-full max-w-md mx-4 duration-(--transition-base) overflow-hidden"
             >
                 {/* Header */}
                 <div className="flex items-center justify-between px-4 py-3 border-b border-(--separator-subtle)">

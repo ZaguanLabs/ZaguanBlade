@@ -23,7 +23,7 @@ pub fn parse_command(message: &str) -> (String, Option<(String, String)>) {
 
 pub fn extract_root_command(command: &str) -> Option<String> {
     let first_segment = command
-        .split(|c| c == '|' || c == ';')
+        .split(['|', ';'])
         .next()
         .unwrap_or(command);
     let first_segment = first_segment.split("&&").next().unwrap_or(first_segment);
@@ -56,4 +56,20 @@ pub fn is_cwd_outside_workspace(ws_root: Option<&str>, cwd: Option<&str>) -> Opt
     };
     let candidate = std::fs::canonicalize(&candidate).ok()?;
     Some(!candidate.starts_with(&ws))
+}
+
+/// Single-pass UTF-8 safe truncation to at most `max_chars` scalar values.
+pub fn truncate_chars(value: &str, max_chars: usize) -> String {
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => value[..idx].to_string(),
+        None => value.to_string(),
+    }
+}
+
+/// Truncate to at most `max_chars` characters, returning `(result, was_truncated)`.
+pub fn truncate_chars_flagged(value: String, max_chars: usize) -> (String, bool) {
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => (value[..idx].to_string(), true),
+        None => (value, false),
+    }
 }

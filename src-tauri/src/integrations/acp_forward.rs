@@ -12,7 +12,7 @@ use super::{
     store::fingerprint,
     RuntimeError,
 };
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio,
 };
 use serde::Serialize;

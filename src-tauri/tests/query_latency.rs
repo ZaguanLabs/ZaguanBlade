@@ -67,7 +67,7 @@ fn resolve_corpus() -> (PathBuf, String) {
 /// Nearest-rank percentile over microsecond samples. Sorts `samples` in place;
 /// `q` is a fraction in `[0.0, 1.0]` (e.g. `0.50` for p50). Returns `0` for an
 /// empty input.
-fn percentile(samples: &mut Vec<u128>, q: f64) -> u128 {
+fn percentile(samples: &mut [u128], q: f64) -> u128 {
     if samples.is_empty() {
         return 0;
     }

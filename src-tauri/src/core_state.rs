@@ -97,13 +97,6 @@ pub enum TabType {
     },
 }
 
-/// Tab state snapshot for UI sync
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct TabStateSnapshot {
-    pub tabs: Vec<TabInfo>,
-    pub active_tab_id: Option<String>,
-}
-
 impl CoreStateSnapshot {
     /// Returns the list of capabilities this core supports
     pub fn default_capabilities() -> Vec<String> {

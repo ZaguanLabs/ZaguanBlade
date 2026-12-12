@@ -43,7 +43,6 @@ const eslintConfig = defineConfig([
     "tmp/**",
     "src-tauri/**",
     "streaming/**",
-    "next-env.d.ts",
   ]),
 ]);
 

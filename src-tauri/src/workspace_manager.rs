@@ -13,6 +13,12 @@ pub struct WorkspaceManager {
     state_path: PathBuf,
 }
 
+impl Default for WorkspaceManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkspaceManager {
     pub fn new() -> Self {
         let state_path = directories::BaseDirs::new()

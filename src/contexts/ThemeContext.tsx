@@ -1,7 +1,7 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { useOptionalStartupBootstrap } from './StartupBootstrapContext';
+import { listenSafe } from '../services/tauriEvents';
 import type { RemoteAiConfig } from '../types/settings';
 import { applyThemeToDocument, availableThemes, defaultThemeId, getThemeById, normalizeThemeId } from '../themes';
 
@@ -18,43 +18,54 @@ export const ThemeProvider: React.FC<React.PropsWithChildren> = ({ children }) =
     const [themeId, setThemeIdState] = useState(defaultThemeId);
     const bootstrapContext = useOptionalStartupBootstrap();
     const bootstrap = bootstrapContext?.bootstrap ?? null;
+    const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
 
     useEffect(() => {
+        if (bootstrap) {
+            setThemeIdState(normalizeThemeId(bootstrap.remote_settings.theme));
+            return;
+        }
+        if (isBootstrapLoading) {
+            return;
+        }
+
         let mounted = true;
-
-        const applyThemeSettings = (settings: RemoteAiConfig) => {
-            if (mounted) {
-                setThemeIdState(normalizeThemeId(settings.theme));
-            }
-        };
-
-        const loadTheme = async () => {
-            try {
-                const settings = await invoke<RemoteAiConfig>('get_remote_ai_settings');
-                applyThemeSettings(settings);
-            } catch (error) {
+        void invoke<RemoteAiConfig>('get_remote_ai_settings')
+            .then((settings) => {
+                if (mounted) {
+                    setThemeIdState(normalizeThemeId(settings.theme));
+                }
+            })
+            .catch((error) => {
                 console.error('[Theme] Failed to load theme settings:', error);
                 if (mounted) {
                     setThemeIdState(defaultThemeId);
                 }
-            }
-        };
-
-        if (bootstrap) {
-            applyThemeSettings(bootstrap.remote_settings);
-        } else {
-            void loadTheme();
-        }
-
-        const unlistenPromise = listen('theme-changed', () => {
-            void loadTheme();
-        });
+            });
 
         return () => {
             mounted = false;
-            unlistenPromise.then((unlisten) => unlisten());
         };
-    }, [bootstrap]);
+    }, [bootstrap, isBootstrapLoading]);
+
+    useEffect(() => {
+        let mounted = true;
+        const unlisten = listenSafe('theme-changed', () => {
+            void invoke<RemoteAiConfig>('get_remote_ai_settings')
+                .then((settings) => {
+                    if (mounted) {
+                        setThemeIdState(normalizeThemeId(settings.theme));
+                    }
+                })
+                .catch((error) => {
+                    console.error('[Theme] Failed to load theme settings:', error);
+                });
+        });
+        return () => {
+            mounted = false;
+            unlisten();
+        };
+    }, []);
 
     // Use useLayoutEffect so the document CSS variables are updated synchronously
     // before the browser paints and before any child passive effects (e.g. the
@@ -65,14 +76,16 @@ export const ThemeProvider: React.FC<React.PropsWithChildren> = ({ children }) =
         applyThemeToDocument(themeId);
     }, [themeId]);
 
+    const setThemeId = useCallback((nextThemeId: string) => {
+        setThemeIdState(normalizeThemeId(nextThemeId));
+    }, []);
+
     const value = useMemo<ThemeContextValue>(() => ({
         availableThemes,
         currentTheme: getThemeById(themeId),
         themeId,
-        setThemeId: (nextThemeId: string) => {
-            setThemeIdState(normalizeThemeId(nextThemeId));
-        },
-    }), [themeId]);
+        setThemeId,
+    }), [setThemeId, themeId]);
 
     return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 };

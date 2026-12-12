@@ -46,7 +46,12 @@ impl FileError {
         use agent_client_protocol::Error;
         let shown = path.display();
         match self {
-            Self::NotFound => Error::resource_not_found(Some(format!("file://{shown}"))),
+            Self::NotFound => {
+                agent_client_protocol::v1::schema::Error::resource_not_found(Some(format!(
+                    "file://{shown}"
+                )))
+                .into()
+            }
             Self::NotAbsolute => Error::new(-32602, "The path must be absolute."),
             Self::OutsideWorkspace => {
                 Error::new(-32602, format!("{shown} is outside the workspace."))

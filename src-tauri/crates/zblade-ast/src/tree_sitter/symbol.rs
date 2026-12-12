@@ -1213,6 +1213,7 @@ impl SymbolExtractor {
     ///   grammar's `match_arm` pattern field SPANS the `if` guard — start-byte
     ///   activation suppresses guard and body references of an arm-bound
     ///   colliding name alike (false negative by design).
+    ///
     /// Shadows land in the innermost frame and persist to the end of the
     /// enclosing SYMBOL scope (blocks/arms push no frame) — again a deliberate
     /// false-negative bias: a shadow can only suppress edges, never invent one.
@@ -1437,7 +1438,7 @@ impl SymbolExtractor {
         state: &WalkState,
         rel: &mut RelState,
     ) {
-        let Some(key) = extract_env_key(node, source, language, &rel.const_map) else {
+        let Some(key) = extract_env_key(node, source, language, rel.const_map) else {
             return;
         };
         if !is_env_var_name(&key) {
@@ -2533,12 +2534,12 @@ impl SymbolExtractor {
 /// (C/C++ skip both walks entirely; Rust/Go collect constants only for the
 /// relationship pass, as before), and routes only for
 /// `supports_route_detection` languages.
-pub(crate) struct ExtractionFacts {
+pub struct ExtractionFacts {
     routes: Vec<DetectedRoute>,
     constants: HashMap<String, String>,
 }
 
-pub(crate) fn collect_extraction_facts(
+pub fn collect_extraction_facts(
     tree: &Tree,
     source: &str,
     language: Language,
@@ -2572,7 +2573,7 @@ pub fn extract_symbols(
 /// Symbol extraction over pre-collected per-file facts, so a single
 /// routes-and-constants pass can be shared with
 /// `extract_symbol_relationships_with_facts`.
-pub(crate) fn extract_symbols_with_facts(
+pub fn extract_symbols_with_facts(
     tree: &Tree,
     source: &str,
     language: Language,
@@ -2611,7 +2612,7 @@ pub(crate) fn extract_symbols_with_facts(
 /// `impl Trait for Type` methods are parented to `Type` (the implementing
 /// type), consistent with the extractor's `child_ctx` behavior when the type
 /// is found.
-fn reparent_rust_impl_methods(file_path: &str, symbols: &mut Vec<Symbol>) {
+fn reparent_rust_impl_methods(file_path: &str, symbols: &mut [Symbol]) {
     // Build a map of type name → type symbol ID.
     let mut type_ids: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for sym in symbols.iter() {
@@ -2816,7 +2817,7 @@ pub fn extract_symbol_relationships(
 
 /// Relationship extraction over pre-collected per-file facts (shared with
 /// `extract_symbols_with_facts` by the production indexing path).
-pub(crate) fn extract_symbol_relationships_with_facts(
+pub fn extract_symbol_relationships_with_facts(
     tree: &Tree,
     source: &str,
     language: Language,
@@ -4681,7 +4682,7 @@ fn clean_rust_doc_line(text: &str) -> String {
 fn decode_python_string(text: &str) -> String {
     let s = text.trim();
     let s =
-        s.trim_start_matches(|c: char| matches!(c, 'r' | 'R' | 'b' | 'B' | 'f' | 'F' | 'u' | 'U'));
+        s.trim_start_matches(['r', 'R', 'b', 'B', 'f', 'F', 'u', 'U']);
     for quote in ["\"\"\"", "'''", "\"", "'"] {
         if let Some(inner) = s
             .strip_prefix(quote)
@@ -5102,7 +5103,7 @@ fn extract_qualified_rust_call(node: &Node, source: &str) -> Option<QualifiedRus
     match node.kind() {
         // Bare call: `new()` — identifier is the function itself.
         "identifier" | "field_identifier" | "raw_identifier" => {
-            let name = normalize_rust_identifier(&node.safe_text(source).ok()?)?;
+            let name = normalize_rust_identifier(node.safe_text(source).ok()?)?;
             Some(QualifiedRustCall {
                 terminal: name,
                 qualifier: Vec::new(),
@@ -5118,7 +5119,7 @@ fn extract_qualified_rust_call(node: &Node, source: &str) -> Option<QualifiedRus
         // a `path` field (the left side) and a `name` field (the terminal).
         "scoped_identifier" | "qualified_identifier" => {
             let terminal = normalize_rust_identifier(
-                &node.child_by_field_name("name")?.safe_text(source).ok()?,
+                node.child_by_field_name("name")?.safe_text(source).ok()?,
             )?;
             let path = node.child_by_field_name("path")?;
             let mut segments = Vec::new();
@@ -5151,7 +5152,7 @@ fn extract_qualified_rust_call(node: &Node, source: &str) -> Option<QualifiedRus
         // produce no qualifier (the receiver is handled by recv_type).
         "field_expression" => {
             let field = node.child_by_field_name("field")?;
-            let terminal = normalize_rust_identifier(&field.safe_text(source).ok()?)?;
+            let terminal = normalize_rust_identifier(field.safe_text(source).ok()?)?;
             Some(QualifiedRustCall {
                 terminal,
                 qualifier: Vec::new(),
@@ -5207,7 +5208,7 @@ fn collect_scoped_path_segments(node: &Node, source: &str, out: &mut Vec<String>
     match node.kind() {
         "identifier" | "field_identifier" | "type_identifier" | "raw_identifier" => {
             if let Ok(text) = node.safe_text(source) {
-                if let Some(name) = normalize_rust_identifier(&text) {
+                if let Some(name) = normalize_rust_identifier(text) {
                     out.push(name);
                 }
             }
@@ -5226,13 +5227,13 @@ fn collect_scoped_path_segments(node: &Node, source: &str, out: &mut Vec<String>
                 // `scoped_identifier` with only a `name` field — the `crate`/
                 // `self`/`super` keyword is an anonymous token with no named
                 // child. Recover it from the source text prefix.
-                if let Some(keyword) = extract_path_keyword_prefix(&text) {
+                if let Some(keyword) = extract_path_keyword_prefix(text) {
                     out.push(keyword.to_string());
                 }
             }
             if let Some(name) = node.child_by_field_name("name") {
                 if let Ok(text) = name.safe_text(source) {
-                    if let Some(name) = normalize_rust_identifier(&text) {
+                    if let Some(name) = normalize_rust_identifier(text) {
                         out.push(name);
                     }
                 }
@@ -5259,7 +5260,7 @@ fn collect_scoped_path_segments(node: &Node, source: &str, out: &mut Vec<String>
                         "identifier" | "field_identifier" | "type_identifier" | "raw_identifier"
                     ) {
                         if let Ok(text) = child.safe_text(source) {
-                            if let Some(name) = normalize_rust_identifier(&text) {
+                            if let Some(name) = normalize_rust_identifier(text) {
                                 out.push(name);
                             }
                         }
@@ -6213,7 +6214,7 @@ fn starts_before_or_at(left: Position, right: Position) -> bool {
     left.line < right.line || (left.line == right.line && left.character <= right.character)
 }
 
-pub(crate) fn stable_symbol_id(
+pub fn stable_symbol_id(
     file_path: &str,
     qualified_name: &str,
     symbol_type: SymbolType,

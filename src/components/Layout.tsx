@@ -8,8 +8,10 @@ import { exists } from '@tauri-apps/plugin-fs';
 import { EditorPanel, type EditorContentState } from './EditorPanel';
 import { TerminalPane, TerminalPaneHandle } from './TerminalPane';
 import { AppBar } from './AppBar';
-import { AlertTriangle, GitBranch, Settings, Clock, Loader2, Pause } from 'lucide-react';
+import { Clock, GitBranch, Settings } from 'lucide-react';
 import { SettingsModalLazy } from './SettingsModalLazy';
+import { StatusBar } from './layout/StatusBar';
+import { ShutdownDialogs } from './layout/ShutdownDialogs';
 import { useStartupBootstrap } from '../contexts/StartupBootstrapContext';
 import { EditorProvider, useEditorActions } from '../contexts/EditorContext';
 import { useUncommittedChanges } from '../hooks/useUncommittedChanges';
@@ -20,10 +22,8 @@ import { useGitStatus } from '../hooks/useGitStatus';
 import { useTabManager, type Tab } from '../hooks/useTabManager';
 import { useResizeHandlers } from '../hooks/useResizeHandlers';
 import { useLayoutEvents } from '../hooks/useLayoutEvents';
-import { subscribeBladeNestedEventType } from '../services/bladeEvents';
 import { readDebugFlag, readDebugSurfaceFlag } from '../utils/debugFlags';
 import { useSymbolsIndexStatus } from '../hooks/useSymbolsIndexStatus';
-import { formatIndexStatusLabel, formatIndexStatusTitle, shouldShowIndexStatusCue } from '../utils/indexHealthStatus';
 import type { ChatMessage, ChatMode, ModelInfo } from '../types/chat';
 import type { BackendSettings } from '../types/settings';
 import type { IndexHealthSnapshot } from '../types/blade';
@@ -51,7 +51,9 @@ const GitPanel = React.lazy(() => import('./GitPanel').then(module => ({ default
 const FileHistoryPanel = React.lazy(() => import('./FileHistoryPanel').then(module => ({ default: module.FileHistoryPanel })));
 const DocumentViewer = React.lazy(() => import('./DocumentViewer').then(module => ({ default: module.DocumentViewer })));
 const StorageSetupModal = React.lazy(() => import('./StorageSetupModal').then(module => ({ default: module.StorageSetupModal })));
-const ProtocolExplorer = React.lazy(() => import('./dev/ProtocolExplorer').then(module => ({ default: module.ProtocolExplorer })));
+const ProtocolExplorer = import.meta.env.DEV
+    ? React.lazy(() => import('./dev/ProtocolExplorer').then(module => ({ default: module.ProtocolExplorer })))
+    : null;
 
 type ShutdownDecision = 'save' | 'discard' | 'cancel';
 type FileChangesDetectedPayload = {
@@ -691,6 +693,10 @@ const AppLayoutInner: React.FC = () => {
         handleFileSelect(path);
     }, [handleFileSelect]);
 
+    const handlePrependConversation = useCallback((messages: ChatMessage[]) => {
+        chat.setConversation((current: ChatMessage[]) => [...messages, ...current]);
+    }, [chat]);
+
     const handleImplementPlan = useCallback((planText: string) => {
         const trimmedPlan = planText.trim();
         if (!trimmedPlan) {
@@ -1297,7 +1303,7 @@ const AppLayoutInner: React.FC = () => {
         border: '1px solid var(--border-default)',
         boxShadow: 'var(--panel-shadow)',
     };
-    const statusBarStyle: React.CSSProperties = desktopShellV1 ? {
+    const statusBarStyle = useMemo<React.CSSProperties>(() => (desktopShellV1 ? {
         height: '24px',
         backgroundColor: 'var(--surface-toolbar)',
         margin: '0',
@@ -1311,7 +1317,7 @@ const AppLayoutInner: React.FC = () => {
         borderRadius: 'var(--panel-radius)',
         border: '1px solid var(--border-default)',
         boxShadow: 'var(--panel-shadow)',
-    };
+    }), [desktopShellV1]);
 
     return (
         <div className="h-screen w-screen bg-(--bg-app) overflow-hidden flex flex-col relative font-sans text-(--fg-primary)">
@@ -1676,16 +1682,13 @@ const AppLayoutInner: React.FC = () => {
                                     setChatMode={chat.setChatMode}
                                     pendingActions={chat.pendingActions}
                                     pendingApprovalRequest={chat.pendingApprovalRequest}
-                                    waitingForApproval={chat.waitingForApproval}
                                     approveToolDecision={chat.approveToolDecision}
                                     respondToApprovalRequest={chat.respondToApprovalRequest}
                                     approveSingleCommand={chat.approveSingleCommand}
                                     skipSingleCommand={chat.skipSingleCommand}
                                     projectId={projectId || "default-project"}
                                     onLoadConversation={chat.loadConversation}
-                                    onPrependConversation={(messages) => {
-                                        chat.setConversation((current: ChatMessage[]) => [...messages, ...current]);
-                                    }}
+                                    onPrependConversation={handlePrependConversation}
                                     researchProgress={researchProgress}
                                     onNewConversation={chat.newConversation}
                                     onUndoTool={chat.undoTool}
@@ -1710,207 +1713,33 @@ const AppLayoutInner: React.FC = () => {
             </div>
 
             {/* Status Bar */}
-            <div
-                className="text-(--fg-tertiary) flex items-center px-3 text-[10px] font-mono justify-between select-none z-40"
+            <StatusBar
                 style={statusBarStyle}
-            >
-                <div className="flex items-center gap-1.5">
-                    <span className="flex items-center gap-1.5 hover:text-(--fg-secondary) cursor-pointer transition-colors duration-(--transition-fast)">
-                        <GitBranch className="w-3 h-3" aria-hidden="true" />
-                        {gitStatus?.branch ?? t('statusBar.noBranch')}{gitStatus?.dirty ? '*' : ''}
-                    </span>
-                    {shouldShowIndexStatusCue(indexHealth) && (
-                        <span
-                            className={`inline-flex max-w-[42vw] items-center gap-1 font-normal ${indexHealth.status === 'error' ? 'text-(--state-danger)' : ''}`}
-                            title={formatIndexStatusTitle(indexHealth)}
-                        >
-                            {indexHealth.status === 'disabled' ? (
-                                <Pause className="h-3 w-3 shrink-0" aria-hidden="true" />
-                            ) : indexHealth.status === 'error' ? (
-                                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                            ) : indexHealth.status === 'partial' || indexHealth.status === 'stale' ? (
-                                <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
-                            ) : (
-                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-                            )}
-                            <span className="truncate">
-                                {formatIndexStatusLabel(indexHealth, t)}
-                            </span>
-                        </span>
-                    )}
-                </div>
-                <div className="flex items-center gap-4 opacity-70">
-                    {autoApproveRunCommands && (
-                        <button
-                            type="button"
-                            onClick={openConfigurationSettings}
-                            className="yolo-pill inline-flex items-center gap-1 rounded-[calc(var(--panel-radius)*0.35)] border border-[color-mix(in_srgb,var(--accent-warning)_42%,transparent)] bg-[color-mix(in_srgb,var(--accent-warning)_12%,transparent)] px-1.5 py-0.5 font-semibold text-(--accent-warning) opacity-100 transition-colors hover:bg-[color-mix(in_srgb,var(--accent-warning)_18%,transparent)]"
-                        >
-                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                            {t('statusBar.yoloMode')}
-                        </button>
-                    )}
-                    {(disableEditorSurface || disableTerminalSurface || disableChatSurface) && (
-                        <span className="text-(--accent-warning)">
-                            debug:
-                            {disableEditorSurface ? ' editor-off' : ''}
-                            {disableTerminalSurface ? ' terminal-off' : ''}
-                            {disableChatSurface ? ' chat-off' : ''}
-                        </span>
-                    )}
-                    {/* Saving Indicator */}
-                    {isClosing && (
-                        <span className="text-(--accent-secondary) animate-pulse font-semibold">{t('statusBar.saving')}</span>
-                    )}
-                    <span>{t('editor.encoding')}</span>
-                    <span>{(() => {
-                        const activeTab = tabs.find(tab => tab.id === activeTabId);
-                        if (!activeTab?.path) return null;
-                        const ext = activeTab.path.split('.').pop()?.toLowerCase();
-                        const langMap: Record<string, string> = {
-                            rs: 'Rust', ts: 'TypeScript', tsx: 'TypeScript React', js: 'JavaScript', jsx: 'JavaScript React',
-                            py: 'Python', rb: 'Ruby', go: 'Go', java: 'Java', kt: 'Kotlin', swift: 'Swift',
-                            c: 'C', cpp: 'C++', h: t('statusBar.languages.cHeader'), hpp: t('statusBar.languages.cppHeader'), cs: 'C#',
-                            html: 'HTML', css: 'CSS', scss: 'SCSS', less: 'Less', json: 'JSON', yaml: 'YAML', yml: 'YAML',
-                            xml: 'XML', md: 'Markdown', toml: 'TOML', sql: 'SQL', sh: t('statusBar.languages.shell'), bash: 'Bash',
-                            lua: 'Lua', zig: 'Zig', dart: 'Dart', php: 'PHP', r: 'R',
-                            svelte: 'Svelte', vue: 'Vue', astro: 'Astro',
-                            txt: t('statusBar.languages.plainText'), csv: 'CSV', svg: 'SVG',
-                        };
-                        return langMap[ext ?? ''] ?? ext?.toUpperCase() ?? null;
-                    })()}</span>
-                    <span>{t('app.name')}</span>
-                </div>
-            </div>
+                gitBranch={gitStatus?.branch}
+                gitDirty={gitStatus?.dirty}
+                indexHealth={indexHealth}
+                autoApproveRunCommands={autoApproveRunCommands}
+                onOpenConfigurationSettings={openConfigurationSettings}
+                disableEditorSurface={disableEditorSurface}
+                disableTerminalSurface={disableTerminalSurface}
+                disableChatSurface={disableChatSurface}
+                isClosing={isClosing}
+                activeFilePath={activeFilePath}
+            />
 
             {/* Dev Tools */}
-            <Suspense fallback={null}>
-                <ProtocolExplorer />
-            </Suspense>
-
-            {shutdownPrompt && (
-                <div className="fixed inset-0 z-9999 flex items-center justify-center p-4 animate-in fade-in duration-(--transition-fast)">
-                    <button
-                        type="button"
-                        aria-label={t('common.cancel')}
-                        className="absolute inset-0 bg-(--glass-bg) backdrop-blur-sm"
-                        onClick={() => handleShutdownPromptDecision('cancel')}
-                    />
-                    <div
-                        role="dialog"
-                        aria-modal="true"
-                        aria-labelledby="shutdown-unsaved-title"
-                        className="relative w-full max-w-lg overflow-hidden rounded-(--panel-radius) border border-(--border-focus) bg-(--bg-panel) shadow-(--shadow-xl) animate-in fade-in zoom-in-95 duration-(--transition-base)"
-                    >
-                        <div className="flex items-start gap-3 border-b border-(--border-subtle) bg-(--bg-surface)/70 px-5 py-4">
-                            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[calc(var(--panel-radius)*0.7)] border border-[color-mix(in_srgb,var(--accent-warning)_38%,transparent)] bg-[color-mix(in_srgb,var(--accent-warning)_14%,transparent)] text-(--accent-warning)">
-                                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-                            </div>
-                            <div className="min-w-0">
-                                <h2 id="shutdown-unsaved-title" className="text-base font-semibold text-(--fg-primary)">
-                                    {t('editor.unsavedChanges')}
-                                </h2>
-                                <p className="mt-1 text-sm leading-5 text-(--fg-secondary)">
-                                    {t('editor.shutdownUnsaved.summary', {
-                                        count: shutdownPrompt.files.length + shutdownPrompt.overflowCount,
-                                        fileWord: t((shutdownPrompt.files.length + shutdownPrompt.overflowCount) === 1
-                                            ? 'editor.shutdownUnsaved.fileSingular'
-                                            : 'editor.shutdownUnsaved.filePlural'),
-                                    })}
-                                </p>
-                            </div>
-                        </div>
-                        <div className="px-5 py-4">
-                            <div className="rounded-[calc(var(--panel-radius)*0.75)] border border-(--border-subtle) bg-(--bg-app)/60 p-3">
-                                <ul className="space-y-1.5">
-                                    {shutdownPrompt.files.map((file) => (
-                                        <li key={file} className="flex items-center gap-2 text-sm text-(--fg-primary)">
-                                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-(--accent-warning)" />
-                                            <span className="min-w-0 truncate font-mono text-xs">{file}</span>
-                                        </li>
-                                    ))}
-                                    {shutdownPrompt.overflowCount > 0 && (
-                                        <li className="pl-3.5 text-xs text-(--fg-tertiary)">
-                                            {t('editor.shutdownUnsaved.overflowPlain', { count: shutdownPrompt.overflowCount })}
-                                        </li>
-                                    )}
-                                </ul>
-                            </div>
-                            <p className="mt-4 text-sm text-(--fg-secondary)">
-                                {t('editor.shutdownUnsaved.question')}
-                            </p>
-                        </div>
-                        <div className="flex flex-col-reverse gap-2 border-t border-(--border-subtle) bg-(--bg-surface)/40 px-5 py-4 sm:flex-row sm:justify-end">
-                            <button
-                                type="button"
-                                onClick={() => handleShutdownPromptDecision('cancel')}
-                                className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-2 text-xs font-medium text-(--fg-secondary) transition-all duration-(--transition-fast) hover:bg-(--bg-surface-hover) hover:text-(--fg-primary)"
-                            >
-                                {t('common.cancel')}
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => handleShutdownPromptDecision('discard')}
-                                className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-2 text-xs font-medium text-(--fg-secondary) transition-all duration-(--transition-fast) hover:bg-[color-mix(in_srgb,var(--state-danger)_14%,transparent)] hover:text-(--state-danger)"
-                            >
-                                {t('editor.shutdownUnsaved.dontSave')}
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => handleShutdownPromptDecision('save')}
-                                className="rounded-[calc(var(--panel-radius)*0.55)] bg-(--accent-ai) px-3 py-2 text-xs font-semibold text-(--fg-bright) shadow-(--shadow-sm) transition-all duration-(--transition-fast) hover:brightness-110"
-                            >
-                                {t('common.save')}
-                            </button>
-                        </div>
-                    </div>
-                </div>
+            {ProtocolExplorer && (
+                <Suspense fallback={null}>
+                    <ProtocolExplorer />
+                </Suspense>
             )}
 
-            {shutdownSaveError && (
-                <div className="fixed inset-0 z-9999 flex items-center justify-center p-4 animate-in fade-in duration-(--transition-fast)">
-                    <button
-                        type="button"
-                        aria-label={t('common.ok')}
-                        className="absolute inset-0 bg-(--glass-bg) backdrop-blur-sm"
-                        onClick={handleShutdownSaveErrorAck}
-                    />
-                    <div
-                        role="alertdialog"
-                        aria-modal="true"
-                        aria-labelledby="shutdown-save-error-title"
-                        className="relative w-full max-w-md overflow-hidden rounded-(--panel-radius) border border-[color-mix(in_srgb,var(--state-danger)_42%,var(--border-focus))] bg-(--bg-panel) shadow-(--shadow-xl) animate-in fade-in zoom-in-95 duration-(--transition-base)"
-                    >
-                        <div className="flex items-start gap-3 border-b border-(--border-subtle) bg-(--bg-surface)/70 px-5 py-4">
-                            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[calc(var(--panel-radius)*0.7)] border border-[color-mix(in_srgb,var(--state-danger)_38%,transparent)] bg-[color-mix(in_srgb,var(--state-danger)_14%,transparent)] text-(--state-danger)">
-                                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-                            </div>
-                            <div className="min-w-0">
-                                <h2 id="shutdown-save-error-title" className="text-base font-semibold text-(--fg-primary)">
-                                    {t('editor.saveFailed')}
-                                </h2>
-                                <p className="mt-1 text-sm leading-5 text-(--fg-secondary)">
-                                    {t('editor.shutdownUnsaved.saveFailedSummary')}
-                                </p>
-                            </div>
-                        </div>
-                        <div className="px-5 py-4">
-                            <div className="max-h-40 overflow-auto rounded-[calc(var(--panel-radius)*0.65)] border border-(--border-subtle) bg-(--bg-app)/60 p-3 font-mono text-xs text-(--fg-secondary)">
-                                {shutdownSaveError.message}
-                            </div>
-                        </div>
-                        <div className="flex justify-end border-t border-(--border-subtle) bg-(--bg-surface)/40 px-5 py-4">
-                            <button
-                                type="button"
-                                onClick={handleShutdownSaveErrorAck}
-                                className="rounded-[calc(var(--panel-radius)*0.55)] bg-(--accent-ai) px-3 py-2 text-xs font-semibold text-(--fg-bright) shadow-(--shadow-sm) transition-all duration-(--transition-fast) hover:brightness-110"
-                            >
-                                {t('common.ok')}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
+            <ShutdownDialogs
+                shutdownPrompt={shutdownPrompt}
+                shutdownSaveError={shutdownSaveError}
+                onPromptDecision={handleShutdownPromptDecision}
+                onSaveErrorAck={handleShutdownSaveErrorAck}
+            />
 
             {/* Settings Modal */}
             {isSettingsOpen && (
@@ -1924,7 +1753,7 @@ const AppLayoutInner: React.FC = () => {
             )}
 
             {/* First-time Storage Setup Modal (RFC-002) */}
-            {workspacePath && (
+            {workspacePath && showStorageSetup && (
                 <Suspense fallback={null}>
                     <StorageSetupModal
                         isOpen={showStorageSetup}

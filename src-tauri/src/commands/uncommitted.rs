@@ -36,7 +36,7 @@ fn resolve_change_for_file_path(state: &AppState, file_path: &str) -> Option<Unc
         .cloned()
         .collect();
     if !exact_matches.is_empty() {
-        exact_matches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        exact_matches.sort_by_key(|c| std::cmp::Reverse(c.timestamp));
         return exact_matches
             .into_iter()
             .find(|change| !change.unified_diff.trim().is_empty())
@@ -64,7 +64,7 @@ fn resolve_change_for_file_path(state: &AppState, file_path: &str) -> Option<Unc
         return None;
     }
 
-    suffix_matches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    suffix_matches.sort_by_key(|c| std::cmp::Reverse(c.timestamp));
     suffix_matches
         .into_iter()
         .find(|change| !change.unified_diff.trim().is_empty())
@@ -260,7 +260,7 @@ pub fn accept_file_changes(
     app: AppHandle,
     file_path: String,
 ) -> Result<UncommittedChange, String> {
-    let resolved = resolve_change_for_file_path(&*state, &file_path)
+    let resolved = resolve_change_for_file_path(&state, &file_path)
         .ok_or_else(|| format!("No uncommitted change for file: {}", file_path))?;
     let change = state
         .uncommitted_changes
@@ -306,7 +306,7 @@ pub async fn reject_file_changes(
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let history_service = state.history_service()?;
-        let resolved = resolve_change_for_file_path(&*state, &file_path)
+        let resolved = resolve_change_for_file_path(&state, &file_path)
             .ok_or_else(|| format!("No uncommitted change for file: {}", file_path))?;
         let change = state
             .uncommitted_changes

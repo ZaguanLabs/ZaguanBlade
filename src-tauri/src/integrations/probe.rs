@@ -62,17 +62,18 @@ pub async fn acp(
     read: impl AsyncRead + Send + Unpin + 'static,
     write: impl AsyncWrite + Send + Unpin + 'static,
 ) -> Result<ProbeResult, RuntimeError> {
-    use agent_client_protocol::schema::{
-        v1::{
+    use agent_client_protocol::schema::ProtocolVersion;
+    use agent_client_protocol::v1::{
+        schema::{
             InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse,
         },
-        ProtocolVersion,
+        ConnectionTo,
     };
-    use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+    use agent_client_protocol::{Agent, ByteStreams, Client};
     let (sender, receiver) = tokio::sync::oneshot::channel();
     Client
-        .builder()
+        .v1()
         .on_receive_request(
             async move |_request: RequestPermissionRequest, responder, _connection| {
                 responder.respond(RequestPermissionResponse::new(
@@ -84,21 +85,23 @@ pub async fn acp(
         .connect_with(
             ByteStreams::new(write.compat_write(), read.take(MAX_OUTPUT_BYTES).compat()),
             |connection: ConnectionTo<Agent>| async move {
-                let response = connection
+                let result = match connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
-                    .await?;
-                let result = if response.protocol_version != ProtocolVersion::V1 {
-                    Err(RuntimeError::UnsupportedVersion)
-                } else {
-                    Ok(ProbeResult {
+                    .await
+                {
+                    Ok(response) if response.protocol_version != ProtocolVersion::V1 => {
+                        Err(RuntimeError::UnsupportedVersion)
+                    }
+                    Ok(response) => Ok(ProbeResult {
                         protocol_version: response.protocol_version.to_string(),
                         tools: 0,
                         catalog: None,
                         resources: false,
                         prompts: false,
                         authentication_methods: response.auth_methods.len(),
-                    })
+                    }),
+                    Err(error) => Err(super::acp_session::map_initialize_error(error)),
                 };
                 let _ = sender.send(result);
                 Ok(())

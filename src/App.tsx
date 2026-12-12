@@ -4,46 +4,13 @@ import { AppLayout } from './components/Layout';
 import { initNotifications, notifyFileChanges } from './utils/notifications';
 import { useCoreStateSync } from './hooks/useCoreStateSync';
 import { scheduleDeferredInit } from './utils/deferredInit';
+import { readDebugFlag } from './utils/debugFlags';
 
-function readDebugFlag(name: string): boolean {
-    if (typeof window === 'undefined') {
-        return false;
-    }
-
-    try {
-        const globalFlags = (globalThis as { __ZBLADE_DEBUG_FLAGS__?: Record<string, unknown> }).__ZBLADE_DEBUG_FLAGS__;
-        const envValue = globalFlags?.[name];
-        if (envValue === true || envValue === '1' || envValue === 'true') {
-            return true;
-        }
-        if (envValue === false || envValue === '0' || envValue === 'false') {
-            return false;
-        }
-    } catch {
-        // ignore
-    }
-
-    const queryValue = new URLSearchParams(window.location.search).get(name);
-    if (queryValue === '1' || queryValue === 'true') {
-        return true;
-    }
-    if (queryValue === '0' || queryValue === 'false') {
-        return false;
-    }
-
-    try {
-        const storageValue = window.localStorage.getItem(`zblade.debug.${name}`);
-        return storageValue === '1' || storageValue === 'true';
-    } catch {
-        return false;
-    }
-}
-
-function AppWithCoreStateSync() {
-    const { isRecovering, coreState, featureFlags, error } = useCoreStateSync();
-    void isRecovering;
-    void featureFlags;
-    useFileChangeNotifications();
+/**
+ * Isolated observer component so coreState updates do not re-render `<AppLayout />`.
+ */
+function CoreStateSyncObserver() {
+    const { coreState, error } = useCoreStateSync();
 
     useEffect(() => {
         if (coreState) {
@@ -59,13 +26,7 @@ function AppWithCoreStateSync() {
         }
     }, [coreState, error]);
 
-    return <AppLayout />;
-}
-
-function AppWithoutCoreStateSync() {
-    useFileChangeNotifications();
-
-    return <AppLayout />;
+    return null;
 }
 
 function useFileChangeNotifications() {
@@ -109,5 +70,12 @@ function useFileChangeNotifications() {
 
 export default function App() {
     const disableCoreStateSync = readDebugFlag('disableCoreStateSync');
-    return disableCoreStateSync ? <AppWithoutCoreStateSync /> : <AppWithCoreStateSync />;
+    useFileChangeNotifications();
+
+    return (
+        <>
+            {!disableCoreStateSync && <CoreStateSyncObserver />}
+            <AppLayout />
+        </>
+    );
 }

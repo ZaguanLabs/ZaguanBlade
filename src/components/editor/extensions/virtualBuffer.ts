@@ -1,5 +1,4 @@
 import { StateField, StateEffect } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
 
 // Simplified state - only track base content for reference
 export interface VirtualBufferState {

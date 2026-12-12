@@ -37,6 +37,12 @@ pub struct RemoteControlService {
     state: Arc<RwLock<RemoteControlState>>,
 }
 
+impl Default for RemoteControlService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RemoteControlService {
     pub fn new() -> Self {
         Self {

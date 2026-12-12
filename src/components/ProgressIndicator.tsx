@@ -1,4 +1,3 @@
-'use client';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Search, FileText, Scale, Sparkles, CheckCircle2, Loader2 } from 'lucide-react';

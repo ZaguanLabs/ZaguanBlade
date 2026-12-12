@@ -18,6 +18,12 @@ pub struct BufferSnapshot {
     line_starts: Arc<Vec<usize>>,
 }
 
+impl std::fmt::Display for BufferSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.content)
+    }
+}
+
 impl BufferSnapshot {
     pub fn new(
         path: impl Into<String>,
@@ -58,10 +64,6 @@ impl BufferSnapshot {
 
     pub fn content(&self) -> &str {
         &self.content
-    }
-
-    pub fn to_string(&self) -> String {
-        self.content.to_string()
     }
 
     pub fn line_count(&self) -> usize {

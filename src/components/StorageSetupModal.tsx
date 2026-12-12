@@ -1,4 +1,3 @@
-'use client';
 import React, { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -83,7 +82,7 @@ export const StorageSetupModal: React.FC<StorageSetupModalProps> = ({
                 aria-modal="true"
                 aria-labelledby={titleId}
                 aria-describedby={descriptionId}
-                className="relative bg-(--bg-surface) border border-(--border-focus) rounded-(--panel-radius) shadow-(--shadow-xl) w-full max-w-2xl mx-4 animate-in fade-in zoom-in-95 duration-(--transition-base) overflow-hidden"
+                className="relative bg-(--bg-surface) border border-(--border-focus) rounded-(--panel-radius) shadow-(--shadow-xl) w-full max-w-2xl mx-4 duration-(--transition-base) overflow-hidden"
             >
                 {/* Header */}
                 <div className="px-8 pt-8 pb-4">

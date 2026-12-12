@@ -167,7 +167,7 @@ fn build_context_pack_internal(
 
     let index_health = service.audit_index_health().ok();
     let mut primary = collect_primary_files_for_queries(
-        &service,
+        service,
         &queries,
         request.intent.as_deref(),
         max_results,
@@ -188,7 +188,7 @@ fn build_context_pack_internal(
     let combined_query = queries.join(" ");
     let related_docs = if include_docs {
         collect_related_docs(
-            &service,
+            service,
             workspace_root,
             &combined_query,
             max_results.min(6),
@@ -203,13 +203,13 @@ fn build_context_pack_internal(
         Vec::new()
     };
 
-    let enriched_files = enrich_primary_files(&service, &primary, max_results);
+    let enriched_files = enrich_primary_files(service, &primary, max_results);
     let related_files = collect_related_files_from_enrichments(&enriched_files, max_results);
 
     let confidence = context_pack_confidence(&primary, &enriched_files, index_health.as_ref());
     let impact = build_context_impact(
         workspace_root,
-        &service,
+        service,
         &queries,
         request.intent.as_deref(),
         &primary,
@@ -1326,7 +1326,7 @@ fn build_context_impact(
         let range_cap = range_cap_for_path(&path);
         // The disjoint-range budget lives inside the clustering fn now.
         let (suggested_ranges, ranges_clipped) =
-            cluster_context_ranges(ranges.into_iter(), range_cap);
+            cluster_context_ranges(ranges, range_cap);
         if ranges_clipped {
             merge_unique_reasons(&mut reasons, &[range_clipped_reason(range_cap)], 7);
         }

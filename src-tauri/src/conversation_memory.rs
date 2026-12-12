@@ -11,6 +11,7 @@
 //!   * `extract_moments`: a sentence must contain BOTH a decision marker AND a
 //!     rationale marker (because/since/…) — the reason gate ported from
 //!     code-context-engine's zero-LLM decision extractor — plus dedup + caps.
+//!
 //! Everything here is pure and unit-tested; no LLM, no network (keeps ZB light).
 
 use std::collections::HashSet;
@@ -127,7 +128,7 @@ pub fn extract_moments(messages: &[Message]) -> Vec<Moment> {
 /// Split text into rough sentences on terminators and newlines. Good enough for
 /// decision detection — the decision+reason co-occurrence does the real work.
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(|c| matches!(c, '.' | '!' | '?' | '\n' | '\r' | ';'))
+    text.split(['.', '!', '?', '\n', '\r', ';'])
         .filter(|s| !s.trim().is_empty())
         .collect()
 }

@@ -1,0 +1,19 @@
+[package]
+name = "zblade-ast"
+version = "1.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25.0"
+tree-sitter-cpp = "0.23.4"
+xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true

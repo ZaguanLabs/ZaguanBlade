@@ -1,4 +1,3 @@
-"use client";
 import React, { useEffect, useRef, forwardRef, useImperativeHandle, useCallback } from "react";
 import { useTranslation } from 'react-i18next';
 import { Annotation, EditorState, Compartment, Prec, type Extension, type TransactionSpec } from "@codemirror/state";

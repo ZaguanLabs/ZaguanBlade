@@ -118,10 +118,6 @@ export type FileEntry = {
 };
 
 export type WorkflowIntent =
-    | { type: "ApproveAction"; payload: { action_id: string } }
-    | { type: "ApproveAll"; payload: { batch_id: string } }
-    | { type: "RejectAction"; payload: { action_id: string } }
-    | { type: "RejectAll"; payload: { batch_id: string } }
     | { type: "ApproveTool"; payload: { approved: boolean } }
     | { type: "ApproveToolDecision"; payload: { decision: string } };
 

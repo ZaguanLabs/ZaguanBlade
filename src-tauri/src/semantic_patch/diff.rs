@@ -68,15 +68,15 @@ impl DiffHunk {
         )
     }
 
-    /// Format the entire hunk as a string
-    pub fn to_string(&self) -> String {
-        let mut result = self.header();
-        result.push('\n');
+}
+
+impl std::fmt::Display for DiffHunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.header())?;
         for line in &self.lines {
-            result.push_str(&line.to_string_with_prefix());
-            result.push('\n');
+            writeln!(f, "{}", line.to_string_with_prefix())?;
         }
-        result
+        Ok(())
     }
 }
 
