@@ -8,6 +8,7 @@ export interface RemoteAiConfig {
     language: string;
     editor_font_size: number;
     chat_font_size: number;
+    telegram_bot_token?: string;
 }
 
 export interface LocalAiConfig {

@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getVersion } from '@tauri-apps/api/app';
+import { Check, Copy, ExternalLink } from 'lucide-react';
 import zbladeLogoUrl from '../../assets/zblade-in-app-logo.png';
+import { SettingsGroup, settingsSubtleButtonClass } from './SettingsPrimitives';
 
 export const AboutSettings: React.FC = () => {
     const { t } = useTranslation();
     const [version, setVersion] = useState('dev');
+    const [copied, setCopied] = useState(false);
 
     useEffect(() => {
         let mounted = true;
@@ -26,74 +29,113 @@ export const AboutSettings: React.FC = () => {
         };
     }, []);
 
+    const copyVersion = async () => {
+        try {
+            await navigator.clipboard.writeText(`${t('settings.aboutSection.appName')} v${version}`);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 2000);
+        } catch {
+            // Clipboard unavailable
+        }
+    };
+
+    const specs = [
+        { label: t('settings.aboutSection.runtime'), value: t('settings.aboutSection.runtimeValue') },
+        { label: t('settings.aboutSection.engine'), value: t('settings.aboutSection.engineValue') },
+        { label: t('settings.aboutSection.mode'), value: t('settings.aboutSection.modeValue') },
+    ];
+
+    const links = [
+        {
+            label: t('settings.aboutSection.website'),
+            value: 'zblade.dev',
+            href: 'https://zblade.dev/',
+        },
+        {
+            label: t('settings.aboutSection.github'),
+            value: 'ZaguanLabs/ZaguanBlade',
+            href: 'https://github.com/ZaguanLabs/ZaguanBlade',
+        },
+        {
+            label: t('settings.aboutSection.support'),
+            value: t('settings.aboutSection.githubIssues'),
+            href: 'https://github.com/ZaguanLabs/ZaguanBlade/issues',
+        },
+    ];
+
     return (
         <div className="space-y-6">
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-5 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--shadow-sm)">
+            {/* App Identity Header */}
+            <div className="flex items-center justify-between gap-4 border-b border-(--border-subtle) pb-5 pr-6">
                 <div className="flex items-center gap-4">
                     <img
                         src={zbladeLogoUrl}
                         alt={t('settings.aboutSection.appName')}
-                        className="w-16 h-16 object-contain"
+                        className="h-14 w-14 shrink-0 object-contain"
                         draggable={false}
                     />
-                    <div>
-                        <div className="text-lg font-semibold text-(--fg-primary)">{t('settings.aboutSection.appName')}</div>
-                        <div className="text-sm text-(--fg-secondary)">{t('settings.aboutSection.appTagline')}</div>
-                        <div className="text-xs text-(--fg-tertiary) mt-1">{t('settings.aboutSection.version', { version })}</div>
+                    <div className="min-w-0">
+                        <h3 className="text-base font-semibold tracking-[-0.01em] text-(--fg-primary)">
+                            {t('settings.aboutSection.appName')}
+                        </h3>
+                        <p className="mt-0.5 text-[13px] text-(--fg-secondary)">
+                            {t('settings.aboutSection.appTagline')}
+                        </p>
+                        <div className="mt-2 flex items-center gap-2">
+                            <span className="rounded-(--radius-control) border border-(--border-default) bg-(--bg-surface) px-2 py-0.5 font-mono text-xs text-(--fg-primary)">
+                                {t('settings.aboutSection.version', { version })}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => void copyVersion()}
+                                className={settingsSubtleButtonClass}
+                            >
+                                {copied ? (
+                                    <Check className="h-3 w-3 text-(--accent-green)" aria-hidden="true" />
+                                ) : (
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                {copied ? t('settings.aboutSection.versionCopied') : t('common.copy')}
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)*0.75)] p-3 bg-(--bg-surface)">
-                    <div className="text-[10px] uppercase tracking-wider text-(--fg-tertiary) mb-1">{t('settings.aboutSection.runtime')}</div>
-                    <div className="text-sm text-(--fg-primary)">{t('settings.aboutSection.runtimeValue')}</div>
-                </div>
-                <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)*0.75)] p-3 bg-(--bg-surface)">
-                    <div className="text-[10px] uppercase tracking-wider text-(--fg-tertiary) mb-1">{t('settings.aboutSection.engine')}</div>
-                    <div className="text-sm text-(--fg-primary)">{t('settings.aboutSection.engineValue')}</div>
-                </div>
-                <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)*0.75)] p-3 bg-(--bg-surface)">
-                    <div className="text-[10px] uppercase tracking-wider text-(--fg-tertiary) mb-1">{t('settings.aboutSection.mode')}</div>
-                    <div className="text-sm text-(--fg-primary)">{t('settings.aboutSection.modeValue')}</div>
-                </div>
-            </div>
+            {/* Architecture Specs */}
+            <SettingsGroup title={t('settings.aboutSection.detailsGroup')}>
+                {specs.map((spec) => (
+                    <div key={spec.label} className="flex items-center justify-between gap-4 px-4 py-2.5 text-[13px]">
+                        <span className="text-(--fg-secondary)">{spec.label}</span>
+                        <span className="font-mono text-xs text-(--fg-primary)">{spec.value}</span>
+                    </div>
+                ))}
+            </SettingsGroup>
 
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 bg-(--bg-surface) space-y-3">
-                <div className="text-sm font-medium text-(--fg-primary)">{t('settings.aboutSection.tidbits')}</div>
-                <ul className="space-y-2 text-sm text-(--fg-secondary)">
-                    <li className="flex items-start gap-2">
-                        <span className="w-1.5 h-1.5 mt-2 rounded-full bg-(--accent-ai)" />
-                        <span>
-                            {t('settings.aboutSection.website')}:{' '}
-                            <a href="https://zblade.dev/" target="_blank" rel="noreferrer" className="text-(--accent-ai) hover:brightness-110">
-                                zblade.dev
-                            </a>
+            {/* Links */}
+            <SettingsGroup title={t('settings.aboutSection.tidbits')}>
+                {links.map((link) => (
+                    <a
+                        key={link.href}
+                        href={link.href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="group flex items-center justify-between gap-4 px-4 py-2.5 text-[13px] transition-colors hover:bg-(--bg-surface)/60"
+                    >
+                        <span className="text-(--fg-secondary) group-hover:text-(--fg-primary)">
+                            {link.label}
                         </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                        <span className="w-1.5 h-1.5 mt-2 rounded-full bg-(--accent-ai)" />
-                        <span>
-                            {t('settings.aboutSection.github')}:{' '}
-                            <a href="https://github.com/ZaguanLabs/ZaguanBlade" target="_blank" rel="noreferrer" className="text-(--accent-ai) hover:brightness-110">
-                                ZaguanLabs/ZaguanBlade
-                            </a>
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-(--accent-ai)">
+                            {link.value}
+                            <ExternalLink className="h-3 w-3 opacity-70 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
                         </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                        <span className="w-1.5 h-1.5 mt-2 rounded-full bg-(--accent-ai)" />
-                        <span>
-                            {t('settings.aboutSection.support')}:{' '}
-                            <a href="https://github.com/ZaguanLabs/ZaguanBlade/issues" target="_blank" rel="noreferrer" className="text-(--accent-ai) hover:brightness-110">
-                                {t('settings.aboutSection.githubIssues')}
-                            </a>
-                        </span>
-                    </li>
-                </ul>
-                <p className="text-xs text-(--fg-tertiary) pt-1 border-t border-(--border-subtle)">
-                    {t('settings.aboutSection.prsWelcome')}
-                </p>
-            </div>
+                    </a>
+                ))}
+            </SettingsGroup>
+
+            <p className="text-xs text-(--fg-tertiary)">
+                {t('settings.aboutSection.prsWelcome')}
+            </p>
         </div>
     );
 };

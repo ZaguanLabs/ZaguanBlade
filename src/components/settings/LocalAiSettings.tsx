@@ -1,10 +1,18 @@
 import React, { useCallback, useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { CheckCircle2, Info } from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, FileCode2, Loader2, RefreshCw } from 'lucide-react';
 import type { ModelInfo } from '../../types/chat';
 import { formatUnknownBackendError } from '../../utils/backendErrors';
 import { SettingsToggle } from './SettingsToggle';
+import {
+    SettingsBadge,
+    SettingsGroup,
+    SettingsRow,
+    SettingsSectionHeader,
+    settingsInputClass,
+    settingsSubtleButtonClass,
+} from './SettingsPrimitives';
 import type { SettingsState } from './types';
 
 interface LocalModelPromptStatus {
@@ -29,12 +37,18 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
     const [ollamaTestMessage, setOllamaTestMessage] = useState<string | null>(null);
     const [isRefreshingOllama, setIsRefreshingOllama] = useState(false);
 
+    const [showOllamaCloudKey, setShowOllamaCloudKey] = useState(false);
+
     const [isTestingOpenAI, setIsTestingOpenAI] = useState(false);
     const [openaiTestResult, setOpenaiTestResult] = useState<'idle' | 'success' | 'error'>('idle');
     const [openaiTestMessage, setOpenaiTestMessage] = useState<string | null>(null);
     const [isRefreshingOpenAI, setIsRefreshingOpenAI] = useState(false);
+
+    const ollamaLabelId = useId();
     const ollamaUrlId = useId();
+    const ollamaCloudLabelId = useId();
     const ollamaCloudApiKeyId = useId();
+    const openaiLabelId = useId();
     const openaiCompatUrlId = useId();
 
     const [modelStatuses, setModelStatuses] = useState<LocalModelPromptStatus[]>([]);
@@ -81,6 +95,7 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
 
     const handleRefreshOllamaModels = async () => {
         setIsRefreshingOllama(true);
+        setOllamaTestMessage(null);
         try {
             await invoke('refresh_local_ollama_models');
             if (onRefreshModels) {
@@ -88,7 +103,8 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
             }
             await loadModelStatuses();
         } catch (e) {
-            console.error('[Settings] Failed to refresh Ollama models:', e);
+            setOllamaTestResult('error');
+            setOllamaTestMessage(formatUnknownBackendError(e));
         } finally {
             setIsRefreshingOllama(false);
         }
@@ -112,6 +128,7 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
 
     const handleRefreshOpenAIModels = async () => {
         setIsRefreshingOpenAI(true);
+        setOpenaiTestMessage(null);
         try {
             await invoke('refresh_local_openai_compat_models');
             if (onRefreshModels) {
@@ -119,224 +136,280 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
             }
             await loadModelStatuses();
         } catch (e) {
-            console.error('[Settings] Failed to refresh OpenAI-compatible models:', e);
+            setOpenaiTestResult('error');
+            setOpenaiTestMessage(formatUnknownBackendError(e));
         } finally {
             setIsRefreshingOpenAI(false);
         }
     };
 
+    const visibleModelCount = modelStatuses.filter((m) => !settings.hiddenModels.includes(m.id)).length;
+
     return (
         <div className="space-y-6">
-            <div>
-                <h3 className="text-base font-semibold text-(--fg-primary) mb-1">{t('settings.localAi.title')}</h3>
-                <p className="text-sm text-(--fg-tertiary) mb-4">
-                    {t('settings.localAi.description')}
-                </p>
-            </div>
+            <SettingsSectionHeader
+                title={t('settings.localAi.title')}
+                description={t('settings.localAi.description')}
+            />
 
-            {/* Ollama Section */}
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 space-y-4 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--shadow-sm)">
-                <div className="flex items-center justify-between">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.ollama.title')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">
-                            {t('settings.ollama.description')}
+            {/* Providers Group with Progressive Disclosure */}
+            <SettingsGroup title={t('settings.localAi.providersGroup')}>
+                {/* Ollama (Local) */}
+                <div>
+                    <SettingsRow
+                        labelId={ollamaLabelId}
+                        label={t('settings.ollama.title')}
+                        description={t('settings.ollama.description')}
+                        control={
+                            <SettingsToggle
+                                checked={settings.ollamaEnabled}
+                                ariaLabelledBy={ollamaLabelId}
+                                onChange={(checked) => onChange({ ollamaEnabled: checked })}
+                            />
+                        }
+                    />
+                    {settings.ollamaEnabled && (
+                        <div className="space-y-2.5 border-t border-(--border-subtle) bg-(--bg-editor)/45 px-4 py-3">
+                            <div className="space-y-1">
+                                <label htmlFor={ollamaUrlId} className="block text-xs font-medium text-(--fg-secondary)">
+                                    {t('settings.serverUrl')}
+                                </label>
+                                <input
+                                    id={ollamaUrlId}
+                                    type="text"
+                                    spellCheck={false}
+                                    value={settings.ollamaUrl}
+                                    onChange={(e) => onChange({ ollamaUrl: e.target.value })}
+                                    placeholder={t('settings.ollama.urlPlaceholder')}
+                                    className={`${settingsInputClass} font-mono`}
+                                />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleTestOllamaConnection}
+                                    disabled={isTestingOllama}
+                                    className={settingsSubtleButtonClass}
+                                >
+                                    {isTestingOllama && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                                    {isTestingOllama ? t('settings.testing') : t('settings.testConnection')}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleRefreshOllamaModels}
+                                    disabled={isRefreshingOllama}
+                                    className={settingsSubtleButtonClass}
+                                >
+                                    <RefreshCw className={`h-3 w-3 ${isRefreshingOllama ? 'animate-spin' : ''}`} aria-hidden="true" />
+                                    {isRefreshingOllama ? t('settings.refreshing') : t('settings.refreshModels')}
+                                </button>
+                                {ollamaTestMessage && (
+                                    <span
+                                        role="status"
+                                        className={`text-xs ${
+                                            ollamaTestResult === 'success'
+                                                ? 'text-(--accent-green)'
+                                                : 'text-(--state-danger)'
+                                        }`}
+                                    >
+                                        {ollamaTestMessage}
+                                    </span>
+                                )}
+                            </div>
                         </div>
-                    </div>
-                    <SettingsToggle
-                        checked={settings.ollamaEnabled}
-                        onChange={(checked) => onChange({ ollamaEnabled: checked })}
-                    />
-                </div>
-
-                <div className="space-y-2">
-                    <label htmlFor={ollamaUrlId} className="text-xs text-(--fg-secondary) block">{t('settings.serverUrl')}</label>
-                    <input
-                        id={ollamaUrlId}
-                        type="text"
-                        value={settings.ollamaUrl}
-                        onChange={(e) => onChange({ ollamaUrl: e.target.value })}
-                        placeholder={t('settings.ollama.urlPlaceholder')}
-                        disabled={!settings.ollamaEnabled}
-                        className="w-full rounded-[calc(var(--panel-radius)*0.65)] bg-(--bg-surface) border border-(--border-default) py-2 px-3 text-sm text-(--fg-primary) focus:outline-none focus:border-(--accent-ai) placeholder-(--fg-tertiary) disabled:opacity-60"
-                    />
-                </div>
-
-                <div className="flex items-center gap-3">
-                    <button
-                        type="button"
-                        onClick={handleTestOllamaConnection}
-                        disabled={!settings.ollamaEnabled || isTestingOllama}
-                        className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-1.5 text-xs font-medium border border-(--border-default) text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        {isTestingOllama ? t('settings.testing') : t('settings.testConnection')}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={handleRefreshOllamaModels}
-                        disabled={!settings.ollamaEnabled || isRefreshingOllama}
-                        className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-1.5 text-xs font-medium border border-(--border-default) text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        {isRefreshingOllama ? t('settings.refreshing') : t('settings.refreshModels')}
-                    </button>
-                    {ollamaTestMessage && (
-                        <span
-                            className={`text-xs ${ollamaTestResult === 'success'
-                                ? 'text-(--accent-mention)'
-                                : 'text-(--state-danger)'
-                                }`}
-                        >
-                            {ollamaTestMessage}
-                        </span>
                     )}
                 </div>
-            </div>
 
-            {/* Ollama Cloud Section */}
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 space-y-4 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--shadow-sm)">
-                <div className="flex items-center justify-between">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.ollamaCloud.title')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">
-                            {t('settings.ollamaCloud.description')}
+                {/* Ollama Cloud */}
+                <div>
+                    <SettingsRow
+                        labelId={ollamaCloudLabelId}
+                        label={t('settings.ollamaCloud.title')}
+                        description={t('settings.ollamaCloud.description')}
+                        control={
+                            <SettingsToggle
+                                checked={settings.ollamaCloudEnabled}
+                                ariaLabelledBy={ollamaCloudLabelId}
+                                onChange={(checked) => onChange({ ollamaCloudEnabled: checked })}
+                            />
+                        }
+                    />
+                    {settings.ollamaCloudEnabled && (
+                        <div className="space-y-1.5 border-t border-(--border-subtle) bg-(--bg-editor)/45 px-4 py-3">
+                            <label htmlFor={ollamaCloudApiKeyId} className="block text-xs font-medium text-(--fg-secondary)">
+                                {t('settings.apiKey')}
+                            </label>
+                            <div className="relative">
+                                <input
+                                    id={ollamaCloudApiKeyId}
+                                    type={showOllamaCloudKey ? 'text' : 'password'}
+                                    spellCheck={false}
+                                    autoComplete="off"
+                                    value={settings.ollamaCloudApiKey}
+                                    onChange={(e) => onChange({ ollamaCloudApiKey: e.target.value })}
+                                    placeholder={t('settings.apiKeyPlaceholder')}
+                                    className={`${settingsInputClass} pr-9 font-mono`}
+                                />
+                                <button
+                                    type="button"
+                                    aria-label={showOllamaCloudKey ? t('settings.account.hideApiKey') : t('settings.account.showApiKey')}
+                                    aria-pressed={showOllamaCloudKey}
+                                    onClick={() => setShowOllamaCloudKey((v) => !v)}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-(--radius-control) p-1 text-(--fg-tertiary) transition-colors hover:text-(--fg-primary) cursor-pointer"
+                                >
+                                    {showOllamaCloudKey ? (
+                                        <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                </button>
+                            </div>
+                            <p className="text-xs text-(--fg-tertiary)">
+                                {t('settings.ollamaCloud.apiKeyHelp')}
+                            </p>
                         </div>
-                    </div>
-                    <SettingsToggle
-                        checked={settings.ollamaCloudEnabled}
-                        onChange={(checked) => onChange({ ollamaCloudEnabled: checked })}
-                    />
-                </div>
-
-                <div className="space-y-2">
-                    <label htmlFor={ollamaCloudApiKeyId} className="text-xs text-(--fg-secondary) block">{t('settings.apiKey')}</label>
-                    <input
-                        id={ollamaCloudApiKeyId}
-                        type="password"
-                        value={settings.ollamaCloudApiKey}
-                        onChange={(e) => onChange({ ollamaCloudApiKey: e.target.value })}
-                        placeholder={t('settings.apiKeyPlaceholder')}
-                        disabled={!settings.ollamaCloudEnabled}
-                        className="w-full rounded-[calc(var(--panel-radius)*0.65)] bg-(--bg-surface) border border-(--border-default) py-2 px-3 text-sm text-(--fg-primary) focus:outline-none focus:border-(--accent-ai) placeholder-(--fg-tertiary) disabled:opacity-60"
-                    />
-                    <p className="text-xs text-(--fg-tertiary) mt-1">
-                        {t('settings.ollamaCloud.apiKeyHelp')}
-                    </p>
-                </div>
-            </div>
-
-            {/* OpenAI-compatible Section */}
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 space-y-4 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--shadow-sm)">
-                <div className="flex items-center justify-between">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.openaiCompat.title')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">
-                            {t('settings.openaiCompat.description')}
-                        </div>
-                    </div>
-                    <SettingsToggle
-                        checked={settings.openaiCompatEnabled}
-                        onChange={(checked) => onChange({ openaiCompatEnabled: checked })}
-                    />
-                </div>
-
-                <div className="space-y-2">
-                    <label htmlFor={openaiCompatUrlId} className="text-xs text-(--fg-secondary) block">{t('settings.serverUrl')}</label>
-                    <input
-                        id={openaiCompatUrlId}
-                        type="text"
-                        value={settings.openaiCompatUrl}
-                        onChange={(e) => onChange({ openaiCompatUrl: e.target.value })}
-                        placeholder={t('settings.openaiCompat.urlPlaceholder')}
-                        disabled={!settings.openaiCompatEnabled}
-                        className="w-full rounded-[calc(var(--panel-radius)*0.65)] bg-(--bg-surface) border border-(--border-default) py-2 px-3 text-sm text-(--fg-primary) focus:outline-none focus:border-(--accent-ai) placeholder-(--fg-tertiary) disabled:opacity-60"
-                    />
-                    <p className="text-xs text-(--fg-tertiary) mt-1">
-                        {t('settings.openaiCompat.apiKeyHelp')}
-                    </p>
-                </div>
-
-                <div className="flex items-center gap-3">
-                    <button
-                        type="button"
-                        onClick={handleTestOpenAIConnection}
-                        disabled={!settings.openaiCompatEnabled || isTestingOpenAI}
-                        className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-1.5 text-xs font-medium border border-(--border-default) text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        {isTestingOpenAI ? t('settings.testing') : t('settings.testConnection')}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={handleRefreshOpenAIModels}
-                        disabled={!settings.openaiCompatEnabled || isRefreshingOpenAI}
-                        className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-1.5 text-xs font-medium border border-(--border-default) text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                        {isRefreshingOpenAI ? t('settings.refreshing') : t('settings.refreshModels')}
-                    </button>
-                    {openaiTestMessage && (
-                        <span
-                            className={`text-xs ${openaiTestResult === 'success'
-                                ? 'text-(--accent-mention)'
-                                : 'text-(--state-danger)'
-                                }`}
-                        >
-                            {openaiTestMessage}
-                        </span>
                     )}
                 </div>
-            </div>
 
-            {/* Models to display in the model selector */}
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 space-y-3 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--shadow-sm)">
-                <div className="flex items-center justify-between gap-3">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.localAiModels.title')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">{t('settings.localAiModels.description')}</div>
+                {/* OpenAI-compatible Server */}
+                <div>
+                    <SettingsRow
+                        labelId={openaiLabelId}
+                        label={t('settings.openaiCompat.title')}
+                        description={t('settings.openaiCompat.description')}
+                        control={
+                            <SettingsToggle
+                                checked={settings.openaiCompatEnabled}
+                                ariaLabelledBy={openaiLabelId}
+                                onChange={(checked) => onChange({ openaiCompatEnabled: checked })}
+                            />
+                        }
+                    />
+                    {settings.openaiCompatEnabled && (
+                        <div className="space-y-2.5 border-t border-(--border-subtle) bg-(--bg-editor)/45 px-4 py-3">
+                            <div className="space-y-1">
+                                <label htmlFor={openaiCompatUrlId} className="block text-xs font-medium text-(--fg-secondary)">
+                                    {t('settings.serverUrl')}
+                                </label>
+                                <input
+                                    id={openaiCompatUrlId}
+                                    type="text"
+                                    spellCheck={false}
+                                    value={settings.openaiCompatUrl}
+                                    onChange={(e) => onChange({ openaiCompatUrl: e.target.value })}
+                                    placeholder={t('settings.openaiCompat.urlPlaceholder')}
+                                    className={`${settingsInputClass} font-mono`}
+                                />
+                                <p className="text-xs text-(--fg-tertiary)">
+                                    {t('settings.openaiCompat.apiKeyHelp')}
+                                </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleTestOpenAIConnection}
+                                    disabled={isTestingOpenAI}
+                                    className={settingsSubtleButtonClass}
+                                >
+                                    {isTestingOpenAI && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                                    {isTestingOpenAI ? t('settings.testing') : t('settings.testConnection')}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleRefreshOpenAIModels}
+                                    disabled={isRefreshingOpenAI}
+                                    className={settingsSubtleButtonClass}
+                                >
+                                    <RefreshCw className={`h-3 w-3 ${isRefreshingOpenAI ? 'animate-spin' : ''}`} aria-hidden="true" />
+                                    {isRefreshingOpenAI ? t('settings.refreshing') : t('settings.refreshModels')}
+                                </button>
+                                {openaiTestMessage && (
+                                    <span
+                                        role="status"
+                                        className={`text-xs ${
+                                            openaiTestResult === 'success'
+                                                ? 'text-(--accent-green)'
+                                                : 'text-(--state-danger)'
+                                        }`}
+                                    >
+                                        {openaiTestMessage}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </SettingsGroup>
+
+            {/* Discovered Models Visibility */}
+            <SettingsGroup
+                title={t('settings.localAiModels.title')}
+                action={
+                    <div className="flex items-center gap-2">
+                        {modelStatuses.length > 0 && (
+                            <span className="font-mono text-[11px] tabular-nums text-(--fg-tertiary)">
+                                {visibleModelCount}/{modelStatuses.length}
+                            </span>
+                        )}
+                        <button
+                            type="button"
+                            onClick={loadModelStatuses}
+                            disabled={isLoadingModels}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-(--fg-secondary) transition-colors hover:text-(--fg-primary) disabled:opacity-50 cursor-pointer"
+                        >
+                            <RefreshCw className={`h-3 w-3 ${isLoadingModels ? 'animate-spin' : ''}`} aria-hidden="true" />
+                            {isLoadingModels ? t('settings.refreshing') : t('settings.localAiModels.refresh')}
+                        </button>
                     </div>
-                    <button
-                        type="button"
-                        onClick={loadModelStatuses}
-                        disabled={isLoadingModels}
-                        className="rounded-[calc(var(--panel-radius)*0.55)] px-3 py-1.5 text-xs font-medium border border-(--border-default) text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
-                    >
-                        {isLoadingModels ? t('settings.refreshing') : t('settings.localAiModels.refresh')}
-                    </button>
+                }
+            >
+                <div className="px-4 py-2.5 text-xs text-(--fg-tertiary)">
+                    {t('settings.localAiModels.description')}
                 </div>
 
                 {modelStatuses.length === 0 ? (
-                    <p className="text-xs text-(--fg-tertiary)">
+                    <div className="px-4 py-4 text-xs text-(--fg-tertiary)">
                         {isLoadingModels ? t('settings.localAiModels.loading') : t('settings.localAiModels.empty')}
-                    </p>
+                    </div>
                 ) : (
-                    <ul className="rounded-[calc(var(--panel-radius)*0.65)] border border-(--border-default) overflow-hidden divide-y divide-(--border-default)">
+                    <ul className="divide-y divide-(--border-subtle)">
                         {modelStatuses.map((model) => {
                             const isVisible = !settings.hiddenModels.includes(model.id);
                             const checkboxId = `model-visible-${model.id}`;
                             return (
-                                <li key={model.id} className="flex items-center gap-3 px-3 py-2 bg-(--bg-surface)">
+                                <li
+                                    key={model.id}
+                                    className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-(--bg-surface)/50"
+                                >
                                     <input
                                         type="checkbox"
                                         id={checkboxId}
                                         checked={isVisible}
                                         onChange={(e) => toggleModelVisibility(model.id, e.target.checked)}
-                                        className="h-4 w-4 shrink-0 accent-(--accent-ai) cursor-pointer"
+                                        className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-(--accent-ai)"
                                     />
-                                    <label htmlFor={checkboxId} className="flex-1 min-w-0 cursor-pointer">
-                                        <span className="block truncate text-sm text-(--fg-primary)">{model.name}</span>
+                                    <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer">
+                                        <span className="block truncate text-[13px] text-(--fg-primary)">{model.name}</span>
                                     </label>
                                     {model.has_local_prompt ? (
-                                        <span
-                                            className="inline-flex items-center gap-1 text-xs text-(--accent-mention) shrink-0 max-w-[45%]"
-                                            title={t('settings.localAiModels.customPromptTooltip', { file: model.prompt_file ?? '' })}
+                                        <SettingsBadge
+                                            tone="success"
+                                            className="max-w-[45%] shrink-0"
                                         >
-                                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                                            <span className="truncate">{model.prompt_file}</span>
-                                        </span>
+                                            <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            <span
+                                                className="truncate font-mono"
+                                                title={t('settings.localAiModels.customPromptTooltip', { file: model.prompt_file ?? '' })}
+                                            >
+                                                {model.prompt_file}
+                                            </span>
+                                        </SettingsBadge>
                                     ) : (
                                         <span
-                                            className="inline-flex items-center gap-1 text-xs text-(--fg-tertiary) shrink-0"
+                                            className="inline-flex shrink-0 items-center gap-1 text-[11px] text-(--fg-tertiary)"
                                             title={t('settings.localAiModels.builtinPromptTooltip')}
                                         >
-                                            <Info className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                            <FileCode2 className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
                                             {t('settings.localAiModels.builtinPrompt')}
                                         </span>
                                     )}
@@ -345,7 +418,7 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
                         })}
                     </ul>
                 )}
-            </div>
+            </SettingsGroup>
         </div>
     );
 };

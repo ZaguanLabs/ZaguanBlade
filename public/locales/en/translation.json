@@ -477,6 +477,7 @@
     "refreshModels": "Refresh Models",
     "refreshing": "Refreshing...",
     "saveChanges": "Save Changes",
+    "revertChanges": "Revert",
     "unsavedChangesNotice": "You have unsaved changes",
     "allChangesSaved": "All changes saved",
     "discardChanges": {
@@ -496,6 +497,11 @@
       "remote": "Remote",
       "integrations": "MCP / ACP"
     },
+    "navigationGroups": {
+      "general": "General",
+      "aiAndTools": "AI & Tools",
+      "workspace": "Workspace"
+    },
     "configurationSection": {
       "title": "Configuration",
       "description": "Configure global experience settings for the app.",
@@ -511,9 +517,14 @@
       "editorFontSize": "Editor",
       "chatFontSize": "Chat",
       "textSizeScopeHelp": "Ctrl+mouse wheel over the editor or chat adjusts and saves these values.",
+      "displayGroup": "Display & Language",
+      "resetFontSizes": "Reset",
+      "automationGroup": "Automation",
+      "yoloActiveBadge": "Active",
       "yoloModeTitle": "YOLO mode",
       "yoloModeDescription": "Automatically approve run_command requests and MCP tool calls in this project without interrupting the conversation.",
       "yoloModeScopeHelp": "Only run_command and MCP tool approvals are bypassed. The model is not told that this is enabled.",
+      "yoloModeWorkspaceRequired": "Open a workspace folder to configure YOLO mode for that project.",
       "themes": {
         "zaguan-dark": {
           "label": "Zaguán Dark",
@@ -559,7 +570,8 @@
     },
     "localAi": {
       "title": "Local AI",
-      "description": "Configure local AI providers running on your machine or network."
+      "description": "Configure local AI providers running on your machine or network.",
+      "providersGroup": "Providers"
     },
     "localAiModels": {
       "title": "Models",
@@ -574,6 +586,8 @@
     "storage": {
       "title": "Storage Mode",
       "description": "Choose where your conversation history is stored.",
+      "modeGroup": "Storage Mode",
+      "cacheAndSyncGroup": "Sync & Cache",
       "local": "Local Storage",
       "localSubtitle": "Maximum privacy",
       "localBullet1": "Code stays on your machine",
@@ -595,6 +609,8 @@
     "context": {
       "title": "Context Settings",
       "description": "Configure how context is assembled and compressed.",
+      "budgetGroup": "Budget & Compression",
+      "workspaceBehaviorGroup": "Workspace Files & Warmup",
       "maxContextTokens": "Max Context Tokens: {{count}}",
       "tokenHelp": "Higher values provide more context but increase latency and cost.",
       "enableCompression": "Enable Compression",
@@ -617,6 +633,8 @@
       "appName": "Zaguán Blade",
       "appTagline": "Built for developers who want context discipline, evidence and control.",
       "version": "Version {{version}}",
+      "versionCopied": "Copied",
+      "detailsGroup": "Application",
       "runtime": "Runtime",
       "runtimeValue": "Tauri Desktop",
       "engine": "Engine",
@@ -637,10 +655,10 @@
       "zaguanPro": "Zaguán Blade Pro",
       "subscriptionActive": "Your subscription is active. AI features are enabled.",
       "subscriptionNeeded": "You need an active subscription to use AI features.",
-      "manageSubscription": "Manage Subscription →",
-      "manageDevices": "Manage Devices →",
-      "usageCredits": "Usage & Credits →",
-      "getSubscription": "Get Subscription →",
+      "manageSubscription": "Manage Subscription",
+      "manageDevices": "Manage Devices",
+      "usageCredits": "Usage & Credits",
+      "getSubscription": "Get Subscription",
       "signOut": "Sign out",
       "signingOut": "Signing out...",
       "connectedAs": "Connected as {{account}}.",
@@ -651,6 +669,7 @@
       "reconnectSso": "Reconnect",
       "cancelSso": "Cancel",
       "userCode": "Code",
+      "codeCopied": "Copied",
       "openVerification": "Open verification page",
       "manualApiKey": "Manual API key",
       "manualApiKeyHint": "Use this only for an existing key or local development.",
@@ -691,6 +710,7 @@
     "remote": {
       "title": "Remote Control",
       "description": "Pair Zaguán Blade with Telegram to run commands remotely and approve AI actions from your phone.",
+      "setupGroup": "Telegram Bot",
       "createBotTitle": "Create a Telegram Bot",
       "createBotDescription": "To use remote control, you need to provide your own Telegram bot token. This keeps your connection entirely private and local.",
       "howToGetToken": "How to get a Bot Token:",

@@ -1,7 +1,12 @@
 import React, { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, HardDrive, Info, Server } from 'lucide-react';
+import { Check, HardDrive, Info, Server } from 'lucide-react';
 import { SettingsToggle } from './SettingsToggle';
+import {
+    SettingsGroup,
+    SettingsRow,
+    SettingsSectionHeader,
+} from './SettingsPrimitives';
 import type { SettingsState } from './types';
 
 interface StorageSettingsProps {
@@ -12,157 +17,164 @@ interface StorageSettingsProps {
 export const StorageSettings: React.FC<StorageSettingsProps> = ({ settings, onChange }) => {
     const { t } = useTranslation();
     const cacheSizeInputId = useId();
+    const syncLabelId = useId();
+    const cacheLabelId = useId();
+
+    const modeOptions = [
+        {
+            id: 'local' as const,
+            title: t('settings.storage.local'),
+            subtitle: t('settings.storage.localSubtitle'),
+            icon: HardDrive,
+            bullets: [
+                t('settings.storage.localBullet1'),
+                t('settings.storage.localBullet2'),
+                t('settings.storage.localBullet3'),
+            ],
+        },
+        {
+            id: 'server' as const,
+            title: t('settings.storage.server'),
+            subtitle: t('settings.storage.serverSubtitle'),
+            icon: Server,
+            bullets: [
+                t('settings.storage.serverBullet1'),
+                t('settings.storage.serverBullet2'),
+                t('settings.storage.serverBullet3'),
+            ],
+        },
+    ];
 
     return (
         <div className="space-y-6">
-            <div>
-                <h3 className="text-base font-semibold text-(--fg-primary) mb-1">{t('settings.storage.title')}</h3>
-                <p className="text-sm text-(--fg-tertiary) mb-4">
-                    {t('settings.storage.description')}
-                </p>
+            <SettingsSectionHeader
+                title={t('settings.storage.title')}
+                description={t('settings.storage.description')}
+            />
 
-                <div className="grid grid-cols-2 gap-4">
-                    {/* Local Storage Option */}
-                    <button
-                        type="button"
-                        onClick={() => onChange({ mode: 'local' })}
-                        aria-pressed={settings.mode === 'local'}
-                        className={`relative rounded-[calc(var(--panel-radius)+2px)] p-4 border text-left transition-all ${settings.mode === 'local'
-                            ? 'border-(--border-focus) bg-[color-mix(in_srgb,var(--bg-active)_78%,transparent)] shadow-(--shadow-sm)'
-                            : 'border-(--border-default) hover:border-(--border-focus) bg-[color-mix(in_srgb,var(--bg-panel)_86%,var(--bg-editor))]'
-                            }`}
-                    >
-                        <div className="flex items-center gap-3 mb-3">
-                            <div className={`rounded-[calc(var(--panel-radius)*0.55)] p-2 ${settings.mode === 'local' ? 'bg-[color-mix(in_srgb,var(--accent-ai)_22%,transparent)]' : 'bg-(--bg-surface)'}`}>
-                                <HardDrive className={`w-5 h-5 ${settings.mode === 'local' ? 'text-(--accent-ai)' : 'text-(--fg-secondary)'}`} aria-hidden="true" />
-                            </div>
-                            <div>
-                                <div className="font-medium text-(--fg-primary)">{t('settings.storage.local')}</div>
-                                <div className="text-xs text-(--fg-tertiary)">{t('settings.storage.localSubtitle')}</div>
-                            </div>
-                        </div>
-                        <ul className="text-xs text-(--fg-secondary) space-y-1">
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.localBullet1')}
-                            </li>
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.localBullet2')}
-                            </li>
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.localBullet3')}
-                            </li>
-                        </ul>
-                        {settings.mode === 'local' && (
-                            <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-(--accent-ai)" aria-hidden="true" />
-                        )}
-                    </button>
+            {/* Mode Selection */}
+            <SettingsGroup title={t('settings.storage.modeGroup')}>
+                <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
+                    {modeOptions.map((option) => {
+                        const isSelected = settings.mode === option.id;
+                        const Icon = option.icon;
+                        return (
+                            <button
+                                key={option.id}
+                                type="button"
+                                onClick={() => onChange({ mode: option.id })}
+                                aria-pressed={isSelected}
+                                className={`flex flex-col rounded-(--radius-popover) border p-3.5 text-left transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-(--border-focus) cursor-pointer ${
+                                    isSelected
+                                        ? 'border-(--accent-ai) bg-[color-mix(in_srgb,var(--accent-ai)_10%,var(--bg-surface))] ring-1 ring-(--accent-ai)/30'
+                                        : 'border-(--border-default) bg-(--bg-surface)/50 hover:border-(--fg-tertiary)/60 hover:bg-(--bg-surface)'
+                                }`}
+                            >
+                                <div className="flex items-start justify-between gap-2">
+                                    <div className="flex items-center gap-2.5">
+                                        <span
+                                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-(--radius-control) ${
+                                                isSelected
+                                                    ? 'bg-[color-mix(in_srgb,var(--accent-ai)_20%,transparent)] text-(--accent-ai)'
+                                                    : 'bg-(--bg-panel) text-(--fg-secondary)'
+                                            }`}
+                                        >
+                                            <Icon className="h-4 w-4" aria-hidden="true" />
+                                        </span>
+                                        <div>
+                                            <div className="text-[13px] font-semibold text-(--fg-primary)">{option.title}</div>
+                                            <div className="text-[11px] text-(--fg-tertiary)">{option.subtitle}</div>
+                                        </div>
+                                    </div>
+                                    {isSelected && (
+                                        <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-(--accent-ai) text-(--fg-on-accent)">
+                                            <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
+                                        </span>
+                                    )}
+                                </div>
 
-                    {/* Server Storage Option */}
-                    <button
-                        type="button"
-                        onClick={() => onChange({ mode: 'server' })}
-                        aria-pressed={settings.mode === 'server'}
-                        className={`relative rounded-[calc(var(--panel-radius)+2px)] p-4 border text-left transition-all ${settings.mode === 'server'
-                            ? 'border-(--border-focus) bg-[color-mix(in_srgb,var(--bg-active)_78%,transparent)] shadow-(--shadow-sm)'
-                            : 'border-(--border-default) hover:border-(--border-focus) bg-[color-mix(in_srgb,var(--bg-panel)_86%,var(--bg-editor))]'
-                            }`}
-                    >
-                        <div className="flex items-center gap-3 mb-3">
-                            <div className={`rounded-[calc(var(--panel-radius)*0.55)] p-2 ${settings.mode === 'server' ? 'bg-[color-mix(in_srgb,var(--accent-ai)_22%,transparent)]' : 'bg-(--bg-surface)'}`}>
-                                <Server className={`w-5 h-5 ${settings.mode === 'server' ? 'text-(--accent-ai)' : 'text-(--fg-secondary)'}`} aria-hidden="true" />
-                            </div>
-                            <div>
-                                <div className="font-medium text-(--fg-primary)">{t('settings.storage.server')}</div>
-                                <div className="text-xs text-(--fg-tertiary)">{t('settings.storage.serverSubtitle')}</div>
-                            </div>
-                        </div>
-                        <ul className="text-xs text-(--fg-secondary) space-y-1">
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.serverBullet1')}
-                            </li>
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.serverBullet2')}
-                            </li>
-                            <li className="flex items-center gap-1.5">
-                                <ChevronRight className="w-3 h-3 text-(--accent-ai)" aria-hidden="true" />
-                                {t('settings.storage.serverBullet3')}
-                            </li>
-                        </ul>
-                        {settings.mode === 'server' && (
-                            <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-(--accent-ai)" aria-hidden="true" />
-                        )}
-                    </button>
+                                <ul className="mt-3 space-y-1 border-t border-(--border-subtle) pt-2.5 text-xs text-(--fg-secondary)">
+                                    {option.bullets.map((bullet, idx) => (
+                                        <li key={idx} className="flex items-start gap-2">
+                                            <Check className="mt-0.5 h-3 w-3 shrink-0 text-(--accent-ai)" aria-hidden="true" />
+                                            <span>{bullet}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </button>
+                        );
+                    })}
                 </div>
 
-                {/* Info box */}
-                <div className="mt-4 p-3 bg-(--bg-surface) border border-(--border-default) rounded-[calc(var(--panel-radius)*0.75)] flex gap-3">
-                    <Info className="w-4 h-4 text-(--fg-tertiary) shrink-0 mt-0.5" aria-hidden="true" />
-                    <p className="text-xs text-(--fg-tertiary)">
+                <div className="flex items-start gap-2.5 bg-(--bg-editor)/45 px-4 py-2.5 text-xs text-(--fg-tertiary)">
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-(--fg-tertiary)" aria-hidden="true" />
+                    <p className="leading-relaxed">
                         {settings.mode === 'local'
                             ? t('settings.storage.localInfo')
                             : t('settings.storage.serverInfo')}
                     </p>
                 </div>
-            </div>
+            </SettingsGroup>
 
-            {/* Sync Metadata Toggle (only for local mode) */}
-            {settings.mode === 'local' && (
-                <div className="flex items-center justify-between py-3 border-t border-(--border-subtle)">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.storage.syncMetadata')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">
-                            {t('settings.storage.syncMetadataDescription')}
-                        </div>
-                    </div>
-                    <SettingsToggle
-                        checked={settings.syncMetadata}
-                        onChange={(checked) => onChange({ syncMetadata: checked })}
+            {/* Sync & Cache */}
+            <SettingsGroup title={t('settings.storage.cacheAndSyncGroup')}>
+                {settings.mode === 'local' && (
+                    <SettingsRow
+                        labelId={syncLabelId}
+                        label={t('settings.storage.syncMetadata')}
+                        description={t('settings.storage.syncMetadataDescription')}
+                        control={
+                            <SettingsToggle
+                                checked={settings.syncMetadata}
+                                ariaLabelledBy={syncLabelId}
+                                onChange={(checked) => onChange({ syncMetadata: checked })}
+                            />
+                        }
                     />
-                </div>
-            )}
-
-            {/* Cache Settings */}
-            <div className="border-t border-(--border-subtle) pt-4">
-                <div className="flex items-center justify-between mb-3">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.storage.enableCache')}</div>
-                        <div className="text-xs text-(--fg-tertiary)">
-                            {t('settings.storage.cacheDescription')}
-                        </div>
-                    </div>
-                    <SettingsToggle
-                        checked={settings.cache.enabled}
-                        onChange={(checked) => onChange({ cache: { ...settings.cache, enabled: checked } })}
-                    />
-                </div>
-
-                {settings.cache.enabled && (
-                    <div className="mt-3">
-                        <label htmlFor={cacheSizeInputId} className="text-xs text-(--fg-secondary) mb-1 block">
-                            {t('settings.storage.maxCacheSize', { size: settings.cache.maxSizeMb })}
-                        </label>
-                        <input
-                            id={cacheSizeInputId}
-                            type="range"
-                            min="10"
-                            max="500"
-                            step="10"
-                            value={settings.cache.maxSizeMb}
-                            onChange={(e) => onChange({ cache: { ...settings.cache, maxSizeMb: parseInt(e.target.value) } })}
-                            className="w-full h-1.5 bg-(--bg-app) rounded-full appearance-none cursor-pointer accent-(--accent-ai)"
-                        />
-                        <div className="flex justify-between text-[10px] text-(--fg-tertiary) mt-1">
-                            <span>10 MB</span>
-                            <span>500 MB</span>
-                        </div>
-                    </div>
                 )}
-            </div>
+
+                <div>
+                    <SettingsRow
+                        labelId={cacheLabelId}
+                        label={t('settings.storage.enableCache')}
+                        description={t('settings.storage.cacheDescription')}
+                        control={
+                            <SettingsToggle
+                                checked={settings.cache.enabled}
+                                ariaLabelledBy={cacheLabelId}
+                                onChange={(checked) => onChange({ cache: { ...settings.cache, enabled: checked } })}
+                            />
+                        }
+                    />
+
+                    {settings.cache.enabled && (
+                        <div className="space-y-2 border-t border-(--border-subtle) bg-(--bg-editor)/45 px-4 py-3">
+                            <div className="flex items-center justify-between gap-3">
+                                <label htmlFor={cacheSizeInputId} className="text-xs font-medium text-(--fg-secondary)">
+                                    {t('settings.storage.maxCacheSize', { size: settings.cache.maxSizeMb })}
+                                </label>
+                                <span className="font-mono text-xs tabular-nums text-(--fg-primary)">
+                                    {settings.cache.maxSizeMb} MB
+                                </span>
+                            </div>
+                            <input
+                                id={cacheSizeInputId}
+                                type="range"
+                                min="10"
+                                max="500"
+                                step="10"
+                                value={settings.cache.maxSizeMb}
+                                onChange={(e) => onChange({ cache: { ...settings.cache, maxSizeMb: parseInt(e.target.value, 10) } })}
+                                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-(--bg-surface) accent-(--accent-ai)"
+                            />
+                            <div className="flex justify-between font-mono text-[10px] tabular-nums text-(--fg-tertiary)">
+                                <span>10 MB</span>
+                                <span>500 MB</span>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </SettingsGroup>
         </div>
     );
 };

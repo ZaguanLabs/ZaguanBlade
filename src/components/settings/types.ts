@@ -47,6 +47,7 @@ export interface SettingsState extends ProjectPreferences {
         openaiCompatUrl: string;
         hiddenModels: string[];
     };
+    telegramBotToken?: string;
 }
 
 export function normalizeOpenAiCompatUrl(url: string): string {
@@ -106,7 +107,7 @@ export const defaultSettings: SettingsState = {
     warmupContextPrefetch: true, // Default: enabled (opt-out)
 };
 
-export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsState, 'account' | 'configuration'> {
+export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsState, 'account' | 'configuration' | 'telegramBotToken'> {
     return {
         configuration: {
             theme: normalizeThemeId(backend.theme),
@@ -121,6 +122,7 @@ export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsS
             email: backend.user_email,
             tier: backend.tier,
         },
+        ...(backend.telegram_bot_token !== undefined ? { telegramBotToken: backend.telegram_bot_token } : {}),
     };
 }
 
@@ -149,6 +151,7 @@ export function frontendRemoteToBackend(frontend: SettingsState): RemoteAiConfig
         language: normalizeAppLanguage(frontend.configuration.language),
         editor_font_size: frontend.configuration.editorFontSize,
         chat_font_size: frontend.configuration.chatFontSize,
+        ...(frontend.telegramBotToken !== undefined ? { telegram_bot_token: frontend.telegramBotToken } : {}),
     };
 }
 

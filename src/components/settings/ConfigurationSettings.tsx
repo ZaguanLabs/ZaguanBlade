@@ -1,8 +1,8 @@
 import React, { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, Minus, Plus, RotateCcw, ShieldAlert } from 'lucide-react';
 import { supportedAppLanguages, languageI18nKey, type AppLanguage } from '../../i18n';
-import { availableThemes, normalizeThemeId } from '../../themes';
+import { availableThemes, normalizeThemeId, type AppTheme } from '../../themes';
 import {
     DEFAULT_CHAT_FONT_SIZE,
     DEFAULT_EDITOR_FONT_SIZE,
@@ -10,11 +10,19 @@ import {
     MIN_CONTENT_FONT_SIZE,
 } from '../../contexts/DisplaySettingsContext';
 import { SettingsToggle } from './SettingsToggle';
+import {
+    SettingsBadge,
+    SettingsGroup,
+    SettingsRow,
+    SettingsSectionHeader,
+    settingsSelectClass,
+} from './SettingsPrimitives';
 import type { SettingsState } from './types';
 
 interface ConfigurationSettingsProps {
     settings: SettingsState['configuration'];
     autoApproveRunCommands: boolean;
+    workspacePath?: string | null;
     onChange: (settings: Partial<SettingsState['configuration']>) => void;
     onAutoApproveRunCommandsChange: (value: boolean) => void;
 }
@@ -30,42 +38,132 @@ function clampContentFontSize(value: number, fallback: number) {
     return Math.max(MIN_CONTENT_FONT_SIZE, Math.min(MAX_CONTENT_FONT_SIZE, Math.round(value)));
 }
 
-const ThemeGrid: React.FC<{
-    value: string;
-    onChange: (themeId: string) => void;
-}> = ({ value, onChange }) => {
-    const { t } = useTranslation();
-    const selected = normalizeThemeId(value);
+const ThemePreviewTile: React.FC<{
+    theme: AppTheme;
+    label: string;
+    isSelected: boolean;
+    onSelect: () => void;
+}> = ({ theme, label, isSelected, onSelect }) => {
+    const bgApp = theme.tokens['--bg-app'];
+    const bgPanel = theme.tokens['--bg-panel'];
+    const bgEditor = theme.tokens['--bg-editor'];
+    const bgSurface = theme.tokens['--bg-surface'];
+    const fgSecondary = theme.tokens['--fg-secondary'];
+    const borderDefault = theme.tokens['--border-default'];
+    const accent = theme.tokens['--accent-ai'];
 
     return (
-        <div className="grid grid-cols-2 gap-2">
-            {availableThemes.map((theme) => {
-                const isSelected = theme.id === selected;
-                return (
+        <button
+            type="button"
+            onClick={onSelect}
+            aria-pressed={isSelected}
+            className={`group flex flex-col overflow-hidden rounded-(--radius-popover) border text-left transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-(--border-focus) cursor-pointer ${
+                isSelected
+                    ? 'border-(--accent-ai) bg-[color-mix(in_srgb,var(--accent-ai)_10%,var(--bg-surface))] ring-1 ring-(--accent-ai)/35'
+                    : 'border-(--border-default) bg-(--bg-surface)/60 hover:border-(--fg-tertiary)/60 hover:bg-(--bg-surface)'
+            }`}
+        >
+            {/* Mini IDE Chrome Preview */}
+            <div
+                aria-hidden="true"
+                className="flex h-12 w-full overflow-hidden border-b"
+                style={{ backgroundColor: bgApp, borderColor: borderDefault }}
+            >
+                {/* Mini sidebar */}
+                <div
+                    className="flex w-7 shrink-0 flex-col gap-1 border-r p-1.5"
+                    style={{ backgroundColor: bgPanel, borderColor: borderDefault }}
+                >
+                    <span className="h-1 w-full rounded-full" style={{ backgroundColor: accent }} />
+                    <span className="h-1 w-3/4 rounded-full opacity-45" style={{ backgroundColor: fgSecondary }} />
+                    <span className="h-1 w-4/5 rounded-full opacity-30" style={{ backgroundColor: fgSecondary }} />
+                </div>
+                {/* Mini editor */}
+                <div className="flex flex-1 flex-col justify-between p-2" style={{ backgroundColor: bgEditor }}>
+                    <div className="space-y-1">
+                        <div className="flex items-center gap-1">
+                            <span className="h-1 w-6 rounded-full" style={{ backgroundColor: accent }} />
+                            <span className="h-1 w-8 rounded-full opacity-45" style={{ backgroundColor: fgSecondary }} />
+                        </div>
+                        <div className="flex items-center gap-1 pl-2">
+                            <span className="h-1 w-10 rounded-full opacity-35" style={{ backgroundColor: fgSecondary }} />
+                        </div>
+                    </div>
+                    <div className="flex items-center justify-end">
+                        <span
+                            className="h-1.5 w-5 rounded-full"
+                            style={{ backgroundColor: bgSurface, border: `1px solid ${borderDefault}` }}
+                        />
+                    </div>
+                </div>
+            </div>
+
+            {/* Label row */}
+            <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
+                <span className="truncate text-xs font-medium text-(--fg-primary)">{label}</span>
+                {isSelected ? (
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-(--accent-ai) text-(--fg-on-accent)">
+                        <Check className="h-2.5 w-2.5" strokeWidth={3} aria-hidden="true" />
+                    </span>
+                ) : (
+                    <span
+                        aria-hidden="true"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full border border-(--border-default)"
+                        style={{ backgroundColor: accent }}
+                    />
+                )}
+            </div>
+        </button>
+    );
+};
+
+const FontSizeRow: React.FC<{
+    label: string;
+    value: number;
+    onChange: (value: number) => void;
+    decreaseLabel: string;
+    increaseLabel: string;
+}> = ({ label, value, onChange, decreaseLabel, increaseLabel }) => {
+    const inputId = useId();
+    return (
+        <div className="space-y-2">
+            <div className="flex items-center justify-between gap-3">
+                <label htmlFor={inputId} className="text-[13px] font-medium text-(--fg-primary)">
+                    {label}
+                </label>
+                <div className="inline-flex items-center rounded-(--radius-control) border border-(--border-default) bg-(--bg-surface)">
                     <button
-                        key={theme.id}
                         type="button"
-                        onClick={() => onChange(theme.id)}
-                        aria-pressed={isSelected}
-                        className={`rounded-[calc(var(--panel-radius)+2px)] border p-3 text-left transition-[border-color,background-color,box-shadow] duration-200 focus:outline-none ${
-                            isSelected
-                                ? 'border-(--accent-ai) bg-[color-mix(in_srgb,var(--accent-ai)_10%,var(--bg-surface))] shadow-(--shadow-sm)'
-                                : 'border-(--border-default) bg-(--bg-surface) hover:border-(--border-focus) hover:bg-(--bg-surface-hover)'
-                        }`}
+                        onClick={() => onChange(value - 1)}
+                        disabled={value <= MIN_CONTENT_FONT_SIZE}
+                        aria-label={decreaseLabel}
+                        className="px-2 py-1 text-(--fg-secondary) transition-colors hover:bg-(--bg-surface-hover) hover:text-(--fg-primary) disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
                     >
-                        <div className="flex items-center justify-between gap-2 mb-2">
-                            <span className="text-[12px] font-semibold text-(--fg-primary) truncate">{getThemeI18nLabel(t, theme)}</span>
-                            {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-(--accent-ai)" aria-hidden="true" />}
-                        </div>
-                        <div className="flex gap-1">
-                            <div className="h-3 flex-1 rounded-[calc(var(--panel-radius)*0.25)] border border-(--border-subtle)" style={{ backgroundColor: theme.tokens['--bg-app'] }} />
-                            <div className="h-3 flex-1 rounded-[calc(var(--panel-radius)*0.25)] border border-(--border-subtle)" style={{ backgroundColor: theme.tokens['--bg-panel'] }} />
-                            <div className="h-3 flex-1 rounded-[calc(var(--panel-radius)*0.25)] border border-(--border-subtle)" style={{ backgroundColor: theme.tokens['--bg-surface'] }} />
-                            <div className="h-3 w-6 shrink-0 rounded-[calc(var(--panel-radius)*0.25)] border border-(--border-subtle)" style={{ backgroundColor: theme.tokens['--accent-ai'] }} />
-                        </div>
+                        <Minus className="h-3 w-3" aria-hidden="true" />
                     </button>
-                );
-            })}
+                    <span className="min-w-[42px] px-1.5 text-center font-mono text-xs tabular-nums text-(--fg-primary)">
+                        {value}px
+                    </span>
+                    <button
+                        type="button"
+                        onClick={() => onChange(value + 1)}
+                        disabled={value >= MAX_CONTENT_FONT_SIZE}
+                        aria-label={increaseLabel}
+                        className="px-2 py-1 text-(--fg-secondary) transition-colors hover:bg-(--bg-surface-hover) hover:text-(--fg-primary) disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
+                    >
+                        <Plus className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                </div>
+            </div>
+            <input
+                id={inputId}
+                type="range"
+                min={MIN_CONTENT_FONT_SIZE}
+                max={MAX_CONTENT_FONT_SIZE}
+                value={value}
+                onChange={(event) => onChange(Number(event.target.value))}
+                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-(--bg-surface) accent-(--accent-ai)"
+            />
         </div>
     );
 };
@@ -73,13 +171,19 @@ const ThemeGrid: React.FC<{
 export const ConfigurationSettings: React.FC<ConfigurationSettingsProps> = ({
     settings,
     autoApproveRunCommands,
+    workspacePath,
     onChange,
     onAutoApproveRunCommandsChange,
 }) => {
     const { t } = useTranslation();
     const languageSelectId = useId();
-    const editorFontSizeInputId = useId();
-    const chatFontSizeInputId = useId();
+    const yoloLabelId = useId();
+    const selectedTheme = normalizeThemeId(settings.theme);
+    const hasWorkspace = Boolean(workspacePath);
+    const isDefaultFontSizes =
+        settings.editorFontSize === DEFAULT_EDITOR_FONT_SIZE &&
+        settings.chatFontSize === DEFAULT_CHAT_FONT_SIZE;
+
     const handleFontSizeChange = (key: 'editorFontSize' | 'chatFontSize', value: number) => {
         const fallback = key === 'editorFontSize' ? DEFAULT_EDITOR_FONT_SIZE : DEFAULT_CHAT_FONT_SIZE;
         onChange({ [key]: clampContentFontSize(value, fallback) });
@@ -87,153 +191,142 @@ export const ConfigurationSettings: React.FC<ConfigurationSettingsProps> = ({
 
     return (
         <div className="space-y-6">
-            <div>
-                <h3 className="text-base font-semibold text-(--fg-primary) mb-1">{t('settings.configurationSection.title')}</h3>
-                <p className="text-sm text-(--fg-tertiary) mb-4">
-                    {t('settings.configurationSection.description')}
-                </p>
-            </div>
+            <SettingsSectionHeader
+                title={t('settings.configurationSection.title')}
+                description={t('settings.configurationSection.description')}
+            />
 
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+4px)] p-5 space-y-5 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--panel-shadow)">
-                <div>
-                    <div className="text-sm font-medium text-(--fg-primary)">{t('settings.configurationSection.themeTitle')}</div>
-                    <div className="text-xs text-(--fg-tertiary) mt-1">
-                        {t('settings.configurationSection.themeDescription')}
-                    </div>
-                </div>
-
-                <ThemeGrid
-                    value={normalizeThemeId(settings.theme)}
-                    onChange={(theme) => onChange({ theme: normalizeThemeId(theme) })}
-                />
-
-                <div className="flex items-center gap-2 text-[11px] text-(--fg-tertiary)">
-                    <span className="h-2 w-2 rounded-full bg-(--accent-ai)" aria-hidden="true" />
-                    <span>{t('settings.configurationSection.themeScopeHelp')}</span>
-                </div>
-            </div>
-
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+4px)] p-5 space-y-5 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--panel-shadow)">
-                <div>
-                    <div className="text-sm font-medium text-(--fg-primary)">{t('settings.configurationSection.textSizeTitle')}</div>
-                    <div className="text-xs text-(--fg-tertiary) mt-1">
-                        {t('settings.configurationSection.textSizeDescription')}
-                    </div>
-                </div>
-
-                <div className="grid gap-4 md:grid-cols-2">
-                    <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-3">
-                            <label htmlFor={editorFontSizeInputId} className="text-xs font-medium uppercase tracking-[0.16em] text-(--fg-secondary)">
-                                {t('settings.configurationSection.editorFontSize')}
-                            </label>
-                            <input
-                                type="number"
-                                min={MIN_CONTENT_FONT_SIZE}
-                                max={MAX_CONTENT_FONT_SIZE}
-                                value={settings.editorFontSize}
-                                onChange={(event) => handleFontSizeChange('editorFontSize', Number(event.target.value))}
-                                className="w-16 rounded-[calc(var(--panel-radius)*0.45)] border border-(--border-default) bg-(--bg-surface) px-2 py-1 text-right text-xs font-mono text-(--fg-primary) outline-none focus:border-(--accent-ai)"
+            {/* Theme */}
+            <SettingsGroup title={t('settings.configurationSection.themeTitle')}>
+                <div className="p-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                        {availableThemes.map((theme) => (
+                            <ThemePreviewTile
+                                key={theme.id}
+                                theme={theme}
+                                label={getThemeI18nLabel(t, theme)}
+                                isSelected={theme.id === selectedTheme}
+                                onSelect={() => onChange({ theme: normalizeThemeId(theme.id) })}
                             />
-                        </div>
-                        <input
-                            id={editorFontSizeInputId}
-                            type="range"
-                            min={MIN_CONTENT_FONT_SIZE}
-                            max={MAX_CONTENT_FONT_SIZE}
-                            value={settings.editorFontSize}
-                            onChange={(event) => handleFontSizeChange('editorFontSize', Number(event.target.value))}
-                            className="w-full accent-[var(--accent-ai)]"
-                        />
+                        ))}
                     </div>
-
-                    <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-3">
-                            <label htmlFor={chatFontSizeInputId} className="text-xs font-medium uppercase tracking-[0.16em] text-(--fg-secondary)">
-                                {t('settings.configurationSection.chatFontSize')}
-                            </label>
-                            <input
-                                type="number"
-                                min={MIN_CONTENT_FONT_SIZE}
-                                max={MAX_CONTENT_FONT_SIZE}
-                                value={settings.chatFontSize}
-                                onChange={(event) => handleFontSizeChange('chatFontSize', Number(event.target.value))}
-                                className="w-16 rounded-[calc(var(--panel-radius)*0.45)] border border-(--border-default) bg-(--bg-surface) px-2 py-1 text-right text-xs font-mono text-(--fg-primary) outline-none focus:border-(--accent-ai)"
-                            />
-                        </div>
-                        <input
-                            id={chatFontSizeInputId}
-                            type="range"
-                            min={MIN_CONTENT_FONT_SIZE}
-                            max={MAX_CONTENT_FONT_SIZE}
-                            value={settings.chatFontSize}
-                            onChange={(event) => handleFontSizeChange('chatFontSize', Number(event.target.value))}
-                            className="w-full accent-[var(--accent-ai)]"
-                        />
-                    </div>
+                    <p className="text-xs text-(--fg-tertiary)">
+                        {t('settings.configurationSection.themeScopeHelp')}
+                    </p>
                 </div>
+            </SettingsGroup>
 
-                <div className="flex items-center gap-2 text-[11px] text-(--fg-tertiary)">
-                    <span className="h-2 w-2 rounded-full bg-(--accent-ai)" aria-hidden="true" />
-                    <span>{t('settings.configurationSection.textSizeScopeHelp')}</span>
-                </div>
-            </div>
-
-            <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+4px)] p-5 space-y-5 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--panel-shadow)">
-                <div>
-                    <div className="text-sm font-medium text-(--fg-primary)">{t('settings.configurationSection.languageTitle')}</div>
-                    <div className="text-xs text-(--fg-tertiary) mt-1">
-                        {t('settings.configurationSection.languageDescription')}
-                    </div>
-                </div>
-
-                <div className="space-y-2.5">
-                    <label htmlFor={languageSelectId} className="text-xs font-medium uppercase tracking-[0.16em] text-(--fg-secondary) block">
-                        {t('settings.configurationSection.interfaceLanguage')}
-                    </label>
-
-                    <div className="relative">
-                        <select
-                            id={languageSelectId}
-                            value={settings.language}
-                            onChange={(e) => onChange({ language: e.target.value as AppLanguage })}
-                            className="w-full appearance-none rounded-[calc(var(--panel-radius)+2px)] border border-(--border-default) bg-(--bg-surface) px-3 py-2 pr-9 text-sm text-(--fg-primary) transition-[border-color,background-color] duration-200 focus:border-(--accent-ai) focus:outline-none hover:bg-(--bg-surface-hover) cursor-pointer"
+            {/* Typography & Language */}
+            <SettingsGroup
+                title={t('settings.configurationSection.displayGroup')}
+                action={
+                    !isDefaultFontSizes ? (
+                        <button
+                            type="button"
+                            onClick={() =>
+                                onChange({
+                                    editorFontSize: DEFAULT_EDITOR_FONT_SIZE,
+                                    chatFontSize: DEFAULT_CHAT_FONT_SIZE,
+                                })
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-(--fg-tertiary) transition-colors hover:text-(--fg-primary) cursor-pointer"
                         >
-                            {supportedAppLanguages.map((lang) => (
-                                <option key={lang} value={lang}>{t(languageI18nKey[lang])}</option>
-                            ))}
-                        </select>
-                        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-(--fg-secondary)">
-                            <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                        </div>
+                            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                            {t('settings.configurationSection.resetFontSizes')}
+                        </button>
+                    ) : null
+                }
+            >
+                <div className="p-4 space-y-3.5">
+                    <div className="grid gap-5 sm:grid-cols-2">
+                        <FontSizeRow
+                            label={t('settings.configurationSection.editorFontSize')}
+                            value={settings.editorFontSize}
+                            onChange={(v) => handleFontSizeChange('editorFontSize', v)}
+                            decreaseLabel={`${t('settings.configurationSection.editorFontSize')} -`}
+                            increaseLabel={`${t('settings.configurationSection.editorFontSize')} +`}
+                        />
+                        <FontSizeRow
+                            label={t('settings.configurationSection.chatFontSize')}
+                            value={settings.chatFontSize}
+                            onChange={(v) => handleFontSizeChange('chatFontSize', v)}
+                            decreaseLabel={`${t('settings.configurationSection.chatFontSize')} -`}
+                            increaseLabel={`${t('settings.configurationSection.chatFontSize')} +`}
+                        />
                     </div>
+                    <p className="text-xs text-(--fg-tertiary)">
+                        {t('settings.configurationSection.textSizeScopeHelp')}
+                    </p>
                 </div>
 
-                <div className="flex items-center gap-2 text-[11px] text-(--fg-tertiary)">
-                    <span className="h-2 w-2 rounded-full bg-(--accent-ai)" aria-hidden="true" />
-                    <span>{t('settings.configurationSection.languageSaveHint')}</span>
-                </div>
-            </div>
-
-            <div className="border border-[color-mix(in_srgb,var(--accent-warning)_28%,var(--border-default))] rounded-[calc(var(--panel-radius)+4px)] p-5 space-y-4 bg-[color-mix(in_srgb,var(--accent-warning)_7%,var(--bg-panel))] shadow-(--panel-shadow)">
-                <div className="flex items-start justify-between gap-4">
-                    <div>
-                        <div className="text-sm font-medium text-(--fg-primary)">{t('settings.configurationSection.yoloModeTitle')}</div>
-                        <div className="text-xs text-(--fg-tertiary) mt-1">
-                            {t('settings.configurationSection.yoloModeDescription')}
+                <SettingsRow
+                    label={
+                        <label htmlFor={languageSelectId} className="cursor-pointer">
+                            {t('settings.configurationSection.interfaceLanguage')}
+                        </label>
+                    }
+                    description={t('settings.configurationSection.languageSaveHint')}
+                    control={
+                        <div className="relative">
+                            <select
+                                id={languageSelectId}
+                                value={settings.language}
+                                onChange={(e) => onChange({ language: e.target.value as AppLanguage })}
+                                className={`${settingsSelectClass} min-w-[160px]`}
+                            >
+                                {supportedAppLanguages.map((lang) => (
+                                    <option key={lang} value={lang}>
+                                        {t(languageI18nKey[lang])}
+                                    </option>
+                                ))}
+                            </select>
+                            <ChevronDown
+                                className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-(--fg-tertiary)"
+                                aria-hidden="true"
+                            />
                         </div>
-                    </div>
-                    <SettingsToggle
-                        checked={autoApproveRunCommands}
-                        onChange={onAutoApproveRunCommandsChange}
-                    />
-                </div>
+                    }
+                />
+            </SettingsGroup>
 
-                <div className="flex items-center gap-2 text-[11px] text-(--accent-warning)">
-                    <span className="h-2 w-2 rounded-full bg-(--accent-warning)" aria-hidden="true" />
-                    <span>{t('settings.configurationSection.yoloModeScopeHelp')}</span>
-                </div>
-            </div>
+            {/* Automation / YOLO Mode */}
+            <SettingsGroup title={t('settings.configurationSection.automationGroup')}>
+                <SettingsRow
+                    align="start"
+                    labelId={yoloLabelId}
+                    label={t('settings.configurationSection.yoloModeTitle')}
+                    badge={
+                        autoApproveRunCommands && hasWorkspace ? (
+                            <SettingsBadge tone="warning">
+                                <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                                {t('settings.configurationSection.yoloActiveBadge')}
+                            </SettingsBadge>
+                        ) : (
+                            <SettingsBadge tone="neutral">
+                                {t('settings.navigationGroups.workspace')}
+                            </SettingsBadge>
+                        )
+                    }
+                    description={
+                        <>
+                            <span>{t('settings.configurationSection.yoloModeDescription')}</span>
+                            <span className="mt-1 block text-(--fg-tertiary)/90">
+                                {hasWorkspace
+                                    ? t('settings.configurationSection.yoloModeScopeHelp')
+                                    : t('settings.configurationSection.yoloModeWorkspaceRequired')}
+                            </span>
+                        </>
+                    }
+                    control={
+                        <SettingsToggle
+                            checked={hasWorkspace && autoApproveRunCommands}
+                            disabled={!hasWorkspace}
+                            ariaLabelledBy={yoloLabelId}
+                            onChange={onAutoApproveRunCommandsChange}
+                        />
+                    }
+                />
+            </SettingsGroup>
         </div>
     );
 };

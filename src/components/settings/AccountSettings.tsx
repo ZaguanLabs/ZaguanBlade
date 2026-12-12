@@ -2,10 +2,32 @@ import React, { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
-import { CheckCircle2, Cloud, Eye, EyeOff, Key, Loader2 } from 'lucide-react';
+import {
+    Check,
+    CheckCircle2,
+    ChevronRight,
+    Cloud,
+    Copy,
+    ExternalLink,
+    Eye,
+    EyeOff,
+    Key,
+    Loader2,
+    LogOut,
+} from 'lucide-react';
 import { listenSafe } from '../../services/tauriEvents';
 import type { RemoteAiConfig } from '../../types/settings';
 import { formatUnknownBackendError } from '../../utils/backendErrors';
+import {
+    SettingsAlert,
+    SettingsBadge,
+    SettingsGroup,
+    SettingsSectionHeader,
+    settingsInputClass,
+    settingsPrimaryButtonClass,
+    settingsSecondaryButtonClass,
+    settingsSubtleButtonClass,
+} from './SettingsPrimitives';
 import type { SettingsState } from './types';
 
 interface AccountSettingsProps {
@@ -60,6 +82,7 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
     const [isSigningOut, setIsSigningOut] = useState(false);
     const [ssoProgress, setSsoProgress] = useState<SsoLoginProgress | null>(null);
     const [ssoError, setSsoError] = useState<string | null>(null);
+    const [copiedCode, setCopiedCode] = useState(false);
     const apiKeyInputId = useId();
     const isConnected = settings.apiKey.trim().length > 0;
     const accountLabel = settings.email || settings.userId;
@@ -82,6 +105,7 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
         if (isSsoLoading) return;
         setIsSsoLoading(true);
         setSsoError(null);
+        setCopiedCode(false);
         setSsoProgress({ status: 'starting' });
 
         try {
@@ -129,104 +153,66 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
         }
     };
 
+    const copyUserCode = async (code: string) => {
+        try {
+            await navigator.clipboard.writeText(code);
+            setCopiedCode(true);
+            window.setTimeout(() => setCopiedCode(false), 2000);
+        } catch {
+            // Clipboard unavailable in restricted environment
+        }
+    };
+
     return (
         <div className="space-y-6">
-            <div>
-                <h3 className="text-base font-semibold text-(--fg-primary) mb-1">{t('settings.account.title')}</h3>
-                <p className="text-sm text-(--fg-tertiary) mb-4">
-                    {t('settings.account.description')}
-                </p>
-            </div>
+            <SettingsSectionHeader
+                title={t('settings.account.title')}
+                description={t('settings.account.description')}
+            />
 
-            <div className={`border rounded-[calc(var(--panel-radius)+2px)] p-4 mb-6 ${settings.apiKey ? 'bg-[color-mix(in_srgb,var(--accent-ai)_10%,transparent)] border-(--border-focus)' : 'bg-(--bg-surface) border-(--border-default)'}`}>
-                <div className="flex gap-4">
-                    <div className={`p-3 h-fit rounded-[calc(var(--panel-radius)*0.65)] ${settings.apiKey ? 'bg-[color-mix(in_srgb,var(--accent-ai)_22%,transparent)]' : 'bg-(--bg-editor)'}`}>
-                        {settings.apiKey ? (
-                            <CheckCircle2 className="w-6 h-6 text-(--accent-ai)" aria-hidden="true" />
-                        ) : (
-                            <Key className="w-6 h-6 text-(--accent-ai)" aria-hidden="true" />
-                        )}
-                    </div>
-                    <div className="flex-1">
-                        <h4 className="font-medium text-(--fg-primary) mb-1">
-                            {isConnected ? t('settings.account.activeSubscription') : t('settings.account.zaguanPro')}
-                        </h4>
-                        <p className="text-sm text-(--fg-secondary) mb-3">
-                            {isConnected
-                                ? (accountLabel
-                                    ? t('settings.account.connectedAs', { account: accountLabel })
-                                    : t('settings.account.subscriptionActive'))
-                                : t('settings.account.subscriptionNeeded')}
-                        </p>
-                        {isConnected && settings.tier && (
-                            <div className="mb-3 inline-flex max-w-full items-center gap-2 rounded-[calc(var(--panel-radius)*0.5)] border border-(--border-default) bg-(--bg-editor) px-2 py-1 text-xs text-(--fg-secondary)">
-                                <span className="shrink-0 text-(--fg-tertiary)">{t('settings.account.planLabel')}</span>
-                                <span className="min-w-0 truncate font-medium text-(--fg-primary)">{settings.tier}</span>
+            {/* Primary Account & SSO Group */}
+            <SettingsGroup>
+                {/* Status + Primary SSO Action */}
+                <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-start gap-3">
+                        <div
+                            className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-(--radius-popover) border ${
+                                isConnected
+                                    ? 'border-[color-mix(in_srgb,var(--accent-ai)_30%,transparent)] bg-[color-mix(in_srgb,var(--accent-ai)_12%,transparent)] text-(--accent-ai)'
+                                    : 'border-(--border-default) bg-(--bg-surface) text-(--fg-secondary)'
+                            }`}
+                        >
+                            {isConnected ? (
+                                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                            ) : (
+                                <Key className="h-4 w-4" aria-hidden="true" />
+                            )}
+                        </div>
+                        <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <h4 className="text-[13px] font-semibold text-(--fg-primary)">
+                                    {isConnected ? t('settings.account.activeSubscription') : t('settings.account.zaguanPro')}
+                                </h4>
+                                {isConnected && settings.tier && (
+                                    <SettingsBadge tone="accent">{settings.tier}</SettingsBadge>
+                                )}
                             </div>
-                        )}
-                        {isConnected ? (
-                            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                                <a
-                                    href="https://zaguanai.com/dashboard"
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="text-sm text-(--accent-ai) hover:brightness-110 font-medium"
-                                >
-                                    {t('settings.account.manageSubscription')}
-                                </a>
-                                <a
-                                    href="https://zaguanai.com/dashboard/api-keys"
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="text-sm text-(--accent-ai) hover:brightness-110 font-medium"
-                                >
-                                    {t('settings.account.manageDevices')}
-                                </a>
-                                <a
-                                    href="https://zaguanai.com/dashboard/usage"
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="text-sm text-(--accent-ai) hover:brightness-110 font-medium"
-                                >
-                                    {t('settings.account.usageCredits')}
-                                </a>
-                                <button
-                                    type="button"
-                                    onClick={signOut}
-                                    disabled={isSigningOut}
-                                    className="text-sm font-medium text-(--fg-secondary) transition-colors hover:text-(--fg-primary) disabled:cursor-not-allowed disabled:opacity-60"
-                                >
-                                    {isSigningOut ? t('settings.account.signingOut') : t('settings.account.signOut')}
-                                </button>
-                            </div>
-                        ) : (
-                            <a
-                                href="https://zaguanai.com/pricing"
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-sm text-(--accent-ai) hover:brightness-110 font-medium"
-                            >
-                                {t('settings.account.getSubscription')}
-                            </a>
-                        )}
+                            <p className="mt-0.5 text-xs leading-relaxed text-(--fg-secondary) truncate">
+                                {isConnected
+                                    ? (accountLabel
+                                        ? t('settings.account.connectedAs', { account: accountLabel })
+                                        : t('settings.account.subscriptionActive'))
+                                    : t('settings.account.subscriptionNeeded')}
+                            </p>
+                        </div>
                     </div>
-                </div>
-            </div>
 
-            <div className="rounded-[calc(var(--panel-radius)+2px)] border border-(--border-default) bg-(--bg-surface) p-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0">
-                        <h4 className="text-sm font-medium text-(--fg-primary)">{t('settings.account.ssoTitle')}</h4>
-                        <p className="mt-1 text-xs leading-5 text-(--fg-tertiary)">
-                            {t('settings.account.ssoDescription')}
-                        </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                         {isSsoLoading && (
                             <button
                                 type="button"
                                 onClick={cancelSsoLogin}
-                                className="rounded-[calc(var(--panel-radius)*0.65)] border border-(--border-default) px-3 py-2 text-sm font-medium text-(--fg-secondary) transition-colors hover:bg-(--bg-surface-hover) hover:text-(--fg-primary)"
+                                className={settingsSecondaryButtonClass}
                             >
                                 {t('settings.account.cancelSso')}
                             </button>
@@ -235,95 +221,186 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
                             type="button"
                             onClick={startSsoLogin}
                             disabled={isSsoLoading}
-                            className="flex items-center gap-2 rounded-[calc(var(--panel-radius)*0.65)] bg-(--accent-ai) px-4 py-2 text-sm font-medium text-(--fg-bright) transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
+                            className={isConnected ? settingsSecondaryButtonClass : settingsPrimaryButtonClass}
                         >
                             {isSsoLoading ? (
-                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                             ) : (
-                                <Cloud className="h-4 w-4" aria-hidden="true" />
+                                <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
                             )}
                             {isConnected ? t('settings.account.reconnectSso') : t('settings.account.signInWithZaguan')}
                         </button>
+                        {isConnected && (
+                            <button
+                                type="button"
+                                onClick={signOut}
+                                disabled={isSigningOut}
+                                className={settingsSubtleButtonClass + ' py-1.5'}
+                            >
+                                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                                {isSigningOut ? t('settings.account.signingOut') : t('settings.account.signOut')}
+                            </button>
+                        )}
                     </div>
                 </div>
 
+                {/* Live SSO Device Verification Drawer */}
                 {(statusText || ssoProgress?.user_code || ssoError) && (
-                    <div className="mt-4 rounded-[calc(var(--panel-radius)*0.65)] border border-(--border-default) bg-(--bg-editor) p-3" aria-live="polite">
+                    <div className="space-y-3 bg-(--bg-editor)/60 px-4 py-3.5" aria-live="polite">
                         {statusText && (
-                            <div className="text-sm text-(--fg-secondary)">{statusText}</div>
+                            <div className="text-xs text-(--fg-secondary)">{statusText}</div>
                         )}
                         {ssoProgress?.user_code && (
-                            <div className="mt-3 flex flex-wrap items-center gap-2">
-                                <span className="text-xs font-medium uppercase tracking-[0.14em] text-(--fg-tertiary)">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                                <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-(--fg-tertiary)">
                                     {t('settings.account.userCode')}
                                 </span>
-                                <span className="rounded-[calc(var(--panel-radius)*0.45)] border border-(--border-default) bg-(--bg-surface) px-2 py-1 font-mono text-sm text-(--fg-primary)">
+                                <code className="rounded-(--radius-control) border border-(--border-default) bg-(--bg-surface) px-2.5 py-1 font-mono text-sm font-semibold tracking-wider text-(--fg-primary) select-text">
                                     {ssoProgress.user_code}
-                                </span>
+                                </code>
+                                <button
+                                    type="button"
+                                    onClick={() => void copyUserCode(ssoProgress.user_code!)}
+                                    className={settingsSubtleButtonClass}
+                                >
+                                    {copiedCode ? (
+                                        <Check className="h-3 w-3 text-(--accent-green)" aria-hidden="true" />
+                                    ) : (
+                                        <Copy className="h-3 w-3" aria-hidden="true" />
+                                    )}
+                                    {copiedCode ? t('settings.account.codeCopied') : t('common.copy')}
+                                </button>
+                                {ssoProgress.verification_uri && (
+                                    <a
+                                        href={ssoProgress.verification_uri}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="inline-flex items-center gap-1 text-xs font-medium text-(--accent-ai) hover:underline underline-offset-2"
+                                    >
+                                        {t('settings.account.openVerification')}
+                                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                    </a>
+                                )}
                             </div>
                         )}
-                        {ssoProgress?.verification_uri && (
+                        {!ssoProgress?.user_code && ssoProgress?.verification_uri && (
                             <a
                                 href={ssoProgress.verification_uri}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="mt-3 inline-flex text-sm font-medium text-(--accent-ai) hover:brightness-110"
+                                className="inline-flex items-center gap-1 text-xs font-medium text-(--accent-ai) hover:underline underline-offset-2"
                             >
                                 {t('settings.account.openVerification')}
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
                             </a>
                         )}
-                        {ssoError && (
-                            <div className="mt-3 rounded-[calc(var(--panel-radius)*0.55)] border border-[color-mix(in_srgb,var(--state-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--state-danger)_10%,transparent)] px-3 py-2 text-sm text-(--state-danger)">
-                                {ssoError}
-                            </div>
-                        )}
+                        {ssoError && <SettingsAlert tone="danger">{ssoError}</SettingsAlert>}
                     </div>
                 )}
-            </div>
 
-            <details className="rounded-[calc(var(--panel-radius)+2px)] border border-(--border-default) bg-(--bg-surface) p-4" open={!isConnected}>
-                <summary className="cursor-pointer text-sm font-medium text-(--fg-primary)">
-                    {t('settings.account.manualApiKey')}
-                </summary>
-                <p className="mt-2 text-xs leading-5 text-(--fg-tertiary)">
-                    {t('settings.account.manualApiKeyHint')}
-                </p>
-                <div className="mt-3 space-y-2">
-                    <label htmlFor={apiKeyInputId} className="text-sm font-medium text-(--fg-primary) block">
-                        {t('settings.apiKey')}
-                    </label>
-                    <div className="flex gap-2">
-                        <div className="relative flex-1">
-                            <input
-                                id={apiKeyInputId}
-                                type={showKey ? 'text' : 'password'}
-                                value={settings.apiKey}
-                                onChange={(e) => onChange({
-                                    apiKey: e.target.value,
-                                    userId: '',
-                                    email: '',
-                                    tier: '',
-                                })}
-                                placeholder={t('settings.apiKeyPlaceholder')}
-                                className="w-full rounded-[calc(var(--panel-radius)*0.65)] bg-(--bg-surface) border border-(--border-default) py-2 pl-3 pr-10 text-sm text-(--fg-primary) focus:outline-none focus:border-(--accent-ai) placeholder-(--fg-tertiary)"
-                            />
-                            <button
-                                type="button"
-                                aria-label={showKey ? t('settings.account.hideApiKey') : t('settings.account.showApiKey')}
-                                aria-pressed={showKey}
-                                onClick={() => setShowKey(!showKey)}
-                                className="absolute right-3 top-2 text-(--fg-tertiary) hover:text-(--fg-secondary)"
+                {/* Dashboard / Pricing Quick Links */}
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2.5 text-xs">
+                    {isConnected ? (
+                        <>
+                            <a
+                                href="https://zaguanai.com/dashboard"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-(--fg-secondary) transition-colors hover:text-(--accent-ai)"
                             >
-                                {showKey ? (
-                                    <EyeOff className="w-4 h-4" aria-hidden="true" />
-                                ) : (
-                                    <Eye className="w-4 h-4" aria-hidden="true" />
-                                )}
-                            </button>
+                                {t('settings.account.manageSubscription')}
+                                <ExternalLink className="h-3 w-3 opacity-60" aria-hidden="true" />
+                            </a>
+                            <a
+                                href="https://zaguanai.com/dashboard/api-keys"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-(--fg-secondary) transition-colors hover:text-(--accent-ai)"
+                            >
+                                {t('settings.account.manageDevices')}
+                                <ExternalLink className="h-3 w-3 opacity-60" aria-hidden="true" />
+                            </a>
+                            <a
+                                href="https://zaguanai.com/dashboard/usage"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-(--fg-secondary) transition-colors hover:text-(--accent-ai)"
+                            >
+                                {t('settings.account.usageCredits')}
+                                <ExternalLink className="h-3 w-3 opacity-60" aria-hidden="true" />
+                            </a>
+                        </>
+                    ) : (
+                        <div className="flex w-full items-center justify-between gap-3">
+                            <span className="text-(--fg-tertiary)">{t('settings.account.ssoDescription')}</span>
+                            <a
+                                href="https://zaguanai.com/pricing"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex shrink-0 items-center gap-1 font-medium text-(--accent-ai) hover:underline underline-offset-2"
+                            >
+                                {t('settings.account.getSubscription')}
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </a>
+                        </div>
+                    )}
+                </div>
+            </SettingsGroup>
+
+            {/* Manual API Key Disclosure */}
+            <SettingsGroup>
+                <details className="group" open={!isConnected}>
+                    <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13px] font-medium text-(--fg-primary) transition-colors hover:bg-(--bg-surface)/40 [&::-webkit-details-marker]:hidden">
+                        <span>{t('settings.account.manualApiKey')}</span>
+                        <ChevronRight
+                            className="h-4 w-4 text-(--fg-tertiary) transition-transform duration-150 group-open:rotate-90"
+                            aria-hidden="true"
+                        />
+                    </summary>
+                    <div className="space-y-3 border-t border-(--border-subtle) px-4 py-3.5">
+                        <p className="text-xs leading-relaxed text-(--fg-tertiary)">
+                            {t('settings.account.manualApiKeyHint')}
+                        </p>
+                        <div className="space-y-1.5">
+                            <label htmlFor={apiKeyInputId} className="block text-xs font-medium text-(--fg-secondary)">
+                                {t('settings.apiKey')}
+                            </label>
+                            <div className="relative">
+                                <input
+                                    id={apiKeyInputId}
+                                    type={showKey ? 'text' : 'password'}
+                                    value={settings.apiKey}
+                                    spellCheck={false}
+                                    autoComplete="off"
+                                    onChange={(e) =>
+                                        onChange({
+                                            apiKey: e.target.value,
+                                            userId: '',
+                                            email: '',
+                                            tier: '',
+                                        })
+                                    }
+                                    placeholder={t('settings.apiKeyPlaceholder')}
+                                    className={`${settingsInputClass} pr-9 font-mono`}
+                                />
+                                <button
+                                    type="button"
+                                    aria-label={showKey ? t('settings.account.hideApiKey') : t('settings.account.showApiKey')}
+                                    aria-pressed={showKey}
+                                    onClick={() => setShowKey(!showKey)}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-(--radius-control) p-1 text-(--fg-tertiary) transition-colors hover:text-(--fg-primary) cursor-pointer"
+                                >
+                                    {showKey ? (
+                                        <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                </button>
+                            </div>
                         </div>
                     </div>
-                </div>
-            </details>
+                </details>
+            </SettingsGroup>
         </div>
     );
 };

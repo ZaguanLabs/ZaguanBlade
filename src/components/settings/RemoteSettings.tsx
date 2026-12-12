@@ -1,8 +1,25 @@
 import React, { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { CheckCircle2, Loader2, Smartphone } from 'lucide-react';
+import {
+    Check,
+    CheckCircle2,
+    ExternalLink,
+    Eye,
+    EyeOff,
+    Loader2,
+    Smartphone,
+} from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import {
+    SettingsAlert,
+    SettingsBadge,
+    SettingsGroup,
+    SettingsSectionHeader,
+    settingsDangerButtonClass,
+    settingsInputClass,
+    settingsPrimaryButtonClass,
+} from './SettingsPrimitives';
 
 interface RemoteControlStatusData {
     state: string;
@@ -12,12 +29,17 @@ interface RemoteControlStatusData {
     bot_username: string | null;
 }
 
-export const RemoteSettings: React.FC = () => {
+interface RemoteSettingsProps {
+    onTokenChanged?: () => void | Promise<void>;
+}
+
+export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }) => {
     const { t } = useTranslation();
     const [status, setStatus] = useState<RemoteControlStatusData | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [tokenInput, setTokenInput] = useState('');
+    const [showToken, setShowToken] = useState(false);
     const botTokenInputId = useId();
 
     useEffect(() => {
@@ -38,13 +60,14 @@ export const RemoteSettings: React.FC = () => {
     }, []);
 
     const handleConnectBot = async () => {
-        if (!tokenInput.trim()) return;
+        if (!tokenInput.trim() || isLoading) return;
         setIsLoading(true);
         setError(null);
         try {
             const s = await invoke<RemoteControlStatusData>('set_telegram_bot_token', { token: tokenInput });
             setStatus(s);
             setTokenInput('');
+            await onTokenChanged?.();
         } catch (e) {
             setError(String(e));
         } finally {
@@ -53,11 +76,13 @@ export const RemoteSettings: React.FC = () => {
     };
 
     const handleDisconnect = async () => {
+        if (isLoading) return;
         setIsLoading(true);
         setError(null);
         try {
             const s = await invoke<RemoteControlStatusData>('disconnect_remote_control');
             setStatus(s);
+            await onTokenChanged?.();
         } catch (e) {
             setError(String(e));
         } finally {
@@ -67,168 +92,217 @@ export const RemoteSettings: React.FC = () => {
 
     const isDisconnected = !status || status.state === 'disconnected';
     const isConnected = status?.state === 'connected';
-
-    const botUrl = status?.bot_username
-        ? `https://t.me/${status.bot_username}`
-        : null;
+    const botUrl = status?.bot_username ? `https://t.me/${status.bot_username}` : null;
 
     return (
         <div className="space-y-6">
-            <div>
-                <h3 className="text-base font-semibold text-(--fg-primary) mb-1">{t('settings.remote.title')}</h3>
-                <p className="text-sm text-(--fg-tertiary) mb-4">
-                    {t('settings.remote.description')}
-                </p>
-            </div>
+            <SettingsSectionHeader
+                title={t('settings.remote.title')}
+                description={t('settings.remote.description')}
+            />
 
-            {error && (
-                <div className="rounded-[calc(var(--panel-radius)*0.75)] border border-[color-mix(in_srgb,var(--state-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--state-danger)_10%,transparent)] p-3 text-sm text-(--state-danger)">
-                    {error}
-                </div>
-            )}
+            {error && <SettingsAlert tone="danger">{error}</SettingsAlert>}
 
             {/* Disconnected State */}
             {isDisconnected && (
-                <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+4px)] p-6 bg-[color-mix(in_srgb,var(--bg-panel)_88%,var(--bg-editor))] shadow-(--panel-shadow)">
-                    <div className="flex flex-col gap-5">
-                        <div className="flex items-center gap-4">
-                            <div className="p-3 rounded-full bg-[color-mix(in_srgb,var(--accent-ai)_12%,transparent)] shrink-0">
-                                <Smartphone className="w-8 h-8 text-(--accent-ai)" aria-hidden="true" />
-                            </div>
-                            <div>
-                                <div className="text-sm font-medium text-(--fg-primary) mb-1">{t('settings.remote.createBotTitle')}</div>
-                                <div className="text-xs text-(--fg-tertiary)">
-                                    {t('settings.remote.createBotDescription')}
-                                </div>
-                            </div>
+                <SettingsGroup title={t('settings.remote.setupGroup')}>
+                    <div className="flex items-start gap-3 p-4">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-(--radius-popover) border border-(--border-default) bg-(--bg-surface) text-(--accent-ai)">
+                            <Smartphone className="h-4 w-4" aria-hidden="true" />
                         </div>
-
-                        <div className="text-xs text-(--fg-secondary) space-y-2 bg-[color-mix(in_srgb,var(--bg-surface)_50%,transparent)] p-3 rounded-[calc(var(--panel-radius)*0.75)] border border-(--border-subtle)">
-                            <p className="font-medium">{t('settings.remote.howToGetToken')}</p>
-                            <ol className="list-decimal pl-4 space-y-1 text-(--fg-tertiary)">
-                                <li>{t('settings.remote.step1')} <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" className="text-(--accent-ai) hover:underline">@BotFather</a></li>
-                                <li>{t('settings.remote.step2')} <code className="bg-(--bg-editor) px-1 rounded">/newbot</code> {t('settings.remote.step2Suffix')}</li>
-                                <li>{t('settings.remote.step3')}</li>
-                            </ol>
+                        <div className="min-w-0">
+                            <h4 className="text-[13px] font-semibold text-(--fg-primary)">
+                                {t('settings.remote.createBotTitle')}
+                            </h4>
+                            <p className="mt-0.5 text-xs leading-relaxed text-(--fg-tertiary)">
+                                {t('settings.remote.createBotDescription')}
+                            </p>
                         </div>
+                    </div>
 
-                        <div className="flex flex-col gap-2">
-                            <label htmlFor={botTokenInputId} className="text-xs font-medium text-(--fg-secondary)">{t('settings.remote.botTokenLabel')}</label>
-                            <div className="flex gap-3">
+                    <div className="space-y-2 bg-(--bg-editor)/45 px-4 py-3 text-xs">
+                        <p className="font-medium text-(--fg-secondary)">{t('settings.remote.howToGetToken')}</p>
+                        <ol className="list-decimal space-y-1 pl-4 text-(--fg-tertiary)">
+                            <li>
+                                {t('settings.remote.step1')}{' '}
+                                <a
+                                    href="https://t.me/BotFather"
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="font-medium text-(--accent-ai) hover:underline underline-offset-2"
+                                >
+                                    @BotFather
+                                </a>
+                            </li>
+                            <li>
+                                {t('settings.remote.step2')}{' '}
+                                <code className="rounded bg-(--bg-surface) px-1 py-0.5 font-mono text-[11px] text-(--fg-primary)">
+                                    /newbot
+                                </code>{' '}
+                                {t('settings.remote.step2Suffix')}
+                            </li>
+                            <li>{t('settings.remote.step3')}</li>
+                        </ol>
+                    </div>
+
+                    <div className="space-y-1.5 p-4">
+                        <label htmlFor={botTokenInputId} className="block text-xs font-medium text-(--fg-secondary)">
+                            {t('settings.remote.botTokenLabel')}
+                        </label>
+                        <div className="flex gap-2">
+                            <div className="relative flex-1">
                                 <input
                                     id={botTokenInputId}
-                                    type="password"
+                                    type={showToken ? 'text' : 'password'}
+                                    spellCheck={false}
+                                    autoComplete="off"
                                     value={tokenInput}
                                     onChange={(e) => setTokenInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && tokenInput.trim() && !isLoading) {
+                                            e.preventDefault();
+                                            void handleConnectBot();
+                                        }
+                                    }}
                                     placeholder="1234567890:AAH..."
-                                    className="flex-1 px-3 py-2 bg-(--bg-input) border border-(--border-input) rounded-[calc(var(--panel-radius)*0.75)] text-sm text-(--fg-primary) placeholder:text-(--fg-tertiary) focus:outline-none focus:border-(--border-focus) focus:ring-1 focus:ring-(--border-focus) transition-all"
+                                    className={`${settingsInputClass} pr-9 font-mono`}
                                 />
                                 <button
                                     type="button"
-                                    onClick={handleConnectBot}
-                                    disabled={isLoading || !tokenInput.trim()}
-                                    className="shrink-0 flex items-center gap-2 rounded-[calc(var(--panel-radius)*0.65)] bg-(--accent-ai) px-5 py-2.5 text-sm font-medium text-(--fg-bright) transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                                    aria-label={showToken ? t('settings.account.hideApiKey') : t('settings.account.showApiKey')}
+                                    aria-pressed={showToken}
+                                    onClick={() => setShowToken((v) => !v)}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-(--radius-control) p-1 text-(--fg-tertiary) transition-colors hover:text-(--fg-primary) cursor-pointer"
                                 >
-                                    {isLoading ? <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" /> : t('settings.remote.connect')}
+                                    {showToken ? (
+                                        <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
                                 </button>
                             </div>
+                            <button
+                                type="button"
+                                onClick={() => void handleConnectBot()}
+                                disabled={isLoading || !tokenInput.trim()}
+                                className={settingsPrimaryButtonClass}
+                            >
+                                {isLoading ? (
+                                    <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                    t('settings.remote.connect')
+                                )}
+                            </button>
                         </div>
                     </div>
-                </div>
+                </SettingsGroup>
             )}
 
             {/* Connected State */}
             {isConnected && (
-                <div className="space-y-4">
-                    {/* Connection Card */}
-                    <div className="border border-[color-mix(in_srgb,var(--state-success)_30%,var(--border-default))] rounded-[calc(var(--panel-radius)+4px)] p-5 bg-[color-mix(in_srgb,var(--state-success)_8%,var(--bg-panel))] shadow-(--panel-shadow)">
-                        <div className="flex items-start gap-4">
-                            <div className="p-2.5 rounded-[calc(var(--panel-radius)*0.65)] bg-[color-mix(in_srgb,var(--state-success)_18%,transparent)]">
-                                <CheckCircle2 className="w-6 h-6 text-[var(--state-success)]" aria-hidden="true" />
+                <SettingsGroup>
+                    {/* Header Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+                        <div className="flex min-w-0 items-center gap-3">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-(--radius-popover) border border-[color-mix(in_srgb,var(--accent-green)_32%,transparent)] bg-[color-mix(in_srgb,var(--accent-green)_12%,transparent)] text-(--accent-green)">
+                                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                             </div>
-                            <div className="flex-1">
-                                <div className="text-sm font-medium text-(--fg-primary)">
-                                    {t('settings.remote.botConfigured')}
+                            <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[13px] font-semibold text-(--fg-primary)">
+                                        {t('settings.remote.botConfigured')}
+                                    </span>
+                                    <SettingsBadge tone={status.paired ? 'success' : 'warning'}>
+                                        {status.paired
+                                            ? t('settings.remote.statusPaired')
+                                            : t('settings.remote.statusWaiting')}
+                                    </SettingsBadge>
                                 </div>
                                 {status.bot_username && (
-                                    <div className="text-xs text-(--fg-secondary) mt-0.5">
-                                        {t('settings.remote.botUsername')} <span className="font-medium text-(--fg-primary)">@{status.bot_username}</span>
+                                    <div className="mt-0.5 text-xs text-(--fg-secondary)">
+                                        {t('settings.remote.botUsername')}{' '}
+                                        <span className="font-mono font-medium text-(--fg-primary)">
+                                            @{status.bot_username}
+                                        </span>
                                     </div>
                                 )}
-                                <div className="text-[10px] text-(--fg-tertiary) mt-1">
-                                    {t('settings.remote.statusLabel')} {status.paired ? t('settings.remote.statusPaired') : t('settings.remote.statusWaiting')}
-                                </div>
                             </div>
-                            <button
-                                type="button"
-                                onClick={handleDisconnect}
-                                disabled={isLoading}
-                                className="rounded-[calc(var(--panel-radius)*0.65)] px-3 py-1.5 text-xs font-medium text-(--state-danger) border border-[color-mix(in_srgb,var(--state-danger)_30%,var(--border-default))] bg-[color-mix(in_srgb,var(--state-danger)_8%,transparent)] hover:bg-[color-mix(in_srgb,var(--state-danger)_16%,transparent)] transition-colors disabled:opacity-50"
-                            >
-                                {t('settings.remote.disconnect')}
-                            </button>
                         </div>
+
+                        <button
+                            type="button"
+                            onClick={() => void handleDisconnect()}
+                            disabled={isLoading}
+                            className={settingsDangerButtonClass}
+                        >
+                            {t('settings.remote.disconnect')}
+                        </button>
                     </div>
 
-                    {/* QR Code to chat with bot */}
-                    {botUrl && (
-                        <div className="border border-(--border-focus) rounded-[calc(var(--panel-radius)+4px)] p-6 bg-[color-mix(in_srgb,var(--accent-ai)_5%,var(--bg-panel))] shadow-(--panel-shadow)">
-                            <div className="flex flex-col items-center gap-5">
-                                <div className="text-center">
-                                    <div className="text-sm font-medium text-(--fg-primary) mb-1">{t('settings.remote.openChatTitle')}</div>
-                                    <div className="text-xs text-(--fg-tertiary)">
-                                        {t('settings.remote.qrDescription')} <code className="bg-(--bg-editor) px-1 rounded">/start</code> {t('settings.remote.qrDescriptionSuffix')}
-                                    </div>
-                                </div>
-
-                                <div className="rounded-[calc(var(--panel-radius)+2px)] border-2 border-(--border-focus) p-3 bg-[#1a1a2e] shadow-(--shadow-lg)">
+                    {/* QR + Capabilities Side-by-Side */}
+                    <div className="grid gap-5 p-4 sm:grid-cols-[auto_1fr] sm:items-center">
+                        {botUrl && (
+                            <div className="flex flex-col items-center gap-2">
+                                <div className="rounded-(--radius-popover) border border-(--border-default) bg-white p-2.5 shadow-sm">
                                     <QRCodeSVG
                                         value={botUrl}
-                                        size={180}
-                                        fgColor="#ffffff"
-                                        bgColor="#1a1a2e"
-                                        level="L"
+                                        size={136}
+                                        fgColor="#111827"
+                                        bgColor="#ffffff"
+                                        level="M"
                                     />
                                 </div>
-
                                 <a
                                     href={botUrl}
                                     target="_blank"
                                     rel="noreferrer"
-                                    className="text-xs text-(--accent-ai) hover:brightness-110 font-mono break-all text-center max-w-[320px] underline underline-offset-2"
+                                    className="inline-flex items-center gap-1 font-mono text-[11px] text-(--accent-ai) hover:underline underline-offset-2"
                                 >
-                                    {botUrl}
+                                    @{status.bot_username}
+                                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
                                 </a>
                             </div>
-                        </div>
-                    )}
+                        )}
 
-                    {/* Feature Info */}
-                    <div className="border border-(--border-default) rounded-[calc(var(--panel-radius)+2px)] p-4 bg-(--bg-surface) space-y-3">
-                        <div className="text-xs font-medium uppercase tracking-[0.16em] text-(--fg-secondary)">
-                            {t('settings.remote.featuresTitle')}
-                        </div>
-                        <div className="space-y-2">
-                            {[
-                                t('settings.remote.featureCommands'),
-                                t('settings.remote.featureApprovals'),
-                                t('settings.remote.featureOutput'),
-                            ].map((item, i) => (
-                                <div key={i} className="flex items-center gap-2 text-xs text-(--fg-secondary)">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-(--accent-ai) shrink-0" />
-                                    {item}
+                        <div className="space-y-3">
+                            <div>
+                                <div className="text-[13px] font-medium text-(--fg-primary)">
+                                    {t('settings.remote.openChatTitle')}
                                 </div>
-                            ))}
+                                <p className="mt-0.5 text-xs leading-relaxed text-(--fg-tertiary)">
+                                    {t('settings.remote.qrDescription')}{' '}
+                                    <code className="rounded bg-(--bg-surface) px-1 py-0.5 font-mono text-[11px] text-(--fg-primary)">
+                                        /start
+                                    </code>{' '}
+                                    {t('settings.remote.qrDescriptionSuffix')}
+                                </p>
+                            </div>
+
+                            <div className="space-y-1.5 border-t border-(--border-subtle) pt-2.5">
+                                <div className="text-[11px] font-semibold uppercase tracking-[0.08em] text-(--fg-tertiary)">
+                                    {t('settings.remote.featuresTitle')}
+                                </div>
+                                <ul className="space-y-1 text-xs text-(--fg-secondary)">
+                                    {[
+                                        t('settings.remote.featureCommands'),
+                                        t('settings.remote.featureApprovals'),
+                                        t('settings.remote.featureOutput'),
+                                    ].map((item, i) => (
+                                        <li key={i} className="flex items-start gap-2">
+                                            <Check className="mt-0.5 h-3 w-3 shrink-0 text-(--accent-ai)" aria-hidden="true" />
+                                            <span>{item}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </div>
                         </div>
                     </div>
-                </div>
+                </SettingsGroup>
             )}
 
-            {/* Info footer */}
-            <div className="flex items-center gap-2 text-[11px] text-(--fg-tertiary)">
-                <span className="h-2 w-2 rounded-full bg-(--accent-ai)" />
-                <span>{t('settings.remote.requiresRunning')}</span>
-            </div>
+            <p className="text-xs text-(--fg-tertiary)">
+                {t('settings.remote.requiresRunning')}
+            </p>
         </div>
     );
 };

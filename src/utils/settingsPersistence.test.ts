@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { saveSettingsChanges, type SettingsPayload, type SettingsSaveServices } from './settingsPersistence';
 import { projectSettingsFromBackend, projectSettingsToBackend } from './projectSettings';
+import { backendRemoteToFrontend, defaultSettings, frontendRemoteToBackend } from '../components/settings/types';
 
 function payload(): SettingsPayload {
     return {
@@ -126,3 +127,18 @@ for (const protocol of ['mcp_enabled', 'acp_enabled'] as const) {
         assert.equal(calls.filter(call => call === 'save_integration_settings').length, 1);
     });
 }
+
+test('remote settings round-trip preserves telegram_bot_token', () => {
+    const backend = {
+        ...payload().remote,
+        telegram_bot_token: '123456:ABC-DEF',
+    };
+    const state = {
+        ...defaultSettings,
+        ...backendRemoteToFrontend(backend),
+    };
+    state.configuration = { ...state.configuration, theme: 'blade-cream' };
+    const roundTripped = frontendRemoteToBackend(state);
+    assert.equal(roundTripped.telegram_bot_token, '123456:ABC-DEF');
+    assert.equal(roundTripped.theme, 'blade-cream');
+});

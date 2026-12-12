@@ -1,18 +1,19 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
 import {
-    ChevronRight,
+    Cpu,
     Database,
     Info,
-    Key,
+    KeyRound,
+    Layers,
     Loader2,
-    Palette,
-    Server,
+    Plug,
+    RotateCcw,
+    SlidersHorizontal,
     Smartphone,
     X,
-    Zap,
 } from 'lucide-react';
 import type { BackendSettings, LocalAiConfig, RemoteAiConfig } from '../types/settings';
 import type { IntegrationConfigSnapshot } from '../types/integrations';
@@ -22,6 +23,7 @@ import { saveSettingsChanges, type SettingsPayload } from '../utils/settingsPers
 import { projectSettingsFromBackend, projectSettingsToBackend } from '../utils/projectSettings';
 import i18n, { normalizeAppLanguage } from '../i18n';
 import { formatUnknownBackendError } from '../utils/backendErrors';
+import { useOptionalTheme } from '../contexts/ThemeContext';
 import { ScrollArea } from './ui/ScrollArea';
 import { ConfirmModal } from './ui/Modal';
 import { IntegrationSettings } from './settings/IntegrationSettings';
@@ -32,6 +34,11 @@ import { ContextSettings } from './settings/ContextSettings';
 import { AboutSettings } from './settings/AboutSettings';
 import { RemoteSettings } from './settings/RemoteSettings';
 import { AccountSettings } from './settings/AccountSettings';
+import {
+    SettingsAlert,
+    settingsPrimaryButtonClass,
+    settingsSubtleButtonClass,
+} from './settings/SettingsPrimitives';
 import {
     backendLocalToFrontend,
     backendRemoteToFrontend,
@@ -52,14 +59,44 @@ interface SettingsModalProps {
     onRefreshModels?: () => Promise<ModelInfo[]>;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialSection, workspacePath, onRefreshModels }) => {
+interface NavItem {
+    id: SettingsSection;
+    label: string;
+    icon: React.ReactNode;
+}
+
+function getWorkspaceLabel(workspacePath: string | null | undefined): string | null {
+    if (!workspacePath) return null;
+    const trimmed = workspacePath.replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] ?? trimmed;
+}
+
+function normalizeSection(section: SettingsSection | undefined, hasWorkspace: boolean): SettingsSection {
+    const valid: SettingsSection[] = hasWorkspace
+        ? ['configuration', 'account', 'localai', 'integrations', 'remote', 'context', 'storage', 'about']
+        : ['configuration', 'account', 'localai', 'integrations', 'remote', 'about'];
+    if (section && valid.includes(section)) {
+        return section;
+    }
+    return 'configuration';
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+    isOpen,
+    onClose,
+    initialSection,
+    workspacePath,
+    onRefreshModels,
+}) => {
     const { t } = useTranslation();
+    const themeContext = useOptionalTheme();
     const titleId = useId();
-    const subtitleId = useId();
     const [settings, setSettings] = useState<SettingsState>(defaultSettings);
     const [loadedSettings, setLoadedSettings] = useState<SettingsState>(defaultSettings);
-    const [activeSection, setActiveSection] = useState<SettingsSection>('configuration');
-    const [hasChanges, setHasChanges] = useState(false);
+    const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
+        normalizeSection(initialSection, Boolean(workspacePath)),
+    );
     const [isLoading, setIsLoading] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -68,6 +105,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
     const [isLoaded, setIsLoaded] = useState(false);
     const [reloadCount, setReloadCount] = useState(0);
     const settingsSession = useRef(0);
+    const scrollAreaRef = useRef<HTMLDivElement>(null);
+    const committedThemeRef = useRef<string | null>(null);
+
+    const hasWorkspace = Boolean(workspacePath);
+    const workspaceName = useMemo(() => getWorkspaceLabel(workspacePath), [workspacePath]);
+
+    // Accurate per-section dirty tracking against loadedSettings
+    const dirtySections = useMemo<Partial<Record<SettingsSection, boolean>>>(() => {
+        if (!isLoaded) return {};
+        const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+        return {
+            configuration:
+                !same(settings.configuration, loadedSettings.configuration) ||
+                (hasWorkspace && Boolean(settings.autoApproveRunCommands) !== Boolean(loadedSettings.autoApproveRunCommands)),
+            account: !same(settings.account, loadedSettings.account),
+            localai: !same(settings.localAi, loadedSettings.localAi),
+            integrations:
+                !same(settings.integrationConfig, loadedSettings.integrationConfig) ||
+                (hasWorkspace && !same(settings.workspaceIntegrations, loadedSettings.workspaceIntegrations)),
+            storage: hasWorkspace && !same(settings.storage, loadedSettings.storage),
+            context:
+                hasWorkspace &&
+                (!same(settings.context, loadedSettings.context) ||
+                    Boolean(settings.allowGitIgnoredFiles) !== Boolean(loadedSettings.allowGitIgnoredFiles) ||
+                    (settings.warmupContextPrefetch ?? true) !== (loadedSettings.warmupContextPrefetch ?? true)),
+        };
+    }, [hasWorkspace, isLoaded, loadedSettings, settings]);
+
+    const hasChanges = useMemo(
+        () => Object.values(dirtySections).some(Boolean),
+        [dirtySections],
+    );
+
+    // Live theme preview while editing; restore saved theme on cancel/unmount
+    useEffect(() => {
+        if (!isOpen || !isLoaded || !themeContext) return;
+        themeContext.setThemeId(settings.configuration.theme);
+    }, [isOpen, isLoaded, settings.configuration.theme, themeContext]);
+
+    const restoreSavedTheme = useCallback(() => {
+        if (themeContext && committedThemeRef.current) {
+            themeContext.setThemeId(committedThemeRef.current);
+        }
+    }, [themeContext]);
+
+    useEffect(() => {
+        return () => {
+            if (themeContext && committedThemeRef.current) {
+                themeContext.setThemeId(committedThemeRef.current);
+            }
+        };
+    }, [themeContext]);
+
+    const closeWithoutSaving = useCallback(() => {
+        restoreSavedTheme();
+        setShowDiscardConfirm(false);
+        onClose();
+    }, [onClose, restoreSavedTheme]);
 
     // Intercept close requests: if there are unsaved changes, confirm before discarding.
     const requestClose = useCallback(() => {
@@ -75,23 +170,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
         if (hasChanges) {
             setShowDiscardConfirm(true);
         } else {
-            onClose();
+            closeWithoutSaving();
         }
-    }, [hasChanges, isSaving, onClose]);
-
-    useEffect(() => {
-        if (!isOpen) return;
-
-        const handleKeyDown = (e: KeyboardEvent) => {
-            // While the discard confirm is open, let it own Escape (it cancels itself).
-            if (e.key === 'Escape' && !showDiscardConfirm) {
-                requestClose();
-            }
-        };
-
-        document.addEventListener('keydown', handleKeyDown);
-        return () => document.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, showDiscardConfirm, requestClose]);
+    }, [closeWithoutSaving, hasChanges, isSaving]);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -104,16 +185,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
             setIsLoaded(false);
             setIsSaving(false);
             setError(null);
-            setHasChanges(false);
             setIntegrationRevision(null);
             try {
                 const [remoteSettings, localSettings, integrations] = await Promise.all([
                     invoke<RemoteAiConfig>('get_remote_ai_settings'),
                     invoke<LocalAiConfig>('get_local_ai_settings'),
                     invoke<IntegrationConfigSnapshot>('get_integration_settings')
-                        .catch(error => { throw new Error(i18n.t(integrationErrorKey(error))); }),
+                        .catch(err => { throw new Error(i18n.t(integrationErrorKey(err))); }),
                 ]);
-                let mergedSettings = {
+                let mergedSettings: SettingsState = {
                     ...defaultSettings,
                     ...backendRemoteToFrontend(remoteSettings),
                     ...backendLocalToFrontend(localSettings),
@@ -125,55 +205,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                             projectPath: workspacePath,
                         });
                         mergedSettings = { ...mergedSettings, ...projectSettingsFromBackend(backendSettings) };
-                    } catch (error) {
+                    } catch (err) {
                         // A new workspace has no settings yet. Corrupt or unreadable
                         // files must be reported instead of overwritten with defaults.
-                        if (error !== 'Settings file does not exist') throw error;
+                        if (err !== 'Settings file does not exist') throw err;
                     }
                 }
                 if (cancelled || session !== settingsSession.current) return;
+                committedThemeRef.current = mergedSettings.configuration.theme;
                 setSettings(mergedSettings);
                 setLoadedSettings(mergedSettings);
                 setIntegrationRevision(integrations.revision);
                 setIsLoaded(true);
                 setShowDiscardConfirm(false);
-            } catch (error) {
+            } catch (err) {
                 if (!cancelled && session === settingsSession.current) {
-                    setError(formatUnknownBackendError(error));
+                    setError(formatUnknownBackendError(err));
                 }
             } finally {
                 if (!cancelled && session === settingsSession.current) setIsLoading(false);
             }
         };
         void loadSettings();
-        return () => { cancelled = true; ++sessionRef.current; };
+        return () => {
+            cancelled = true;
+            ++sessionRef.current;
+        };
     }, [isOpen, workspacePath, reloadCount]);
 
     useEffect(() => {
         if (!isOpen) return;
-        setActiveSection(initialSection ?? 'configuration');
-    }, [initialSection, isOpen]);
+        setActiveSection(normalizeSection(initialSection, hasWorkspace));
+    }, [hasWorkspace, initialSection, isOpen]);
+
+    // Reset main scroll position when switching sections
+    useEffect(() => {
+        scrollAreaRef.current?.scrollTo({ top: 0 });
+    }, [activeSection]);
 
     const updateSettings = <K extends 'storage' | 'context' | 'privacy' | 'editor' | 'configuration' | 'account' | 'localAi'>(
         section: K,
-        updates: Partial<SettingsState[K]>
+        updates: Partial<SettingsState[K]>,
     ) => {
         setSettings(prev => ({
             ...prev,
             [section]: { ...prev[section], ...updates },
         }));
-        setHasChanges(true);
     };
 
     const syncSavedRemoteAccount = useCallback((remoteSettings: RemoteAiConfig) => {
-        const { account } = backendRemoteToFrontend(remoteSettings);
-        setSettings(prev => ({ ...prev, account }));
-        setLoadedSettings(prev => ({ ...prev, account }));
+        const { account, telegramBotToken } = backendRemoteToFrontend(remoteSettings);
+        setSettings(prev => ({ ...prev, account, ...(telegramBotToken !== undefined ? { telegramBotToken } : {}) }));
+        setLoadedSettings(prev => ({ ...prev, account, ...(telegramBotToken !== undefined ? { telegramBotToken } : {}) }));
     }, []);
+
+    const syncSavedRemoteToken = useCallback(async () => {
+        try {
+            const remoteSettings = await invoke<RemoteAiConfig>('get_remote_ai_settings');
+            const { telegramBotToken } = backendRemoteToFrontend(remoteSettings);
+            if (telegramBotToken !== undefined) {
+                setSettings(prev => ({ ...prev, telegramBotToken }));
+                setLoadedSettings(prev => ({ ...prev, telegramBotToken }));
+            }
+        } catch {
+            // Best-effort sync; keep existing state if backend call fails.
+        }
+    }, []);
+
+    const handleRevert = useCallback(() => {
+        if (isSaving || !isLoaded) return;
+        setSettings(loadedSettings);
+        setError(null);
+        restoreSavedTheme();
+    }, [isLoaded, isSaving, loadedSettings, restoreSavedTheme]);
 
     /** Saves every draft change and keeps Settings open. Resolves true once
      * everything is written, false when nothing was saved or saving failed. */
-    const saveChanges = async (): Promise<boolean> => {
+    const saveChanges = useCallback(async (): Promise<boolean> => {
         if (isSaving || isLoading || !isLoaded || !hasChanges || integrationRevision === null) return false;
         const session = settingsSession.current;
 
@@ -192,60 +300,140 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                 project: projectSettingsToBackend(value),
                 integrations: value.integrationConfig,
             });
-            await saveSettingsChanges(payload(settingsSnapshot), payload(loadedSettingsSnapshot), workspacePathSnapshot, integrationRevision, {
-                invoke: async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
-                    try { return await invoke<T>(command, args); }
-                    catch (error) {
-                        if (command === 'save_integration_settings') {
-                            throw Object.assign(new Error(i18n.t(integrationErrorKey(error))), { cause: error });
+            await saveSettingsChanges(
+                payload(settingsSnapshot),
+                payload(loadedSettingsSnapshot),
+                workspacePathSnapshot,
+                integrationRevision,
+                {
+                    invoke: async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
+                        try {
+                            return await invoke<T>(command, args);
+                        } catch (err) {
+                            if (command === 'save_integration_settings') {
+                                throw Object.assign(new Error(i18n.t(integrationErrorKey(err))), { cause: err });
+                            }
+                            throw err;
                         }
-                        throw error;
-                    }
+                    },
+                    emit: event => emit(event),
+                    changeLanguage: language => i18n.changeLanguage(normalizeAppLanguage(language)),
+                    integrationSaved: revision => {
+                        if (session === settingsSession.current) setIntegrationRevision(revision);
+                    },
+                    refreshModels,
                 },
-                emit: event => emit(event),
-                changeLanguage: language => i18n.changeLanguage(normalizeAppLanguage(language)),
-                integrationSaved: revision => {
-                    if (session === settingsSession.current) setIntegrationRevision(revision);
-                },
-                refreshModels,
-            });
+            );
 
             if (session !== settingsSession.current) return false;
+            committedThemeRef.current = settingsSnapshot.configuration.theme;
             setLoadedSettings(settingsSnapshot);
-            setHasChanges(false);
             return true;
-        } catch (error) {
-            if (session === settingsSession.current) setError(formatUnknownBackendError(error));
+        } catch (err) {
+            if (session === settingsSession.current) setError(formatUnknownBackendError(err));
             return false;
         } finally {
             if (session === settingsSession.current) setIsSaving(false);
         }
-    };
+    }, [hasChanges, integrationRevision, isLoaded, isLoading, isSaving, loadedSettings, onRefreshModels, settings, workspacePath]);
 
-    const handleSave = () => {
-        void saveChanges().then(saved => { if (saved) onClose(); });
-    };
+    const handleSaveAndClose = useCallback(() => {
+        void saveChanges().then(saved => {
+            if (saved) onClose();
+        });
+    }, [onClose, saveChanges]);
+
+    // Keyboard shortcuts: Escape to close/confirm, Cmd/Ctrl+S to save
+    useEffect(() => {
+        if (!isOpen) return;
+
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (showDiscardConfirm) return;
+            if (e.key === 'Escape') {
+                requestClose();
+                return;
+            }
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                if (hasChanges && !isSaving && !isLoading && isLoaded) {
+                    void saveChanges();
+                }
+            }
+        };
+
+        document.addEventListener('keydown', handleKeyDown);
+        return () => document.removeEventListener('keydown', handleKeyDown);
+    }, [hasChanges, isLoaded, isLoading, isOpen, isSaving, requestClose, saveChanges, showDiscardConfirm]);
 
     if (!isOpen) return null;
 
-    const sections: { id: SettingsSection; label: string; icon: React.ReactNode }[] = [
-        { id: 'configuration', label: t('settings.navigation.configuration'), icon: <Palette className="w-4 h-4" aria-hidden="true" /> },
-        { id: 'account', label: t('settings.navigation.account'), icon: <Key className="w-4 h-4" aria-hidden="true" /> },
-        { id: 'integrations', label: t('settings.navigation.integrations'), icon: <Server className="w-4 h-4" aria-hidden="true" /> },
-        { id: 'localai', label: t('settings.navigation.localAi'), icon: <Server className="w-4 h-4" aria-hidden="true" /> },
-        { id: 'storage', label: t('settings.navigation.storage'), icon: <Database className="w-4 h-4" aria-hidden="true" /> },
-        ...(workspacePath ? [
-            { id: 'context', label: t('settings.navigation.context'), icon: <Zap className="w-4 h-4" aria-hidden="true" /> },
-        ] as const : []),
-        { id: 'remote', label: t('settings.navigation.remote'), icon: <Smartphone className="w-4 h-4" aria-hidden="true" /> },
-        { id: 'about', label: t('settings.navigation.about'), icon: <Info className="w-4 h-4" aria-hidden="true" /> },
+    const generalNav: NavItem[] = [
+        { id: 'configuration', label: t('settings.navigation.configuration'), icon: <SlidersHorizontal className="h-4 w-4" aria-hidden="true" /> },
+        { id: 'account', label: t('settings.navigation.account'), icon: <KeyRound className="h-4 w-4" aria-hidden="true" /> },
     ];
 
+    const aiToolsNav: NavItem[] = [
+        { id: 'localai', label: t('settings.navigation.localAi'), icon: <Cpu className="h-4 w-4" aria-hidden="true" /> },
+        { id: 'integrations', label: t('settings.navigation.integrations'), icon: <Plug className="h-4 w-4" aria-hidden="true" /> },
+        { id: 'remote', label: t('settings.navigation.remote'), icon: <Smartphone className="h-4 w-4" aria-hidden="true" /> },
+    ];
+
+    const workspaceNav: NavItem[] = hasWorkspace
+        ? [
+            { id: 'context', label: t('settings.navigation.context'), icon: <Layers className="h-4 w-4" aria-hidden="true" /> },
+            { id: 'storage', label: t('settings.navigation.storage'), icon: <Database className="h-4 w-4" aria-hidden="true" /> },
+        ]
+        : [];
+
+    const aboutNav: NavItem = {
+        id: 'about',
+        label: t('settings.navigation.about'),
+        icon: <Info className="h-4 w-4" aria-hidden="true" />,
+    };
+
+    const renderNavButton = (item: NavItem) => {
+        const isActive = activeSection === item.id;
+        const isDirty = Boolean(dirtySections[item.id]);
+        return (
+            <button
+                type="button"
+                key={item.id}
+                onClick={() => setActiveSection(item.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`group relative flex w-full items-center justify-between gap-2 rounded-(--radius-control) px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-(--border-focus) cursor-pointer ${
+                    isActive
+                        ? 'bg-(--bg-active) font-medium text-(--fg-primary)'
+                        : 'text-(--fg-secondary) hover:bg-(--bg-surface)/70 hover:text-(--fg-primary)'
+                }`}
+            >
+                {isActive && (
+                    <span
+                        aria-hidden="true"
+                        className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-(--accent-ai)"
+                    />
+                )}
+                <span className="flex min-w-0 items-center gap-2.5">
+                    <span className={`shrink-0 transition-colors ${isActive ? 'text-(--accent-ai)' : 'text-(--fg-nav) group-hover:text-(--fg-secondary)'}`}>
+                        {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                </span>
+                {isDirty && (
+                    <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-(--accent-ai)"
+                        title={t('settings.unsavedChangesNotice')}
+                        aria-label={t('settings.unsavedChangesNotice')}
+                    />
+                )}
+            </button>
+        );
+    };
+
     return (
-        <div className="fixed inset-0 z-9999 flex items-center justify-center p-6">
+        <div className="fixed inset-0 z-9999 flex items-center justify-center p-4 sm:p-6 overscroll-contain">
             {/* Backdrop */}
             <div
-                className="absolute inset-0 bg-black/72"
+                className="absolute inset-0 bg-black/62 backdrop-blur-[2px]"
                 aria-hidden="true"
                 onClick={requestClose}
             />
@@ -255,152 +443,230 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby={titleId}
-                aria-describedby={subtitleId}
-                className="relative w-full max-w-[980px] h-[min(760px,92vh)] flex flex-col duration-150 rounded-(--panel-radius) border border-(--border-default) bg-(--bg-panel) shadow-(--shadow-xl) overflow-hidden"
+                className="relative flex h-[min(700px,88vh)] w-full max-w-[920px] flex-col overflow-hidden rounded-(--radius-dialog) border border-(--border-default) bg-(--bg-editor) shadow-(--shadow-xl) overscroll-contain"
             >
-                {/* Header */}
-                <div className="flex items-start justify-between px-6 py-4 border-b border-(--border-default) bg-[color-mix(in_srgb,var(--bg-panel)_82%,var(--bg-surface))]">
-                    <div>
-                        <h2 id={titleId} className="text-lg font-semibold text-(--fg-primary)">{t('settings.title')}</h2>
-                        <p id={subtitleId} className="text-xs text-(--fg-tertiary) mt-0.5">{t('settings.subtitle')}</p>
-                    </div>
-                    <button
-                        type="button"
-                        onClick={requestClose}
-                        aria-label={t('common.close')}
-                        className="rounded-[calc(var(--panel-radius)*0.35)] p-1.5 text-(--fg-tertiary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) transition-colors"
-                    >
-                        <X className="w-5 h-5" aria-hidden="true" />
-                    </button>
-                </div>
-
-                {/* Content */}
-                <div className="flex flex-1 overflow-hidden">
+                {/* Body: Sidebar + Content */}
+                <div className="flex min-h-0 flex-1 overflow-hidden">
                     {/* Sidebar */}
-                    <div className="w-56 border-r border-(--border-default) py-3 px-2 bg-[color-mix(in_srgb,var(--bg-app)_82%,var(--bg-panel))]">
-                        {sections.map(section => (
-                            <button
-                                type="button"
-                                key={section.id}
-                                onClick={() => setActiveSection(section.id)}
-                                aria-current={activeSection === section.id ? 'page' : undefined}
-                                className={`w-full flex items-center justify-between gap-3 rounded-[calc(var(--panel-radius)*0.65)] px-3 py-2.5 text-sm transition-colors border ${activeSection === section.id
-                                    ? 'bg-(--bg-active) text-(--fg-primary) border-(--border-focus)'
-                                    : 'text-(--fg-secondary) border-transparent hover:bg-(--bg-surface) hover:text-(--fg-primary)'
-                                    }`}
-                            >
-                                <span className="flex items-center gap-2.5">
-                                    {section.icon}
-                                    {section.label}
-                                </span>
-                                {activeSection === section.id && <ChevronRight className="w-3.5 h-3.5 text-(--accent-ai)" aria-hidden="true" />}
-                            </button>
-                        ))}
-                    </div>
+                    <aside className="flex w-52 shrink-0 flex-col border-r border-(--border-default) bg-(--bg-panel) select-none">
+                        <div className="px-4 pt-4 pb-3">
+                            <h2 id={titleId} className="text-[14px] font-semibold tracking-[-0.01em] text-(--fg-primary)">
+                                {t('settings.title')}
+                            </h2>
+                        </div>
 
-                    {/* Main Content */}
-                    <ScrollArea className="flex-1 p-6 bg-(--bg-editor)">
-                        {isLoading ? (
-                            <div role="status" aria-live="polite" aria-label={t('common.loading')} className="flex items-center justify-center h-full">
-                                <Loader2 aria-hidden="true" className="w-6 h-6 text-(--fg-tertiary) animate-spin" />
-                            </div>
-                        ) : (
-                            <>
-                                {error && (
-                                    <div role="alert" className="mb-4 rounded-[calc(var(--panel-radius)*0.75)] border border-[color-mix(in_srgb,var(--state-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--state-danger)_10%,transparent)] p-3 text-sm text-(--state-danger)">
-                                        {error}
+                        <nav
+                            aria-label={t('settings.title')}
+                            className="flex flex-1 flex-col justify-between overflow-y-auto px-2.5 pb-3"
+                        >
+                            <div className="space-y-4">
+                                <div className="space-y-0.5">
+                                    <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.09em] text-(--fg-tertiary)">
+                                        {t('settings.navigationGroups.general')}
+                                    </div>
+                                    {generalNav.map(renderNavButton)}
+                                </div>
+
+                                <div className="space-y-0.5">
+                                    <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.09em] text-(--fg-tertiary)">
+                                        {t('settings.navigationGroups.aiAndTools')}
+                                    </div>
+                                    {aiToolsNav.map(renderNavButton)}
+                                </div>
+
+                                {workspaceNav.length > 0 && (
+                                    <div className="space-y-0.5">
+                                        <div
+                                            className="flex items-center justify-between gap-1 px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.09em] text-(--fg-tertiary)"
+                                            title={workspacePath ?? undefined}
+                                        >
+                                            <span className="truncate">{t('settings.navigationGroups.workspace')}</span>
+                                            {workspaceName && (
+                                                <span className="max-w-[84px] truncate font-normal normal-case tracking-normal text-(--fg-tertiary)/80">
+                                                    {workspaceName}
+                                                </span>
+                                            )}
+                                        </div>
+                                        {workspaceNav.map(renderNavButton)}
                                     </div>
                                 )}
-                                {!isLoaded ? <button type="button" className="mb-4 text-sm text-(--accent-ai)" onClick={() => setReloadCount(value => value + 1)}>
-                                    {t('settings.retryLoading')}
-                                </button> : null}
-                                <fieldset disabled={isSaving || !isLoaded} className="min-w-0 disabled:opacity-60">
-                                    {activeSection === 'integrations' && (
-                                        <IntegrationSettings config={settings.integrationConfig} revision={integrationRevision}
-                                            workspace={settings.workspaceIntegrations} onWorkspaceChange={workspaceIntegrations => {
-                                                setSettings(previous => ({ ...previous, workspaceIntegrations })); setHasChanges(true);
-                                            }}
-                                            workspacePath={workspacePath} canTest={isLoaded && !hasChanges && !isSaving}
-                                            saveFirst={isLoaded && hasChanges && !isSaving && integrationRevision !== null ? saveChanges : undefined} onChange={integrationConfig => {
-                                            setSettings(previous => ({ ...previous, integrationConfig }));
-                                            setHasChanges(true);
-                                        }} />
+                            </div>
+
+                            <div className="mt-4 border-t border-(--border-subtle) pt-2.5">
+                                {renderNavButton(aboutNav)}
+                            </div>
+                        </nav>
+                    </aside>
+
+                    {/* Main Content Column */}
+                    <div className="relative flex min-w-0 flex-1 flex-col bg-(--bg-editor)">
+                        {/* Floating Close Button aligned with section header */}
+                        <button
+                            type="button"
+                            onClick={requestClose}
+                            aria-label={t('common.close')}
+                            className="absolute right-4 top-3.5 z-10 rounded-(--radius-control) p-1.5 text-(--fg-tertiary) transition-colors duration-150 hover:bg-(--bg-surface-hover) hover:text-(--fg-primary) focus:outline-none focus-visible:ring-2 focus-visible:ring-(--border-focus) cursor-pointer"
+                        >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                        </button>
+
+                        <ScrollArea ref={scrollAreaRef} className="flex-1 px-6 py-5">
+                            {isLoading ? (
+                                <div role="status" aria-live="polite" aria-label={t('common.loading')} className="space-y-6 pt-1">
+                                    <div className="space-y-2 border-b border-(--border-subtle) pb-4">
+                                        <div className="h-5 w-36 rounded bg-(--bg-surface) animate-pulse" />
+                                        <div className="h-3.5 w-64 rounded bg-(--bg-surface)/70 animate-pulse" />
+                                    </div>
+                                    <div className="space-y-3">
+                                        <div className="h-3 w-20 rounded bg-(--bg-surface)/60 animate-pulse" />
+                                        <div className="h-28 rounded-(--radius-dialog) border border-(--border-subtle) bg-(--bg-panel)/50 animate-pulse" />
+                                    </div>
+                                    <div className="space-y-3">
+                                        <div className="h-3 w-24 rounded bg-(--bg-surface)/60 animate-pulse" />
+                                        <div className="h-20 rounded-(--radius-dialog) border border-(--border-subtle) bg-(--bg-panel)/50 animate-pulse" />
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="mx-auto max-w-[640px] pr-2">
+                                    {error && (
+                                        <SettingsAlert tone="danger" className="mb-4 flex items-center justify-between gap-3">
+                                            <span>{error}</span>
+                                            {!isLoaded && (
+                                                <button
+                                                    type="button"
+                                                    className="shrink-0 font-medium underline underline-offset-2 hover:brightness-110 cursor-pointer"
+                                                    onClick={() => setReloadCount(value => value + 1)}
+                                                >
+                                                    {t('settings.retryLoading')}
+                                                </button>
+                                            )}
+                                        </SettingsAlert>
                                     )}
-                                    {activeSection === 'configuration' && (
-                                        <ConfigurationSettings
-                                            settings={settings.configuration}
-                                            autoApproveRunCommands={settings.autoApproveRunCommands || false}
-                                            onChange={(updates) => updateSettings('configuration', updates)}
-                                            onAutoApproveRunCommandsChange={(value) => {
-                                                setSettings(prev => ({ ...prev, autoApproveRunCommands: value }));
-                                                setHasChanges(true);
-                                            }}
-                                        />
+                                    {!isLoaded && !error && (
+                                        <div className="mb-4">
+                                            <button
+                                                type="button"
+                                                className="text-xs font-medium text-(--accent-ai) hover:underline cursor-pointer"
+                                                onClick={() => setReloadCount(value => value + 1)}
+                                            >
+                                                {t('settings.retryLoading')}
+                                            </button>
+                                        </div>
                                     )}
-                                    {activeSection === 'storage' && (
-                                        <StorageSettings
-                                            settings={settings.storage}
-                                            onChange={(updates) => updateSettings('storage', updates)}
-                                        />
-                                    )}
-                                    {activeSection === 'localai' && (
-                                        <LocalAiSettings
-                                            settings={settings.localAi}
-                                            onChange={(updates) => updateSettings('localAi', updates)}
-                                            onRefreshModels={onRefreshModels}
-                                        />
-                                    )}
-                                    {activeSection === 'context' && (
-                                        <ContextSettings
-                                            settings={settings.context}
-                                            onChange={(updates) => updateSettings('context', updates)}
-                                            allowGitIgnoredFiles={settings.allowGitIgnoredFiles || false}
-                                            onAllowGitIgnoredFilesChange={(value) => {
-                                                setSettings(prev => ({ ...prev, allowGitIgnoredFiles: value }));
-                                                setHasChanges(true);
-                                            }}
-                                            warmupContextPrefetch={settings.warmupContextPrefetch ?? true}
-                                            onWarmupContextPrefetchChange={(value) => {
-                                                setSettings(prev => ({ ...prev, warmupContextPrefetch: value }));
-                                                setHasChanges(true);
-                                            }}
-                                        />
-                                    )}
-                                    {activeSection === 'account' && (
-                                        <AccountSettings
-                                            settings={settings.account}
-                                            onChange={(updates) => updateSettings('account', updates)}
-                                            onConnected={syncSavedRemoteAccount}
-                                        />
-                                    )}
-                                    {activeSection === 'remote' && <RemoteSettings />}
-                                    {activeSection === 'about' && <AboutSettings />}
-                                </fieldset>
-                            </>
-                        )}
-                    </ScrollArea>
+                                    <fieldset disabled={isSaving || !isLoaded} className="min-w-0 disabled:opacity-60">
+                                        {activeSection === 'configuration' && (
+                                            <ConfigurationSettings
+                                                settings={settings.configuration}
+                                                autoApproveRunCommands={settings.autoApproveRunCommands || false}
+                                                workspacePath={workspacePath}
+                                                onChange={(updates) => updateSettings('configuration', updates)}
+                                                onAutoApproveRunCommandsChange={(value) => {
+                                                    setSettings(prev => ({ ...prev, autoApproveRunCommands: value }));
+                                                }}
+                                            />
+                                        )}
+                                        {activeSection === 'account' && (
+                                            <AccountSettings
+                                                settings={settings.account}
+                                                onChange={(updates) => updateSettings('account', updates)}
+                                                onConnected={syncSavedRemoteAccount}
+                                            />
+                                        )}
+                                        {activeSection === 'localai' && (
+                                            <LocalAiSettings
+                                                settings={settings.localAi}
+                                                onChange={(updates) => updateSettings('localAi', updates)}
+                                                onRefreshModels={onRefreshModels}
+                                            />
+                                        )}
+                                        {activeSection === 'integrations' && (
+                                            <IntegrationSettings
+                                                config={settings.integrationConfig}
+                                                revision={integrationRevision}
+                                                workspace={settings.workspaceIntegrations}
+                                                onWorkspaceChange={workspaceIntegrations => {
+                                                    setSettings(previous => ({ ...previous, workspaceIntegrations }));
+                                                }}
+                                                workspacePath={workspacePath}
+                                                canTest={isLoaded && !hasChanges && !isSaving}
+                                                saveFirst={isLoaded && hasChanges && !isSaving && integrationRevision !== null ? saveChanges : undefined}
+                                                onChange={integrationConfig => {
+                                                    setSettings(previous => ({ ...previous, integrationConfig }));
+                                                }}
+                                            />
+                                        )}
+                                        {activeSection === 'storage' && hasWorkspace && (
+                                            <StorageSettings
+                                                settings={settings.storage}
+                                                onChange={(updates) => updateSettings('storage', updates)}
+                                            />
+                                        )}
+                                        {activeSection === 'context' && hasWorkspace && (
+                                            <ContextSettings
+                                                settings={settings.context}
+                                                onChange={(updates) => updateSettings('context', updates)}
+                                                allowGitIgnoredFiles={settings.allowGitIgnoredFiles || false}
+                                                onAllowGitIgnoredFilesChange={(value) => {
+                                                    setSettings(prev => ({ ...prev, allowGitIgnoredFiles: value }));
+                                                }}
+                                                warmupContextPrefetch={settings.warmupContextPrefetch ?? true}
+                                                onWarmupContextPrefetchChange={(value) => {
+                                                    setSettings(prev => ({ ...prev, warmupContextPrefetch: value }));
+                                                }}
+                                            />
+                                        )}
+                                        {activeSection === 'remote' && (
+                                            <RemoteSettings onTokenChanged={syncSavedRemoteToken} />
+                                        )}
+                                        {activeSection === 'about' && <AboutSettings />}
+                                    </fieldset>
+                                </div>
+                            )}
+                        </ScrollArea>
+                    </div>
                 </div>
 
                 {/* Footer */}
-                <div className="flex items-center justify-between gap-3 px-6 py-3 border-t border-(--border-default) bg-[color-mix(in_srgb,var(--bg-panel)_84%,var(--bg-surface))]">
-                    <div className="text-xs text-(--fg-tertiary)">
-                        {!isLoaded ? t('settings.loadingNotice') : hasChanges ? t('settings.unsavedChangesNotice') : t('settings.allChangesSaved')}
+                <div className="flex items-center justify-between gap-3 border-t border-(--border-default) bg-(--bg-panel) px-4 py-2.5">
+                    <div className="flex items-center gap-2.5 text-xs text-(--fg-tertiary)">
+                        {!isLoaded ? (
+                            <span>{t('settings.loadingNotice')}</span>
+                        ) : hasChanges ? (
+                            <>
+                                <span className="inline-flex items-center gap-1.5 text-(--fg-secondary)">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-(--accent-ai)" aria-hidden="true" />
+                                    {t('settings.unsavedChangesNotice')}
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={handleRevert}
+                                    disabled={isSaving}
+                                    className="inline-flex items-center gap-1 rounded-(--radius-control) px-1.5 py-0.5 text-xs text-(--fg-tertiary) transition-colors hover:bg-(--bg-surface-hover) hover:text-(--fg-primary) disabled:opacity-50 cursor-pointer"
+                                >
+                                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                    {t('settings.revertChanges')}
+                                </button>
+                            </>
+                        ) : (
+                            <span>{t('settings.allChangesSaved')}</span>
+                        )}
                     </div>
+
                     <div className="flex items-center gap-2">
                         <button
                             type="button"
                             onClick={requestClose}
-                            className="rounded-[calc(var(--panel-radius)*0.65)] px-4 py-2 text-sm font-medium text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--bg-surface-hover) transition-colors"
+                            className={settingsSubtleButtonClass + ' border-transparent px-3 py-1.5 text-[13px]'}
                         >
                             {hasChanges ? t('common.cancel') : t('common.close')}
                         </button>
                         <button
                             type="button"
-                            onClick={handleSave}
+                            onClick={handleSaveAndClose}
                             disabled={!hasChanges || isSaving || isLoading || !isLoaded}
-                            className="flex items-center gap-2 rounded-[calc(var(--panel-radius)*0.65)] bg-(--accent-ai) px-4 py-2 text-sm font-medium text-(--fg-bright) transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                            className={settingsPrimaryButtonClass}
                         >
-                            {isSaving && <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />}
+                            {isSaving && <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />}
                             {isSaving ? t('statusBar.saving') : t('settings.saveChanges')}
                         </button>
                     </div>
@@ -414,7 +680,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, i
                 confirmLabel={t('settings.discardChanges.confirm')}
                 cancelLabel={t('settings.discardChanges.keepEditing')}
                 confirmVariant="danger"
-                onConfirm={() => { setShowDiscardConfirm(false); onClose(); }}
+                onConfirm={closeWithoutSaving}
                 onCancel={() => setShowDiscardConfirm(false)}
             />
         </div>
