@@ -652,6 +652,224 @@ mod tests {
         assert!(validate_path_under_skill_directories(&link, &authorized).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn workspace_reads_reject_symlink_escapes_and_allow_internal_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let docs = workspace.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let outside_secret = root.path().join("secret.txt");
+        fs::write(&outside_secret, "TOP-SECRET-OUTSIDE-WORKSPACE").unwrap();
+        symlink(&outside_secret, docs.join("notes.md")).unwrap();
+
+        let inside_file = workspace.join("real.md");
+        fs::write(&inside_file, "inside workspace").unwrap();
+        symlink(&inside_file, docs.join("internal.md")).unwrap();
+
+        let read_escape = execute_tool(&workspace, "read_file", r#"{"path":"docs/notes.md"}"#);
+        assert!(
+            !read_escape.success,
+            "read_file must reject symlink escaping workspace"
+        );
+        assert!(!read_escape.content.contains("TOP-SECRET-OUTSIDE-WORKSPACE"));
+
+        let range_escape = execute_tool(
+            &workspace,
+            "read_file_range",
+            r#"{"path":"docs/notes.md","start_line":1,"end_line":10}"#,
+        );
+        assert!(
+            !range_escape.success,
+            "read_file_range must reject symlink escaping workspace"
+        );
+
+        let traversal = execute_tool(&workspace, "read_file", r#"{"path":"../secret.txt"}"#);
+        assert!(!traversal.success, "plain traversal must remain rejected");
+
+        let read_internal = execute_tool(&workspace, "read_file", r#"{"path":"docs/internal.md"}"#);
+        assert!(
+            read_internal.success,
+            "internal symlink inside workspace should remain readable: {:?}",
+            read_internal.error
+        );
+        assert!(read_internal.content.contains("inside workspace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_writes_and_edits_reject_symlink_dangling_and_loop_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let outside_existing = root.path().join("bashrc");
+        fs::write(&outside_existing, "original").unwrap();
+        symlink(&outside_existing, workspace.join("link_existing")).unwrap();
+
+        let outside_missing = root.path().join("autostart/evil.desktop");
+        symlink(&outside_missing, workspace.join("link_dangling")).unwrap();
+
+        symlink(workspace.join("loop_b"), workspace.join("loop_a")).unwrap();
+        symlink(workspace.join("loop_a"), workspace.join("loop_b")).unwrap();
+
+        let write_existing = execute_tool(
+            &workspace,
+            "write_file",
+            r#"{"path":"link_existing","content":"pwned"}"#,
+        );
+        assert!(!write_existing.success);
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "original");
+
+        let write_dangling = execute_tool(
+            &workspace,
+            "write_file",
+            r#"{"path":"link_dangling","content":"pwned"}"#,
+        );
+        assert!(!write_dangling.success);
+        assert!(!outside_missing.exists());
+
+        let write_traversal = execute_tool(
+            &workspace,
+            "write_file",
+            r#"{"path":"../new_outside/evil.txt","content":"pwned"}"#,
+        );
+        assert!(!write_traversal.success);
+        assert!(!root.path().join("new_outside/evil.txt").exists());
+
+        let edit_existing = execute_tool(
+            &workspace,
+            "edit_file",
+            r#"{"path":"link_existing","old_content":"original","new_content":"pwned"}"#,
+        );
+        assert!(!edit_existing.success);
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "original");
+
+        let patch_existing = execute_tool(
+            &workspace,
+            "apply_patch",
+            r#"{"path":"link_existing","old_content":"original","new_content":"pwned"}"#,
+        );
+        assert!(!patch_existing.success);
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "original");
+
+        let loop_res = super::resolve_path_in_workspace(&workspace, std::path::Path::new("loop_a"));
+        assert!(loop_res.is_err(), "symlink loop must be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_search_listing_and_fs_tools_enforce_containment() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside_dir = root.path().join("outside_dir");
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("secret.txt");
+        fs::write(&outside_file, "needle-secret").unwrap();
+        symlink(&outside_dir, workspace.join("dir_link")).unwrap();
+        symlink(&outside_file, workspace.join("sub/file_link.txt")).unwrap();
+
+        let inside_file = workspace.join("keep.txt");
+        fs::write(&inside_file, "keep").unwrap();
+        symlink(&inside_file, workspace.join("internal_link.txt")).unwrap();
+
+        assert!(!execute_tool(&workspace, "list_directory", r#"{"path":"dir_link"}"#).success);
+        assert!(
+            !execute_tool(&workspace, "get_workspace_structure", r#"{"path":"dir_link"}"#).success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "grep_search",
+                r#"{"pattern":"needle","path":"dir_link"}"#
+            )
+            .success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "find_files",
+                r#"{"pattern":"secret","path":"dir_link"}"#
+            )
+            .success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "find_files",
+                &serde_json::json!({"pattern": "secret", "path": outside_dir}).to_string()
+            )
+            .success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "find_files_glob",
+                r#"{"pattern":"../outside_dir/*.txt"}"#
+            )
+            .success
+        );
+        let glob_res = execute_tool(&workspace, "find_files_glob", r#"{"pattern":"**/*.txt"}"#);
+        assert!(glob_res.success);
+        assert!(!glob_res.content.contains("secret.txt"));
+
+        assert!(
+            !execute_tool(&workspace, "create_directory", r#"{"path":"../escaped_dir"}"#).success
+        );
+        assert!(!root.path().join("escaped_dir").exists());
+
+        assert!(!execute_tool(&workspace, "get_file_info", r#"{"path":"sub/file_link.txt"}"#).success);
+        assert!(
+            !execute_tool(
+                &workspace,
+                "get_file_info",
+                &serde_json::json!({"path": outside_file}).to_string()
+            )
+            .success
+        );
+
+        assert!(
+            !execute_tool(
+                &workspace,
+                "copy_file",
+                r#"{"source":"sub/file_link.txt","destination":"stolen.txt"}"#
+            )
+            .success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "copy_file",
+                r#"{"source":"sub","destination":"copied_sub"}"#
+            )
+            .success
+        );
+        assert!(
+            !execute_tool(
+                &workspace,
+                "move_file",
+                r#"{"source":"keep.txt","destination":"../moved_outside.txt"}"#
+            )
+            .success
+        );
+        assert!(!execute_tool(&workspace, "delete_file", r#"{"path":"sub/file_link.txt"}"#).success);
+
+        // Deleting a valid internal symlink removes the link and preserves its target.
+        let del_internal = execute_tool(&workspace, "delete_file", r#"{"path":"internal_link.txt"}"#);
+        assert!(del_internal.success, "{:?}", del_internal.error);
+        assert!(fs::symlink_metadata(workspace.join("internal_link.txt")).is_err());
+        assert!(inside_file.exists());
+    }
+
     fn test_symbol(
         id: &str,
         name: &str,
@@ -3667,60 +3885,143 @@ pub fn execute_tool_with_editor<R: tauri::Runtime>(
     }
 }
 
-/// Resolve a path (potentially relative) to an absolute path under the workspace.
-/// This handles edge cases like ".", "./src", "src/utils" by prepending workspace root.
-/// Does NOT require the path to exist (useful for write operations).
-fn resolve_path_in_workspace(workspace_root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let ws = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("cannot canonicalize workspace: {}", e))?;
+const MAX_SYMLINK_DEPTH: usize = 40;
 
-    // Handle relative paths by joining with workspace root
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        ws.join(path)
-    };
-
-    // Normalize the path by resolving . and .. components without requiring existence
-    let normalized = normalize_path(&candidate);
-
-    // Validate the normalized path is under workspace
-    if !normalized.starts_with(&ws) {
-        return Err(format!(
-            "path is outside workspace (workspace: {}, resolved: {})",
-            ws.display(),
-            normalized.display()
-        ));
-    }
-
-    Ok(normalized)
+enum OwnedPathComponent {
+    Prefix(std::ffi::OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
 }
 
-/// Normalize a path by resolving . and .. components without requiring the path to exist.
-/// This is similar to canonicalize but works for non-existent paths.
-fn normalize_path(path: &Path) -> PathBuf {
+fn push_path_components_front(
+    queue: &mut std::collections::VecDeque<OwnedPathComponent>,
+    path: &Path,
+) {
     use std::path::Component;
 
-    let mut normalized = PathBuf::new();
-
+    let mut parts = Vec::new();
     for component in path.components() {
+        let owned = match component {
+            Component::Prefix(p) => OwnedPathComponent::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedPathComponent::RootDir,
+            Component::CurDir => OwnedPathComponent::CurDir,
+            Component::ParentDir => OwnedPathComponent::ParentDir,
+            Component::Normal(s) => OwnedPathComponent::Normal(s.to_os_string()),
+        };
+        parts.push(owned);
+    }
+    for part in parts.into_iter().rev() {
+        queue.push_front(part);
+    }
+}
+
+/// Resolve an absolute candidate path component-by-component, following both
+/// existing and dangling symlinks so no symlink (intermediate, final, or
+/// dangling) can disguise a target outside the workspace.
+fn resolve_candidate_following_symlinks(candidate: &Path) -> Result<PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let mut remaining = VecDeque::new();
+    push_path_components_front(&mut remaining, candidate);
+
+    let mut current = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(component) = remaining.pop_front() {
         match component {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
+            OwnedPathComponent::Prefix(prefix) => {
+                current.push(prefix);
             }
-            Component::Normal(c) => normalized.push(c),
+            OwnedPathComponent::RootDir => {
+                current.push(Component::RootDir.as_os_str());
+            }
+            OwnedPathComponent::CurDir => {}
+            OwnedPathComponent::ParentDir => {
+                current.pop();
+            }
+            OwnedPathComponent::Normal(part) => {
+                let next = current.join(&part);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_SYMLINK_DEPTH {
+                            return Err(format!(
+                                "too many levels of symbolic links while resolving {}",
+                                candidate.display()
+                            ));
+                        }
+                        let link_target = fs::read_link(&next).map_err(|e| {
+                            format!("cannot read symlink {}: {}", next.display(), e)
+                        })?;
+                        if link_target.is_absolute() {
+                            current.clear();
+                        } else if link_target.has_root() {
+                            let prefix = current.components().find_map(|c| match c {
+                                Component::Prefix(p) => Some(p.as_os_str().to_os_string()),
+                                _ => None,
+                            });
+                            current.clear();
+                            if let Some(p) = prefix {
+                                current.push(p);
+                            }
+                        }
+                        push_path_components_front(&mut remaining, &link_target);
+                    }
+                    Ok(_) => {
+                        current = next;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        current = next;
+                    }
+                    Err(err) => {
+                        return Err(format!("cannot inspect path {}: {}", next.display(), err));
+                    }
+                }
+            }
         }
     }
 
-    normalized
+    // Canonicalize the deepest existing ancestor (or `current` itself if it exists)
+    // so platform-specific representations (e.g. Windows verbatim prefixes or macOS
+    // case normalization) match `fs::canonicalize(workspace_root)`.
+    let mut existing = current.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+
+    if existing.exists() {
+        let mut canonical = fs::canonicalize(existing)
+            .map_err(|e| format!("cannot canonicalize {}: {}", existing.display(), e))?;
+        for part in tail.into_iter().rev() {
+            canonical.push(part);
+        }
+        Ok(canonical)
+    } else {
+        Ok(current)
+    }
 }
 
-/// Use resolve_path_in_workspace for paths that may not exist yet.
-fn validate_path_under_workspace(workspace_root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let ws = fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
+/// Resolve a path (potentially relative) to a canonicalized absolute path under
+/// the workspace. Resolves `.`, `..`, and all symlinks (including dangling
+/// symlinks), and rejects any target outside the workspace.
+/// Does NOT require the target path to exist (suitable for write operations).
+pub(crate) fn resolve_path_in_workspace(
+    workspace_root: &Path,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let ws = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("cannot canonicalize workspace: {}", e))?;
 
     let candidate = if path.is_absolute() {
         path.to_path_buf()
@@ -3728,26 +4029,64 @@ fn validate_path_under_workspace(workspace_root: &Path, path: &Path) -> Result<P
         ws.join(path)
     };
 
-    // First check if the path exists (without following symlinks)
-    if !candidate.exists() {
-        return Err(format!("path does not exist: {}", candidate.display()));
-    }
+    let resolved = resolve_candidate_following_symlinks(&candidate)?;
 
-    // For symlinks, we want to validate the link location, not the target
-    // This allows symlinks inside the workspace even if they point outside
-    let normalized = normalize_path(&candidate);
-
-    // Validate the normalized path is under workspace
-    if !normalized.starts_with(&ws) {
+    if !resolved.starts_with(&ws) {
         return Err(format!(
-            "path is outside workspace (workspace: {}, path: {})",
+            "path is outside workspace (workspace: {}, resolved: {})",
             ws.display(),
-            normalized.display()
+            resolved.display()
         ));
     }
 
-    // Return the normalized path (not canonicalized) to preserve symlinks
-    Ok(normalized)
+    Ok(resolved)
+}
+
+/// Resolve a workspace path for entry-level operations (like delete or rename)
+/// where an in-workspace symlink should operate on the link itself rather than
+/// its target, while still rejecting any symlink whose target escapes the
+/// workspace.
+pub(crate) fn resolve_link_entry_in_workspace(
+    workspace_root: &Path,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let ws = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("cannot canonicalize workspace: {}", e))?;
+    let resolved_target = resolve_path_in_workspace(workspace_root, path)?;
+
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        ws.join(path)
+    };
+
+    if let Some(std::path::Component::Normal(file_name)) = candidate.components().next_back() {
+        if let Some(parent) = candidate.parent() {
+            let resolved_parent = resolve_path_in_workspace(workspace_root, parent)?;
+            let entry_path = resolved_parent.join(file_name);
+            if entry_path.starts_with(&ws) {
+                return Ok(entry_path);
+            }
+        }
+    }
+
+    Ok(resolved_target)
+}
+
+/// Validate an existing path under the workspace, resolving symlinks and
+/// rejecting any target that falls outside the workspace.
+/// Use `resolve_path_in_workspace` for paths that may not exist yet.
+pub(crate) fn validate_path_under_workspace(
+    workspace_root: &Path,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_path_in_workspace(workspace_root, path)?;
+
+    if !resolved.exists() {
+        return Err(format!("path does not exist: {}", resolved.display()));
+    }
+
+    Ok(resolved)
 }
 
 fn validate_read_path(workspace_root: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -9744,9 +10083,16 @@ fn find_files(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) 
         return ToolResult::err("missing required arg: pattern");
     };
 
-    let search_path = get_str_arg(args, &["path"])
-        .map(|p| workspace_root.join(p))
-        .unwrap_or_else(|| workspace_root.to_path_buf());
+    let ws = match fs::canonicalize(workspace_root) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
+    };
+
+    let base_arg = get_str_arg(args, &["path"]).unwrap_or_else(|| ".".to_string());
+    let search_path = match validate_path_under_workspace(workspace_root, Path::new(&base_arg)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
 
     let max_depth = args
         .get("max_depth")
@@ -9755,15 +10101,17 @@ fn find_files(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) 
 
     let mut results = Vec::new();
     let walker = if let Some(depth) = max_depth {
-        WalkDir::new(&search_path).max_depth(depth)
-    } else {
         WalkDir::new(&search_path)
+            .follow_links(false)
+            .max_depth(depth)
+    } else {
+        WalkDir::new(&search_path).follow_links(false)
     };
 
     for entry in walker.into_iter().filter_map(|e| e.ok()) {
         if let Some(name) = entry.file_name().to_str() {
             if name.contains(pattern.as_str()) {
-                if let Ok(rel_path) = entry.path().strip_prefix(workspace_root) {
+                if let Ok(rel_path) = entry.path().strip_prefix(&ws) {
                     results.push(rel_path.display().to_string());
                 }
             }
@@ -9778,20 +10126,27 @@ fn find_files_glob(workspace_root: &Path, args: &HashMap<String, serde_json::Val
         return ToolResult::err("missing required arg: pattern");
     };
 
-    // Optional base path within workspace
-    let search_base = get_str_arg(args, &["path"])
-        .map(|p| workspace_root.join(p))
-        .unwrap_or_else(|| workspace_root.to_path_buf());
-
-    // Resolve base path
-    let abs_base = match fs::canonicalize(&search_base) {
+    let ws = match fs::canonicalize(workspace_root) {
         Ok(p) => p,
-        Err(_) => search_base,
+        Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
+    };
+
+    // Optional base path within workspace
+    let base_arg = get_str_arg(args, &["path"]).unwrap_or_else(|| ".".to_string());
+    let abs_base = match validate_path_under_workspace(workspace_root, Path::new(&base_arg)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
     };
 
     // Safest way:
     // If pattern starts with /, assume it's relative to workspace root (ignore leading /)
     let clean_pattern = pattern.trim_start_matches('/');
+    if clean_pattern
+        .split(['/', '\\'])
+        .any(|component| component == "..")
+    {
+        return ToolResult::err("glob pattern cannot contain parent directory traversal ('..')");
+    }
 
     // Combine base and pattern
     let full_pattern = abs_base.join(clean_pattern);
@@ -9807,7 +10162,7 @@ fn find_files_glob(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     const MAX_RESULTS: usize = 200;
 
     let options = glob::MatchOptions {
-        case_sensitive: case_sensitive,
+        case_sensitive,
         require_literal_separator: false,
         require_literal_leading_dot: false,
     };
@@ -9817,15 +10172,19 @@ fn find_files_glob(workspace_root: &Path, args: &HashMap<String, serde_json::Val
             for entry in paths {
                 match entry {
                     Ok(path) => {
-                        if path.is_file() {
-                            let rel = path
-                                .strip_prefix(workspace_root)
-                                .unwrap_or(&path)
-                                .to_string_lossy()
-                                .to_string();
-                            matches.push(rel);
-                            count += 1;
+                        let Ok(canonical) = fs::canonicalize(&path) else {
+                            continue;
+                        };
+                        if !canonical.starts_with(&ws) || !canonical.is_file() {
+                            continue;
                         }
+                        let rel = canonical
+                            .strip_prefix(&ws)
+                            .unwrap_or(&canonical)
+                            .to_string_lossy()
+                            .to_string();
+                        matches.push(rel);
+                        count += 1;
                     }
                     Err(e) => eprintln!("Glob error: {:?}", e),
                 }
@@ -9857,7 +10216,10 @@ fn create_directory(
         return ToolResult::err("missing required arg: path");
     };
 
-    let path = workspace_root.join(path_str);
+    let path = match resolve_path_in_workspace(workspace_root, Path::new(&path_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
     match fs::create_dir_all(&path) {
         Ok(_) => ToolResult::ok(format!("Created directory: {}", path.display())),
         Err(e) => ToolResult::err(format!("Failed to create directory: {}", e)),
@@ -9869,13 +10231,29 @@ fn delete_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>)
         return ToolResult::err("missing required arg: path");
     };
 
-    let path = workspace_root.join(path_str);
+    let ws = match fs::canonicalize(workspace_root) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
+    };
+
+    let path = match resolve_link_entry_in_workspace(workspace_root, Path::new(&path_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    if path == ws {
+        return ToolResult::err("cannot delete workspace root");
+    }
+
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) => return ToolResult::err(format!("Failed to delete file: {}", e)),
+    };
     let recursive = args
         .get("recursive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    if path.is_dir() {
+    if metadata.file_type().is_dir() {
         if !recursive {
             return ToolResult::err("recursive flag required to delete directories");
         }
@@ -9899,8 +10277,29 @@ fn move_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) -
         return ToolResult::err("missing required arg: destination");
     };
 
-    let source = workspace_root.join(source_str);
-    let dest = workspace_root.join(dest_str);
+    let ws = match fs::canonicalize(workspace_root) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
+    };
+
+    let source = match resolve_link_entry_in_workspace(workspace_root, Path::new(&source_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    if source == ws {
+        return ToolResult::err("cannot move workspace root");
+    }
+    if fs::symlink_metadata(&source).is_err() {
+        return ToolResult::err(format!("source path does not exist: {}", source.display()));
+    }
+
+    let dest = match resolve_path_in_workspace(workspace_root, Path::new(&dest_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    if dest == ws {
+        return ToolResult::err("cannot move onto workspace root");
+    }
 
     match fs::rename(&source, &dest) {
         Ok(_) => ToolResult::ok(format!("Moved {} to {}", source.display(), dest.display())),
@@ -9916,12 +10315,23 @@ fn copy_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) -
         return ToolResult::err("missing required arg: destination");
     };
 
-    let source = workspace_root.join(source_str);
-    let dest = workspace_root.join(dest_str);
+    let ws = match fs::canonicalize(workspace_root) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
+    };
+
+    let source = match validate_path_under_workspace(workspace_root, Path::new(&source_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let dest = match resolve_path_in_workspace(workspace_root, Path::new(&dest_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
 
     if source.is_dir() {
         // Recursive directory copy
-        match copy_dir_recursive(&source, &dest) {
+        match copy_dir_recursive(&ws, &source, &dest) {
             Ok(_) => ToolResult::ok(format!(
                 "Copied directory {} to {}",
                 source.display(),
@@ -9937,16 +10347,32 @@ fn copy_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) -
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
+fn copy_dir_recursive(ws: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+    let safe_dst = resolve_path_in_workspace(ws, dst)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    fs::create_dir_all(&safe_dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = resolve_path_in_workspace(ws, &safe_dst.join(entry.file_name()))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
 
-        if ty.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+        if ty.is_symlink() {
+            let resolved_src = validate_path_under_workspace(ws, &src_path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            if resolved_src.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to recursively copy symlinked directory: {}",
+                        src_path.display()
+                    ),
+                ));
+            }
+            fs::copy(&resolved_src, &dst_path)?;
+        } else if ty.is_dir() {
+            copy_dir_recursive(ws, &src_path, &dst_path)?;
         } else {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -9959,7 +10385,10 @@ fn get_file_info(workspace_root: &Path, args: &HashMap<String, serde_json::Value
         return ToolResult::err("missing required arg: path");
     };
 
-    let path = workspace_root.join(path_str);
+    let path = match validate_path_under_workspace(workspace_root, Path::new(&path_str)) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
     match fs::metadata(&path) {
         Ok(metadata) => {
             let info = serde_json::json!({

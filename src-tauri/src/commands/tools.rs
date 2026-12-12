@@ -179,36 +179,7 @@ fn resolve_workspace_path_allow_missing(
         base_dir.join(raw)
     };
 
-    if candidate.exists() {
-        return resolve_existing_workspace_path(workspace_root, base_dir, raw_path);
-    }
-
-    let mut existing_ancestor = candidate.as_path();
-    while !existing_ancestor.exists() {
-        existing_ancestor = existing_ancestor.parent().ok_or_else(|| {
-            format!(
-                "path is outside workspace or has no existing parent: {}",
-                candidate.display()
-            )
-        })?;
-    }
-
-    let resolved_ancestor = fs::canonicalize(existing_ancestor).map_err(|e| {
-        format!(
-            "path does not exist or is inaccessible: {} ({})",
-            existing_ancestor.display(),
-            e
-        )
-    })?;
-    if !resolved_ancestor.starts_with(workspace_root) {
-        return Err(format!(
-            "path is outside workspace (workspace: {}, path: {})",
-            workspace_root.display(),
-            candidate.display()
-        ));
-    }
-
-    Ok(candidate)
+    crate::tools::resolve_path_in_workspace(workspace_root, &candidate)
 }
 
 fn build_builtin_result(
@@ -234,9 +205,14 @@ fn build_builtin_result(
     )
 }
 
-fn copy_directory_recursive(src: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest)
-        .map_err(|e| format!("failed to create directory {} ({})", dest.display(), e))?;
+fn copy_directory_recursive(
+    workspace_root: &Path,
+    src: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    let safe_dest = crate::tools::resolve_path_in_workspace(workspace_root, dest)?;
+    fs::create_dir_all(&safe_dest)
+        .map_err(|e| format!("failed to create directory {} ({})", safe_dest.display(), e))?;
 
     let read_dir = fs::read_dir(src)
         .map_err(|e| format!("failed to read directory {} ({})", src.display(), e))?;
@@ -249,7 +225,10 @@ fn copy_directory_recursive(src: &Path, dest: &Path) -> Result<(), String> {
             )
         })?;
         let source_path = entry.path();
-        let dest_path = dest.join(entry.file_name());
+        let dest_path = crate::tools::resolve_path_in_workspace(
+            workspace_root,
+            &safe_dest.join(entry.file_name()),
+        )?;
         let file_type = entry.file_type().map_err(|e| {
             format!(
                 "failed to read file type for {} ({})",
@@ -258,8 +237,30 @@ fn copy_directory_recursive(src: &Path, dest: &Path) -> Result<(), String> {
             )
         })?;
 
-        if file_type.is_dir() {
-            copy_directory_recursive(&source_path, &dest_path)?;
+        if file_type.is_symlink() {
+            let resolved_source =
+                crate::tools::validate_path_under_workspace(workspace_root, &source_path)?;
+            if resolved_source.is_dir() {
+                return Err(format!(
+                    "refusing to recursively copy symlinked directory {}",
+                    source_path.display()
+                ));
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory {} ({})", parent.display(), e)
+                })?;
+            }
+            fs::copy(&resolved_source, &dest_path).map_err(|e| {
+                format!(
+                    "failed to copy {} to {} ({})",
+                    resolved_source.display(),
+                    dest_path.display(),
+                    e
+                )
+            })?;
+        } else if file_type.is_dir() {
+            copy_directory_recursive(workspace_root, &source_path, &dest_path)?;
         } else {
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -529,7 +530,11 @@ fn try_execute_builtin_command(
                         false,
                     ));
                 };
-                dest.join(file_name)
+                match crate::tools::resolve_path_in_workspace(&workspace_root, &dest.join(file_name))
+                {
+                    Ok(path) => path,
+                    Err(err) => return Some(build_builtin_result(err, 1, false)),
+                }
             } else {
                 dest.clone()
             };
@@ -559,7 +564,7 @@ fn try_execute_builtin_command(
                     );
                     return Some(build_builtin_result(message, 1, false));
                 }
-                if let Err(err) = copy_directory_recursive(&source, &final_dest) {
+                if let Err(err) = copy_directory_recursive(&workspace_root, &source, &final_dest) {
                     return Some(build_builtin_result(err, 1, false));
                 }
             } else {
@@ -608,7 +613,11 @@ fn try_execute_builtin_command(
                         false,
                     ));
                 };
-                dest.join(file_name)
+                match crate::tools::resolve_path_in_workspace(&workspace_root, &dest.join(file_name))
+                {
+                    Ok(path) => path,
+                    Err(err) => return Some(build_builtin_result(err, 1, false)),
+                }
             } else {
                 dest.clone()
             };
@@ -1350,5 +1359,44 @@ mod tests {
         assert_eq!(exit_code, 0);
         assert!(refresh_explorer);
         assert!(!dir.path().join("folder").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_commands_reject_dangling_symlink_and_traversal_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(workspace.join("src_dir")).expect("create workspace");
+        fs::write(workspace.join("payload.txt"), "payload").expect("write payload");
+
+        let outside_new = root.path().join("outside_created.txt");
+        symlink(&outside_new, workspace.join("dangling_dest")).expect("create dangling symlink");
+
+        let cp_dangling = make_pending_shell_command("cp payload.txt dangling_dest");
+        let (result, _output, exit_code, _) =
+            try_execute_builtin_command(&cp_dangling, &workspace).expect("builtin result");
+        assert!(!result.success);
+        assert_eq!(exit_code, 1);
+        assert!(!outside_new.exists());
+
+        let outside_secret = root.path().join("secret.txt");
+        fs::write(&outside_secret, "secret").expect("write secret");
+        symlink(&outside_secret, workspace.join("src_dir/escape.txt")).expect("create escape link");
+
+        let cp_dir = make_pending_shell_command("cp -r src_dir copied_dir");
+        let (result, _output, exit_code, _) =
+            try_execute_builtin_command(&cp_dir, &workspace).expect("builtin result");
+        assert!(!result.success);
+        assert_eq!(exit_code, 1);
+        assert!(!workspace.join("copied_dir/escape.txt").exists());
+
+        let mkdir_escape = make_pending_shell_command("mkdir -p nonexistent/../../outside_mkdir");
+        let (result, _output, exit_code, _) =
+            try_execute_builtin_command(&mkdir_escape, &workspace).expect("builtin result");
+        assert!(!result.success);
+        assert_eq!(exit_code, 1);
+        assert!(!root.path().join("outside_mkdir").exists());
     }
 }

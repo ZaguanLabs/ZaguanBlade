@@ -377,6 +377,8 @@ pub enum ChangeType {
 pub struct PendingChange {
     pub call: ToolCall,
     pub path: String,
+    #[serde(skip)]
+    pub resolved_path: PathBuf,
     pub change_type: ChangeType,
     pub applied: bool,
     pub error: Option<String>,
@@ -657,7 +659,7 @@ impl AiWorkflow {
                         // NEW LOGIC: Apply the change IMMEDIATELY to disk
                         // This makes it act like an "Undo/Redo" buffer - change is live, can be undone.
 
-                        let full_path = workspace_root.join(&change.path);
+                        let full_path = change.resolved_path.clone();
 
                         // Read original content before any changes (for diff generation)
                         let original_content = fs::read_to_string(&full_path).unwrap_or_default();
@@ -894,7 +896,7 @@ impl AiWorkflow {
                 ) {
                     Ok(mut change) => {
                         // Same immediate apply logic for delete_file
-                        let full_path = workspace_root.join(&change.path);
+                        let full_path = change.resolved_path.clone();
 
                         // History Snapshot
                         if let Some(app) = &context.app_handle {
@@ -1011,7 +1013,8 @@ impl AiWorkflow {
                         let src = args
                             .as_ref()
                             .and_then(|v| {
-                                v.get("src_path")
+                                v.get("source")
+                                    .or_else(|| v.get("src_path"))
                                     .or_else(|| v.get("from"))
                                     .and_then(|p| p.as_str())
                             })
@@ -1019,7 +1022,8 @@ impl AiWorkflow {
                         let dst = args
                             .as_ref()
                             .and_then(|v| {
-                                v.get("dest_path")
+                                v.get("destination")
+                                    .or_else(|| v.get("dest_path"))
                                     .or_else(|| v.get("to"))
                                     .and_then(|p| p.as_str())
                             })
@@ -1033,7 +1037,8 @@ impl AiWorkflow {
                         let src = args
                             .as_ref()
                             .and_then(|v| {
-                                v.get("src_path")
+                                v.get("source")
+                                    .or_else(|| v.get("src_path"))
                                     .or_else(|| v.get("from"))
                                     .and_then(|p| p.as_str())
                             })
@@ -1041,7 +1046,8 @@ impl AiWorkflow {
                         let dst = args
                             .as_ref()
                             .and_then(|v| {
-                                v.get("dest_path")
+                                v.get("destination")
+                                    .or_else(|| v.get("dest_path"))
                                     .or_else(|| v.get("to"))
                                     .and_then(|p| p.as_str())
                             })

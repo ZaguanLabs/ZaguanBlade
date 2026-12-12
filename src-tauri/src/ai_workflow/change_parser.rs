@@ -28,25 +28,20 @@ pub fn parse_change_args(
         .ok_or_else(|| "missing required arg: path".to_string())?
         .to_string();
 
-    // Validate path is under workspace
-    let ws = fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
-    let requested = Path::new(&path);
-    let target = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        ws.join(requested)
-    };
+    if path.trim().is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
 
-    // For new files, the file itself might not exist, so we can't canonicalize it directly.
-    // Let's try to canonicalize the PARENT directory if possible to ensure it's in workspace
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
-            if let Ok(canon_parent) = fs::canonicalize(parent) {
-                if !canon_parent.starts_with(&ws) {
-                    return Err("path (parent) is outside workspace".to_string());
-                }
-            }
-        }
+    // Validate path is under workspace, resolving symlinks (including final-component
+    // and dangling symlinks) and non-existent parent traversals.
+    let ws = fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
+    let resolved_path = if tool_name == "delete_file" {
+        crate::tools::resolve_link_entry_in_workspace(workspace_root, Path::new(&path))?
+    } else {
+        crate::tools::resolve_path_in_workspace(workspace_root, Path::new(&path))?
+    };
+    if resolved_path == ws {
+        return Err("path cannot be the workspace root".to_string());
     }
 
     // Determine change type based on tool name and file existence
@@ -125,6 +120,7 @@ pub fn parse_change_args(
                         result: None,
                     },
                     path,
+                    resolved_path,
                     change_type: ChangeType::MultiPatch { patches },
                     applied: false,
                     error: None,
@@ -141,7 +137,7 @@ pub fn parse_change_args(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
                     // Try to read existing file content
-                    fs::read_to_string(&target).unwrap_or_default()
+                    fs::read_to_string(&resolved_path).unwrap_or_default()
                 });
 
             let new_content = obj
@@ -188,6 +184,7 @@ pub fn parse_change_args(
             result: None,
         },
         path,
+        resolved_path,
         change_type,
         applied: false,
         error: None,
@@ -335,5 +332,120 @@ mod tests {
         };
 
         assert!(err.contains("Patch 2 missing new_text"));
+    }
+
+    #[test]
+    fn parse_change_args_rejects_nonexistent_parent_traversal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        let rel_traversal = json!({
+            "path": "../new_outside_dir/evil.txt",
+            "content": "pwned"
+        })
+        .to_string();
+        assert!(
+            parse_change_args(&rel_traversal, &workspace, "write_file").is_err(),
+            "non-existent parent traversal must be rejected"
+        );
+
+        let abs_traversal = json!({
+            "path": root.path().join("nonexistent_parent/evil.txt"),
+            "content": "pwned"
+        })
+        .to_string();
+        assert!(
+            parse_change_args(&abs_traversal, &workspace, "write_file").is_err(),
+            "absolute path under non-existent outside parent must be rejected"
+        );
+
+        let root_target = json!({
+            "path": ".",
+            "content": "pwned"
+        })
+        .to_string();
+        assert!(
+            parse_change_args(&root_target, &workspace, "write_file").is_err(),
+            "workspace root itself must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_change_args_rejects_final_component_and_dangling_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+
+        let outside_existing = root.path().join("bashrc");
+        std::fs::write(&outside_existing, "safe").expect("seed outside file");
+        symlink(&outside_existing, workspace.join("link_existing")).expect("symlink existing");
+
+        let outside_missing = root.path().join("autostart/pwn.desktop");
+        symlink(&outside_missing, workspace.join("link_dangling")).expect("symlink dangling");
+
+        let inside_real = workspace.join("real.txt");
+        std::fs::write(&inside_real, "before").expect("seed inside file");
+        symlink(&inside_real, workspace.join("link_internal")).expect("symlink internal");
+
+        let write_existing = json!({
+            "path": "link_existing",
+            "content": "pwned"
+        })
+        .to_string();
+        assert!(parse_change_args(&write_existing, &workspace, "write_file").is_err());
+
+        let edit_existing = json!({
+            "path": "link_existing",
+            "old_content": "safe",
+            "new_content": "pwned"
+        })
+        .to_string();
+        assert!(parse_change_args(&edit_existing, &workspace, "edit_file").is_err());
+        assert!(parse_change_args(&edit_existing, &workspace, "apply_patch").is_err());
+
+        let delete_existing = json!({
+            "path": "link_existing"
+        })
+        .to_string();
+        assert!(parse_change_args(&delete_existing, &workspace, "delete_file").is_err());
+
+        let write_dangling = json!({
+            "path": "link_dangling",
+            "content": "pwned"
+        })
+        .to_string();
+        assert!(parse_change_args(&write_dangling, &workspace, "write_file").is_err());
+
+        // Internal symlinks inside the workspace resolve to their canonical target for writes,
+        // and to the link entry itself for deletes.
+        let edit_internal = json!({
+            "path": "link_internal",
+            "old_content": "before",
+            "new_content": "after"
+        })
+        .to_string();
+        let parsed_edit = parse_change_args(&edit_internal, &workspace, "edit_file")
+            .expect("internal symlink edit should succeed");
+        assert_eq!(
+            parsed_edit.resolved_path,
+            std::fs::canonicalize(&inside_real).expect("canonical real")
+        );
+
+        let delete_internal = json!({
+            "path": "link_internal"
+        })
+        .to_string();
+        let parsed_delete = parse_change_args(&delete_internal, &workspace, "delete_file")
+            .expect("internal symlink delete should succeed");
+        assert_eq!(
+            parsed_delete.resolved_path,
+            std::fs::canonicalize(&workspace)
+                .expect("canonical ws")
+                .join("link_internal")
+        );
     }
 }
