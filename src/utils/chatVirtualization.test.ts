@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { computeVisibleVirtualRange, sameVisibleVirtualRange } from './chatVirtualization';
+import {
+    computeScrollAnchorDeltaForRowHeightUpdates,
+    computeVisibleVirtualRange,
+    sameVisibleVirtualRange,
+} from './chatVirtualization';
 
 test('computeVisibleVirtualRange returns an empty range when there are no rows', () => {
     assert.deepEqual(
@@ -91,4 +95,25 @@ test('sameVisibleVirtualRange compares all range fields', () => {
 
     assert.equal(sameVisibleVirtualRange(range, { ...range }), true);
     assert.equal(sameVisibleVirtualRange(range, { ...range, bottomSpacerHeight: 201 }), false);
+});
+
+test('computeScrollAnchorDeltaForRowHeightUpdates adjusts only for rows above scrollTop', () => {
+    const rowIds = ['m0', 'm1', 'm2', 'm3'];
+    const heights = [100, 120, 140, 160];
+    const offsets = [0, 100, 220, 360];
+    const updates = new Map<string, number>([
+        ['m0', 180], // above scrollTop=260 (+80)
+        ['m1', 100], // ends at 220 <= 260 (-20)
+        ['m2', 300], // straddles scrollTop=260 (rowBottom=360 > 260, ignored)
+        ['m3', 250], // below viewport (ignored)
+    ]);
+
+    assert.equal(
+        computeScrollAnchorDeltaForRowHeightUpdates(260, rowIds, offsets, heights, updates),
+        60,
+    );
+    assert.equal(
+        computeScrollAnchorDeltaForRowHeightUpdates(0, rowIds, offsets, heights, updates),
+        0,
+    );
 });

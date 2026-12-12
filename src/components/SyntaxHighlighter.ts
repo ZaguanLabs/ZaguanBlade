@@ -1,5 +1,6 @@
 import type {} from 'react-syntax-highlighter';
 import PrismLight from 'react-syntax-highlighter/dist/esm/prism-light';
+import oneDark from 'react-syntax-highlighter/dist/esm/styles/prism/one-dark';
 import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
 import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp';
 import css from 'react-syntax-highlighter/dist/esm/languages/prism/css';
@@ -45,4 +46,22 @@ for (const [name, grammar] of languages) {
     PrismLight.registerLanguage(name, grammar);
 }
 
-export { PrismLight as SyntaxHighlighter };
+const syntaxHighlighterTheme = {
+    ...oneDark,
+    'pre[class*="language-"]': {
+        ...oneDark['pre[class*="language-"]'],
+        background: 'var(--markdown-block-bg)',
+        margin: 0,
+        padding: '0.75rem 1rem',
+        fontSize: '0.92em',
+        lineHeight: '1.5',
+    },
+    'code[class*="language-"]': {
+        ...oneDark['code[class*="language-"]'],
+        background: 'transparent',
+        fontSize: '0.92em',
+        lineHeight: '1.5',
+    },
+};
+
+export { PrismLight as SyntaxHighlighter, syntaxHighlighterTheme };

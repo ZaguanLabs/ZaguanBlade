@@ -122,11 +122,33 @@ function getReasoningEstimateText(message: ChatMessageType): string {
         .join('\n');
 }
 
+function getTextEstimateContent(message: ChatMessageType): string {
+    if (message.blocks && message.blocks.length > 0) {
+        const blockTexts: string[] = [];
+        for (const block of message.blocks) {
+            if (block.type === 'text' && block.content.length > 0) {
+                blockTexts.push(block.content);
+            }
+        }
+        if (blockTexts.length > 0) {
+            return blockTexts.join('\n');
+        }
+    }
+
+    if (message.content_before_tools !== undefined || message.content_after_tools !== undefined) {
+        return [message.content_before_tools || '', message.content_after_tools || '']
+            .filter(Boolean)
+            .join('\n');
+    }
+
+    return message.content || '';
+}
+
 function estimateMessageBodyHeight(message: ChatMessageType, viewportWidthPx?: number | null): number {
     const width = clampPositive(viewportWidthPx ?? 0, 820);
     const textCharsPerLine = Math.max(24, Math.floor((width - 132) / 8.2));
     const cardBase = 74;
-    const contentText = message.content_after_tools || message.content_before_tools || message.content || '';
+    const contentText = getTextEstimateContent(message);
     const textLines = estimateWrappedLineCount(contentText, textCharsPerLine);
     const reasoningText = getReasoningEstimateText(message);
     const reasoningLines = estimateWrappedLineCount(reasoningText, textCharsPerLine - 4);

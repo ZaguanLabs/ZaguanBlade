@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Terminal, ChevronDown, ChevronRight, CheckCircle2, XCircle, Clock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useSmoothWheelScroll } from '../hooks/useSmoothWheelScroll';
@@ -57,7 +57,7 @@ interface CommandOutputDisplayProps {
     duration?: number;
 }
 
-export const CommandOutputDisplay: React.FC<CommandOutputDisplayProps> = ({
+const CommandOutputDisplayComponent: React.FC<CommandOutputDisplayProps> = ({
     command,
     cwd,
     output,
@@ -68,6 +68,7 @@ export const CommandOutputDisplay: React.FC<CommandOutputDisplayProps> = ({
     const [isExpanded, setIsExpanded] = useState(true);
     const isSuccess = exitCode === 0;
     const handleOutputWheel = useSmoothWheelScroll<HTMLPreElement>();
+    const cleanOutput = useMemo(() => (output ? stripAllAnsi(output) : ''), [output]);
 
     return (
         <div
@@ -139,7 +140,7 @@ export const CommandOutputDisplay: React.FC<CommandOutputDisplayProps> = ({
                         style={{ backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, var(--bg-app))' }}
                         onWheel={handleOutputWheel}
                     >
-                        {stripAllAnsi(output)}
+                        {cleanOutput}
                     </pre>
                 </div>
             )}
@@ -156,3 +157,5 @@ export const CommandOutputDisplay: React.FC<CommandOutputDisplayProps> = ({
         </div>
     );
 };
+
+export const CommandOutputDisplay = React.memo(CommandOutputDisplayComponent);

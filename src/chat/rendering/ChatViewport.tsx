@@ -11,7 +11,13 @@ import { isNearChatBottom, shouldDetachChatAutoScrollOnWheel } from '../../utils
 import { useSmoothWheelScroll } from '../../hooks/useSmoothWheelScroll';
 import { readDebugFlag } from '../../utils/debugFlags';
 import { recordDebugPerf } from '../../utils/debugPerf';
-import { computeVisibleVirtualRange, sameVisibleVirtualRange, type VisibleVirtualRange } from '../../utils/chatVirtualization';
+import {
+    computeScrollAnchorDeltaForRowHeightUpdates,
+    computeVisibleVirtualRange,
+    sameVisibleVirtualRange,
+    type MeasuredRowHeight,
+    type VisibleVirtualRange,
+} from '../../utils/chatVirtualization';
 import {
     chatStore,
     useChatLoading,
@@ -24,8 +30,10 @@ import {
 import zbladeAppIcon from '../../assets/zblade-app-icon.png';
 
 const FOLLOW_BOTTOM_THRESHOLD_PX = 48;
-const DEFERRED_ROW_MINIMUM_COUNT = 24;
+const DEFERRED_ROW_MINIMUM_COUNT = 16;
 const ALWAYS_UNVIRTUALIZED_TAIL_ROWS = 10;
+const MEASURED_HEIGHT_TOLERANCE_PX = 2;
+const MEASURED_WIDTH_TOLERANCE_PX = 4;
 const EMPTY_VIRTUAL_RANGE: VisibleVirtualRange = {
     startIndex: 0,
     endIndex: 0,
@@ -212,11 +220,19 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     } | null>(null);
     const scrollTopRef = useRef(0);
     const viewportHeightRef = useRef(0);
+    const virtualizedIdsRef = useRef<string[]>([]);
     const virtualizedRowOffsetsRef = useRef<number[]>([]);
     const virtualizedRowHeightsRef = useRef<number[]>([]);
     const virtualizedRowHeightCacheRef = useRef<Map<string, CachedChatRowHeight>>(new Map());
+    const measuredRowHeightsRef = useRef<Map<string, MeasuredRowHeight>>(new Map());
+    const pendingMeasuredHeightsRef = useRef<Map<string, number>>(new Map());
+    const measurementFrameRef = useRef<number | null>(null);
+    const rowResizeObserverRef = useRef<ResizeObserver | null>(null);
+    const observedRowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+    const viewportWidthRef = useRef(0);
     const totalVirtualizedHeightRef = useRef(0);
     const visibleRangeFrameRef = useRef<number | null>(null);
+    const [measuredRowHeights, setMeasuredRowHeights] = useState<ReadonlyMap<string, MeasuredRowHeight>>(() => new Map());
     const [smoothScrollResetKey, setSmoothScrollResetKey] = useState(0);
     const [viewportMetrics, setViewportMetrics] = useState({ width: 0, height: 0 });
     const [visibleVirtualRange, setVisibleVirtualRange] = useState<VisibleVirtualRange>(EMPTY_VIRTUAL_RANGE);
@@ -295,6 +311,15 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         const activeKeys = new Set<string>();
         const heights = virtualizedIds.map((id, index) => {
             activeKeys.add(id);
+            const measuredEntry = measuredRowHeights.get(id);
+            if (
+                measuredEntry
+                && measuredEntry.height > 0
+                && (viewportWidth === 0 || Math.abs(measuredEntry.width - viewportWidth) <= MEASURED_WIDTH_TOLERANCE_PX)
+            ) {
+                return measuredEntry.height;
+            }
+
             const message = chatStore.getMessageById(id);
             if (!message) {
                 return 88;
@@ -344,6 +369,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         return heights;
     }, [
         continuedByIndex,
+        measuredRowHeights,
         pendingActionTargetId,
         pendingActions,
         pendingApprovalRequest,
@@ -499,18 +525,138 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     });
 
     useEffect(() => {
+        virtualizedIdsRef.current = virtualizedIds;
         virtualizedRowOffsetsRef.current = virtualizedRowOffsets;
         virtualizedRowHeightsRef.current = virtualizedRowHeights;
         totalVirtualizedHeightRef.current = totalVirtualizedHeight;
         viewportHeightRef.current = viewportMetrics.height;
+        viewportWidthRef.current = Math.round(viewportMetrics.width);
         scheduleVisibleVirtualRangeUpdate(scrollTopRef.current);
     }, [
         scheduleVisibleVirtualRangeUpdate,
         totalVirtualizedHeight,
         viewportMetrics.height,
+        viewportMetrics.width,
+        virtualizedIds,
         virtualizedRowHeights,
         virtualizedRowOffsets,
     ]);
+
+    useEffect(() => {
+        if (typeof ResizeObserver === 'undefined') {
+            return;
+        }
+
+        const pendingHeights = pendingMeasuredHeightsRef.current;
+        const measuredCache = measuredRowHeightsRef.current;
+        const observedElements = observedRowElementsRef.current;
+
+        const flushRowMeasurements = () => {
+            measurementFrameRef.current = null;
+            if (pendingHeights.size === 0) {
+                return;
+            }
+
+            const width = viewportWidthRef.current;
+            const appliedUpdates = new Map<string, number>();
+            for (const [rowId, measuredHeight] of pendingHeights) {
+                const previous = measuredCache.get(rowId);
+                if (
+                    previous
+                    && Math.abs(previous.height - measuredHeight) < MEASURED_HEIGHT_TOLERANCE_PX
+                    && Math.abs(previous.width - width) <= MEASURED_WIDTH_TOLERANCE_PX
+                ) {
+                    continue;
+                }
+                measuredCache.set(rowId, { width, height: measuredHeight });
+                appliedUpdates.set(rowId, measuredHeight);
+            }
+            pendingHeights.clear();
+
+            if (appliedUpdates.size === 0) {
+                return;
+            }
+
+            // Prune entries no longer in the virtualized prefix to keep memory bounded
+            if (measuredCache.size > virtualizedIdsRef.current.length + 64) {
+                const activeSet = new Set(virtualizedIdsRef.current);
+                for (const key of measuredCache.keys()) {
+                    if (!activeSet.has(key)) {
+                        measuredCache.delete(key);
+                    }
+                }
+            }
+
+            const scrollElement = scrollRef.current;
+            if (scrollElement && scrollModeRef.current === 'detached') {
+                const anchorDelta = computeScrollAnchorDeltaForRowHeightUpdates(
+                    scrollElement.scrollTop,
+                    virtualizedIdsRef.current,
+                    virtualizedRowOffsetsRef.current,
+                    virtualizedRowHeightsRef.current,
+                    appliedUpdates,
+                );
+                if (anchorDelta !== 0) {
+                    scrollElement.scrollTop = Math.max(0, scrollElement.scrollTop + anchorDelta);
+                    scrollTopRef.current = scrollElement.scrollTop;
+                }
+            }
+
+            setMeasuredRowHeights(new Map(measuredCache));
+        };
+
+        const observer = new ResizeObserver((entries) => {
+            let queuedAny = false;
+            for (const entry of entries) {
+                const target = entry.target as HTMLElement;
+                const rowId = target.dataset.chatRowId;
+                if (!rowId) {
+                    continue;
+                }
+                const borderBoxHeight = entry.borderBoxSize?.[0]?.blockSize;
+                const nextHeight = Math.ceil((borderBoxHeight ?? entry.contentRect.height) + 4); // +4px flex gap-1
+                if (nextHeight <= 0) {
+                    continue;
+                }
+                pendingHeights.set(rowId, nextHeight);
+                queuedAny = true;
+            }
+
+            if (queuedAny && measurementFrameRef.current === null) {
+                measurementFrameRef.current = requestAnimationFrame(flushRowMeasurements);
+            }
+        });
+
+        rowResizeObserverRef.current = observer;
+        for (const el of observedElements.values()) {
+            observer.observe(el);
+        }
+
+        return () => {
+            observer.disconnect();
+            rowResizeObserverRef.current = null;
+            if (measurementFrameRef.current !== null) {
+                cancelAnimationFrame(measurementFrameRef.current);
+                measurementFrameRef.current = null;
+            }
+            pendingHeights.clear();
+        };
+    }, []);
+
+    const bindMeasuredRowRef = useCallback((rowId: string, element: HTMLDivElement | null) => {
+        const previous = observedRowElementsRef.current.get(rowId);
+        if (previous === element) {
+            return;
+        }
+        if (previous) {
+            rowResizeObserverRef.current?.unobserve(previous);
+            observedRowElementsRef.current.delete(rowId);
+        }
+        if (element) {
+            observedRowElementsRef.current.set(rowId, element);
+            rowResizeObserverRef.current?.observe(element);
+        }
+    }, []);
 
     useEffect(() => {
         const element = scrollRef.current;
@@ -661,7 +807,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         }
     }, []);
 
-    const renderRowById = useCallback((id: string, absoluteIndex: number) => {
+    const renderRowById = useCallback((id: string, absoluteIndex: number, measureHeight: boolean) => {
         const rowPendingActions = id === pendingActionTargetId && pendingActions && pendingActions.length > 0
             ? pendingActions
             : undefined;
@@ -670,7 +816,11 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
             : undefined;
 
         return (
-            <div key={id}>
+            <div
+                key={id}
+                data-chat-row-id={measureHeight ? id : undefined}
+                ref={measureHeight ? (el) => bindMeasuredRowRef(id, el) : undefined}
+            >
                 <SubscribedChatMessageRow
                     messageId={id}
                     isContinued={continuedByIndex[absoluteIndex] ?? false}
@@ -693,6 +843,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
             </div>
         );
     }, [
+        bindMeasuredRowRef,
         continuedByIndex,
         lastUserMessageId,
         loading,
@@ -769,7 +920,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                     )}
 
                     {visibleVirtualSlice.map((id, offset) =>
-                        renderRowById(id, visibleVirtualRange.startIndex + offset),
+                        renderRowById(id, visibleVirtualRange.startIndex + offset, true),
                     )}
 
                     {visibleVirtualRange.bottomSpacerHeight > 0 && (
@@ -777,7 +928,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                     )}
 
                     {liveIds.map((id, offset) =>
-                        renderRowById(id, (shouldVirtualizeRows ? firstLiveRowIndex : 0) + offset),
+                        renderRowById(id, (shouldVirtualizeRows ? firstLiveRowIndex : 0) + offset, false),
                     )}
 
                     {showPendingResponse && <PendingResponsePill />}

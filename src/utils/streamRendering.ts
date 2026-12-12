@@ -68,10 +68,12 @@ export function createIncrementalMarkdownBlockParser(
         }
 
         // An incomplete construct can occasionally make remend revise more
-        // than the final block. Reuse the longest earlier boundary that still
-        // exactly prefixes the new input.
+        // than the final block. Step backward over cumulative block lengths
+        // in O(B) instead of rebuilding slices with `.join('')` in O(B^2).
+        let candidateLength = stablePrefix.length;
         for (let retainedBlockCount = stableBlockCount - 1; retainedBlockCount > 0; retainedBlockCount -= 1) {
-            const prefix = previousBlocks.slice(0, retainedBlockCount).join('');
+            candidateLength -= previousBlocks[retainedBlockCount].length;
+            const prefix = stablePrefix.slice(0, candidateLength);
             if (!markdown.startsWith(prefix)) {
                 continue;
             }

@@ -671,9 +671,19 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
             return <PlainTextMessage content={content} />;
         }
 
-        return useStreamingRenderer
-            ? <StreamingMarkdownRenderer content={content} />
-            : <MarkdownRenderer content={content} />;
+        // Assistant messages keep a single StreamingMarkdownRenderer mounted across
+        // streaming -> static transitions (flipping only `mode`), avoiding DOM teardown,
+        // full re-parsing, and layout jumps when tools start or the stream completes.
+        if (isAssistant) {
+            return (
+                <StreamingMarkdownRenderer
+                    content={content}
+                    mode={useStreamingRenderer ? 'streaming' : 'static'}
+                />
+            );
+        }
+
+        return <MarkdownRenderer content={content} />;
     };
     const imageAttachments = (message.images || []).flatMap((image, index) => {
         const { fullUrl, previewUrl, name } = resolveImageUrls(image);

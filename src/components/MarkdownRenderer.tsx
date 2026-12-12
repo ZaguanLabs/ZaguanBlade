@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
@@ -9,9 +9,7 @@ import {
     type ControlsConfig,
     type StreamdownProps,
 } from 'streamdown';
-import oneDark from 'react-syntax-highlighter/dist/esm/styles/prism/one-dark';
 import { Copy, Check } from 'lucide-react';
-import { SyntaxHighlighter } from './SyntaxHighlighter';
 import { createIncrementalMarkdownBlockParser } from '../utils/streamRendering';
 
 interface MarkdownRendererProps {
@@ -21,24 +19,33 @@ interface MarkdownRendererProps {
     mode?: StreamdownProps['mode'];
 }
 
-// Stable theme object - defined outside component to prevent recreation
-const customTheme = {
-    ...oneDark,
-    'pre[class*="language-"]': {
-        ...oneDark['pre[class*="language-"]'],
-        background: 'var(--markdown-block-bg)',
-        margin: 0,
-        padding: '1rem',
-        fontSize: '0.92em',
-        lineHeight: '1.5',
-    },
-    'code[class*="language-"]': {
-        ...oneDark['code[class*="language-"]'],
-        background: 'transparent',
-        fontSize: '0.92em',
-        lineHeight: '1.5',
-    },
-};
+interface MarkdownRenderContextValue {
+    isStreaming: boolean;
+    disableSyntaxHighlight: boolean;
+}
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
+    isStreaming: false,
+    disableSyntaxHighlight: false,
+});
+
+// Lazy-load Prism + grammars + oneDark only when a completed, visible code block needs highlighting.
+type SyntaxHighlighterModule = typeof import('./SyntaxHighlighter');
+let loadedHighlighterModule: SyntaxHighlighterModule | null = null;
+let highlighterLoadPromise: Promise<SyntaxHighlighterModule> | null = null;
+
+function loadSyntaxHighlighter(): Promise<SyntaxHighlighterModule> {
+    if (loadedHighlighterModule) {
+        return Promise.resolve(loadedHighlighterModule);
+    }
+    if (!highlighterLoadPromise) {
+        highlighterLoadPromise = import('./SyntaxHighlighter').then((mod) => {
+            loadedHighlighterModule = mod;
+            return mod;
+        });
+    }
+    return highlighterLoadPromise;
+}
 
 // Stable style objects - defined outside to prevent recreation
 const codeBlockCustomStyle = {
@@ -57,6 +64,7 @@ interface CodeBlockProps {
 }
 
 const MAX_HIGHLIGHTED_CODE_CHARACTERS = 20_000;
+const MAX_HIGHLIGHTED_CODE_LINES = 600;
 const syntaxHighlightQueue = new Map<number, () => void>();
 let nextSyntaxHighlightTaskId = 1;
 let syntaxHighlightQueueScheduled = false;
@@ -99,14 +107,30 @@ function enqueueSyntaxHighlight(task: () => void): () => void {
     };
 }
 
+function exceedsHighlightBudget(value: string): boolean {
+    if (value.length > MAX_HIGHLIGHTED_CODE_CHARACTERS) {
+        return true;
+    }
+    let lines = 1;
+    for (let i = 0; i < value.length; i += 1) {
+        if (value.charCodeAt(i) === 10) {
+            lines += 1;
+            if (lines > MAX_HIGHLIGHTED_CODE_LINES) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 interface CodeBlockShellProps {
     language: string;
     value: string;
-    contentClassName?: string;
+    containerRef?: React.RefObject<HTMLDivElement | null>;
     children: React.ReactNode;
 }
 
-const CodeBlockShell: React.FC<CodeBlockShellProps> = ({ language, value, contentClassName, children }) => {
+const CodeBlockShell: React.FC<CodeBlockShellProps> = ({ language, value, containerRef, children }) => {
     const { t } = useTranslation();
     const [copied, setCopied] = useState(false);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -138,7 +162,10 @@ const CodeBlockShell: React.FC<CodeBlockShellProps> = ({ language, value, conten
     const displayLanguage = language || 'text';
 
     return (
-        <div className="group relative my-3 overflow-hidden rounded-[calc(var(--panel-radius)*0.75)] border border-(--markdown-border) bg-(--markdown-block-bg)">
+        <div
+            ref={containerRef}
+            className="group relative my-3 overflow-hidden rounded-[calc(var(--panel-radius)*0.75)] border border-(--markdown-border) bg-(--markdown-block-bg)"
+        >
             <div className="flex items-center justify-between border-b border-(--markdown-border) px-3 py-1.5" style={{ backgroundColor: 'var(--markdown-block-header-bg)' }}>
                 <span className="text-[10px] font-mono uppercase tracking-wider text-(--markdown-marker)">
                     {displayLanguage}
@@ -163,38 +190,104 @@ const CodeBlockShell: React.FC<CodeBlockShellProps> = ({ language, value, conten
                     )}
                 </button>
             </div>
-            <div className={contentClassName ?? 'overflow-x-auto'}>
+            <div className="overflow-x-auto">
                 {children}
             </div>
         </div>
     );
 };
 
-// Memoized CodeBlock - only re-renders when language or value changes
+// Streaming-aware, visibility-gated, lazy-loaded CodeBlock.
+// Plain <pre><code> uses the exact same padding, font-size, line-height, and
+// whitespace rules as Prism so activating highlighting causes zero height jump.
 const CodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
+    const { isStreaming, disableSyntaxHighlight } = useContext(MarkdownRenderContext);
+    const containerRef = useRef<HTMLDivElement>(null);
+    const [isVisible, setIsVisible] = useState(() => typeof IntersectionObserver === 'undefined');
+    const [highlighterMod, setHighlighterMod] = useState<SyntaxHighlighterModule | null>(
+        () => loadedHighlighterModule,
+    );
     const [shouldHighlight, setShouldHighlight] = useState(false);
 
+    const canHighlight = !isStreaming
+        && !disableSyntaxHighlight
+        && Boolean(language)
+        && language !== 'text'
+        && !exceedsHighlightBudget(value);
+
     useEffect(() => {
-        setShouldHighlight(false);
-        if (!language || language === 'text' || value.length > MAX_HIGHLIGHTED_CODE_CHARACTERS) {
+        if (!canHighlight || isVisible || typeof IntersectionObserver === 'undefined') {
             return;
         }
-        return enqueueSyntaxHighlight(() => setShouldHighlight(true));
-    }, [language, value]);
+        const element = containerRef.current;
+        if (!element) {
+            return;
+        }
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries.some((entry) => entry.isIntersecting)) {
+                    setIsVisible(true);
+                    observer.disconnect();
+                }
+            },
+            { rootMargin: '240px 0px' },
+        );
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [canHighlight, isVisible]);
+
+    useEffect(() => {
+        if (!canHighlight || !isVisible) {
+            setShouldHighlight(false);
+            return;
+        }
+
+        let cancelled = false;
+        const cancelQueued = enqueueSyntaxHighlight(() => {
+            if (cancelled) {
+                return;
+            }
+            if (loadedHighlighterModule) {
+                setHighlighterMod(loadedHighlighterModule);
+                setShouldHighlight(true);
+                return;
+            }
+            void loadSyntaxHighlighter().then((mod) => {
+                if (!cancelled) {
+                    setHighlighterMod(mod);
+                    setShouldHighlight(true);
+                }
+            });
+        });
+
+        return () => {
+            cancelled = true;
+            cancelQueued();
+        };
+    }, [canHighlight, isVisible, language, value]);
+
+    const Highlighter = highlighterMod?.SyntaxHighlighter;
 
     return (
-        <CodeBlockShell language={language} value={value}>
-            {shouldHighlight ? (
-                <SyntaxHighlighter
+        <CodeBlockShell language={language} value={value} containerRef={containerRef}>
+            {shouldHighlight && Highlighter && highlighterMod ? (
+                <Highlighter
                     language={language}
-                    style={customTheme}
+                    style={highlighterMod.syntaxHighlighterTheme}
                     customStyle={codeBlockCustomStyle}
                     codeTagProps={{ style: codeTagStyle }}
                 >
                     {value}
-                </SyntaxHighlighter>
+                </Highlighter>
             ) : (
-                <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent px-4 py-3 text-[0.92em] leading-relaxed text-(--markdown-body)">
+                <pre
+                    className="m-0 bg-transparent text-(--markdown-body)"
+                    style={{
+                        padding: '0.75rem 1rem',
+                        fontSize: '0.92em',
+                        lineHeight: '1.5',
+                    }}
+                >
                     <code style={codeTagStyle}>{value}</code>
                 </pre>
             )}
@@ -202,15 +295,6 @@ const CodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
     );
 });
 CodeBlock.displayName = 'CodeBlock';
-
-const PlainCodeBlock = React.memo<CodeBlockProps>(({ language, value }) => (
-    <CodeBlockShell language={language} value={value} contentClassName="overflow-x-auto px-4 py-3">
-        <pre className="m-0 whitespace-pre-wrap wrap-break-word bg-transparent p-0 text-[0.92em] leading-relaxed text-(--markdown-body)">
-            <code style={codeTagStyle}>{value}</code>
-        </pre>
-    </CodeBlockShell>
-));
-PlainCodeBlock.displayName = 'PlainCodeBlock';
 
 // Simple inline code - no need for heavy memoization
 const InlineCode: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -227,20 +311,17 @@ const InlineCode: React.FC<{ children: React.ReactNode }> = ({ children }) => (
     </code>
 );
 
-// Stable remark plugins array - defined outside to prevent recreation
+// Stable remark plugins array - shared across streaming and static rendering
+// so line breaks, GFM tables, and formatting never jump when a stream finishes.
 const remarkPlugins = [remarkGfm, remarkBreaks];
 
-// Stable components object - defined outside to prevent recreation on every render
-// This is CRITICAL for performance - ReactMarkdown does deep comparison
+// Stable components object - defined outside to prevent recreation on every render.
 const markdownComponents = {
-    // Code blocks
     code({ className, children }: { className?: string; children?: React.ReactNode }) {
         const match = /language-(\w+)/.exec(className || '');
         const language = match ? match[1] : '';
         const value = String(children).replace(/\n$/, '');
-
-        // Check if this is a code block (has language or multiple lines)
-        const isCodeBlock = match || value.includes('\n');
+        const isCodeBlock = Boolean(match) || value.includes('\n');
 
         if (isCodeBlock) {
             return <CodeBlock language={language} value={value} />;
@@ -249,7 +330,6 @@ const markdownComponents = {
         return <InlineCode>{children}</InlineCode>;
     },
 
-    // Paragraphs
     p({ children }: { children?: React.ReactNode }) {
         return (
             <p className="text-[1em] font-medium text-(--markdown-body) leading-relaxed my-2 first:mt-0 last:mb-0">
@@ -258,7 +338,6 @@ const markdownComponents = {
         );
     },
 
-    // Headings
     h1({ children }: { children?: React.ReactNode }) {
         return (
             <h1 className="text-[1.25em] font-semibold text-(--markdown-heading) mt-4 mb-2 first:mt-0 border-b border-(--markdown-border) pb-1">
@@ -288,7 +367,6 @@ const markdownComponents = {
         );
     },
 
-    // Lists
     ul({ children }: { children?: React.ReactNode }) {
         return (
             <ul className="my-2 ml-4 space-y-1 list-disc marker:text-(--markdown-marker)">
@@ -311,7 +389,6 @@ const markdownComponents = {
         );
     },
 
-    // Links
     a({ href, children }: { href?: string; children?: React.ReactNode }) {
         return (
             <a
@@ -325,17 +402,14 @@ const markdownComponents = {
         );
     },
 
-    // Strong/Bold
     strong({ children }: { children?: React.ReactNode }) {
         return <strong className="font-semibold text-(--markdown-strong)">{children}</strong>;
     },
 
-    // Emphasis/Italic
     em({ children }: { children?: React.ReactNode }) {
         return <em className="italic text-(--markdown-body)">{children}</em>;
     },
 
-    // Blockquotes
     blockquote({ children }: { children?: React.ReactNode }) {
         return (
             <blockquote className="my-3 pl-3 border-l-2 text-(--markdown-body) italic" style={{ borderLeftColor: 'color-mix(in srgb, var(--markdown-link) 50%, transparent)' }}>
@@ -344,12 +418,10 @@ const markdownComponents = {
         );
     },
 
-    // Horizontal rule
     hr() {
         return <hr className="my-4 border-(--markdown-border)" />;
     },
 
-    // Tables
     table({ children }: { children?: React.ReactNode }) {
         return (
             <div className="my-3 overflow-x-auto rounded-[calc(var(--panel-radius)*0.75)] border border-(--markdown-border)">
@@ -391,7 +463,6 @@ const markdownComponents = {
         );
     },
 
-    // Images
     img({ src, alt }: { src?: string; alt?: string }) {
         return (
             <img
@@ -403,34 +474,8 @@ const markdownComponents = {
     },
 };
 
-const lightweightMarkdownComponents = {
+const unifiedStreamdownComponents = {
     ...markdownComponents,
-    code({ className, children }: { className?: string; children?: React.ReactNode }) {
-        const match = /language-(\w+)/.exec(className || '');
-        const language = match ? match[1] : '';
-        const value = String(children).replace(/\n$/, '');
-        const isCodeBlock = !!match || value.includes('\n');
-
-        if (isCodeBlock) {
-            return <PlainCodeBlock language={language} value={value} />;
-        }
-
-        return <InlineCode>{children}</InlineCode>;
-    },
-};
-
-const staticStreamdownComponents = {
-    ...markdownComponents,
-    pre({ children }: { children?: React.ReactNode }) {
-        return <>{children}</>;
-    },
-    inlineCode({ children }: { children?: React.ReactNode }) {
-        return <InlineCode>{children}</InlineCode>;
-    },
-} as StreamdownComponents;
-
-const streamdownComponents = {
-    ...lightweightMarkdownComponents,
     pre({ children }: { children?: React.ReactNode }) {
         return <>{children}</>;
     },
@@ -454,60 +499,91 @@ const reasoningRemendOptions = {
     linkMode: 'text-only',
 } as const satisfies NonNullable<StreamdownProps['remend']>;
 
+const STATIC_CONTEXT_VALUE: MarkdownRenderContextValue = {
+    isStreaming: false,
+    disableSyntaxHighlight: false,
+};
+const STREAMING_CONTEXT_VALUE: MarkdownRenderContextValue = {
+    isStreaming: true,
+    disableSyntaxHighlight: false,
+};
+const REASONING_STATIC_CONTEXT_VALUE: MarkdownRenderContextValue = {
+    isStreaming: false,
+    disableSyntaxHighlight: true,
+};
+const REASONING_STREAMING_CONTEXT_VALUE: MarkdownRenderContextValue = {
+    isStreaming: true,
+    disableSyntaxHighlight: true,
+};
+
 const MarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ content, className = '' }) => {
     return (
-        <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
-            <Streamdown
-                mode="static"
-                remarkPlugins={remarkPlugins}
-                components={staticStreamdownComponents}
-                controls={streamdownControls}
-                animated={false}
-                isAnimating={false}
-                lineNumbers={false}
-                parseIncompleteMarkdown={false}
-            >
-                {content}
-            </Streamdown>
-        </div>
+        <MarkdownRenderContext.Provider value={STATIC_CONTEXT_VALUE}>
+            <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
+                <Streamdown
+                    mode="static"
+                    remarkPlugins={remarkPlugins}
+                    components={unifiedStreamdownComponents}
+                    controls={streamdownControls}
+                    animated={false}
+                    isAnimating={false}
+                    lineNumbers={false}
+                    parseIncompleteMarkdown={false}
+                >
+                    {content}
+                </Streamdown>
+            </div>
+        </MarkdownRenderContext.Provider>
     );
 };
 
-const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ content, className = '', profile = 'default', mode = 'streaming' }) => {
+const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({
+    content,
+    className = '',
+    profile = 'default',
+    mode = 'streaming',
+}) => {
     const isReasoning = profile === 'reasoning';
+    const isStreaming = mode === 'streaming';
     const effectiveControls = isReasoning ? reasoningStreamdownControls : streamdownControls;
     const remend = isReasoning ? reasoningRemendOptions : undefined;
+    const contextValue = isReasoning
+        ? (isStreaming ? REASONING_STREAMING_CONTEXT_VALUE : REASONING_STATIC_CONTEXT_VALUE)
+        : (isStreaming ? STREAMING_CONTEXT_VALUE : STATIC_CONTEXT_VALUE);
     const parseMarkdownBlocksIncrementally = useMemo(
         () => createIncrementalMarkdownBlockParser(parseMarkdownIntoBlocks),
         [],
     );
 
     return (
-        <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
-            <Streamdown
-                mode={mode}
-                components={streamdownComponents}
-                controls={effectiveControls}
-                animated={false}
-                isAnimating={false}
-                lineNumbers={false}
-                parseIncompleteMarkdown
-                parseMarkdownIntoBlocksFn={parseMarkdownBlocksIncrementally}
-                remend={remend}
-            >
-                {content}
-            </Streamdown>
-        </div>
+        <MarkdownRenderContext.Provider value={contextValue}>
+            <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
+                <Streamdown
+                    mode="streaming"
+                    remarkPlugins={remarkPlugins}
+                    components={unifiedStreamdownComponents}
+                    controls={effectiveControls}
+                    animated={false}
+                    isAnimating={false}
+                    lineNumbers={false}
+                    parseIncompleteMarkdown={isStreaming}
+                    parseMarkdownIntoBlocksFn={parseMarkdownBlocksIncrementally}
+                    remend={remend}
+                >
+                    {content}
+                </Streamdown>
+            </div>
+        </MarkdownRenderContext.Provider>
     );
 };
 
-// Custom comparison - only re-render if content actually changed
-export const MarkdownRenderer = React.memo(MarkdownRendererComponent, (prevProps, nextProps) => {
-    return prevProps.content === nextProps.content && prevProps.className === nextProps.className;
-});
-export const StreamingMarkdownRenderer = React.memo(StreamingMarkdownRendererComponent, (prevProps, nextProps) => {
-    return prevProps.content === nextProps.content
-        && prevProps.className === nextProps.className
-        && prevProps.profile === nextProps.profile
-        && prevProps.mode === nextProps.mode;
-});
+// Custom comparison - only re-render if content or render mode actually changed
+export const MarkdownRenderer = React.memo(MarkdownRendererComponent, (prevProps, nextProps) => (
+    prevProps.content === nextProps.content && prevProps.className === nextProps.className
+));
+export const StreamingMarkdownRenderer = React.memo(StreamingMarkdownRendererComponent, (prevProps, nextProps) => (
+    prevProps.content === nextProps.content
+    && prevProps.className === nextProps.className
+    && prevProps.profile === nextProps.profile
+    && prevProps.mode === nextProps.mode
+));

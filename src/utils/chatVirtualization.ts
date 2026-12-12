@@ -71,3 +71,39 @@ export function computeVisibleVirtualRange(
 
     return { startIndex, endIndex, topSpacerHeight, bottomSpacerHeight };
 }
+
+export interface MeasuredRowHeight {
+    width: number;
+    height: number;
+}
+
+/**
+ * Computes the net scrollTop adjustment needed when one or more virtualized
+ * rows above the user's current scroll position report updated DOM heights.
+ * Keeping this positive/negative delta anchored prevents the viewport from
+ * jumping when scrolling upward through variable-height Markdown/code cards.
+ */
+export function computeScrollAnchorDeltaForRowHeightUpdates(
+    scrollTop: number,
+    rowIds: string[],
+    rowOffsets: number[],
+    rowHeights: number[],
+    updates: ReadonlyMap<string, number>,
+): number {
+    if (updates.size === 0 || scrollTop <= 0) {
+        return 0;
+    }
+
+    let delta = 0;
+    for (let i = 0; i < rowIds.length; i += 1) {
+        const nextHeight = updates.get(rowIds[i]);
+        if (nextHeight === undefined) {
+            continue;
+        }
+        const rowBottom = (rowOffsets[i] ?? 0) + (rowHeights[i] ?? 0);
+        if (rowBottom <= scrollTop) {
+            delta += nextHeight - (rowHeights[i] ?? 0);
+        }
+    }
+    return delta;
+}
