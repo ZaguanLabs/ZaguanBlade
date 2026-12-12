@@ -2965,6 +2965,7 @@ impl ChatManager {
                     if let Some(assistant_msg) = conversation.last_assistant_mut() {
                         if is_openai_text {
                             assistant_msg.content.push_str(&s);
+                            assistant_msg.append_text_block(&s);
                             if assistant_msg.tool_calls.is_some()
                                 && assistant_msg.content_before_tools.is_some()
                             {
@@ -2987,6 +2988,9 @@ impl ChatManager {
                                         if text.is_empty() {
                                             continue;
                                         }
+                                        if !xml_parser::is_xml_tool_output(&text) {
+                                            assistant_msg.append_text_block(&text);
+                                        }
                                         if assistant_msg.tool_calls.is_some()
                                             && assistant_msg.content_before_tools.is_some()
                                             && !xml_parser::is_xml_tool_output(&text)
@@ -3008,6 +3012,7 @@ impl ChatManager {
                                         }
                                         // process_incoming_chunk already appended this reasoning
                                         // segment to assistant_msg.reasoning; only emit the delta.
+                                        assistant_msg.append_reasoning_block(&reasoning);
                                         let mid = assistant_msg.id.clone().unwrap_or_default();
                                         self.pending_results
                                             .push_back(DrainResult::Reasoning(mid, reasoning));
@@ -3020,6 +3025,7 @@ impl ChatManager {
                         if let Some(new_last) = conversation.last_mut() {
                             if is_openai_text {
                                 new_last.content.push_str(&s);
+                                new_last.append_text_block(&s);
                                 let mid = new_last.id.clone().unwrap_or_default();
                                 self.pending_results.push_back(DrainResult::Update(mid, s));
                             } else {
@@ -3030,6 +3036,9 @@ impl ChatManager {
                                         crate::reasoning_parser::ReasoningSegment::Text(text) => {
                                             if text.is_empty() {
                                                 continue;
+                                            }
+                                            if !xml_parser::is_xml_tool_output(&text) {
+                                                new_last.append_text_block(&text);
                                             }
                                             let mid = new_last.id.clone().unwrap_or_default();
                                             self.pending_results
@@ -3043,6 +3052,7 @@ impl ChatManager {
                                             }
                                             // process_incoming_chunk already appended this reasoning
                                             // segment to new_last.reasoning; only emit the delta.
+                                            new_last.append_reasoning_block(&reasoning);
                                             let mid = new_last.id.clone().unwrap_or_default();
                                             self.pending_results
                                                 .push_back(DrainResult::Reasoning(mid, reasoning));
@@ -3130,6 +3140,7 @@ impl ChatManager {
                     if let Some(assistant_msg) = conversation.last_assistant_mut() {
                         let r = assistant_msg.reasoning.get_or_insert_with(String::new);
                         r.push_str(&s);
+                        assistant_msg.append_reasoning_block(&s);
                         let mid = assistant_msg.id.clone().unwrap_or_default();
                         self.pending_results
                             .push_back(DrainResult::Reasoning(mid, s));
@@ -3193,6 +3204,9 @@ impl ChatManager {
                     if let Some(last) = conversation.last_assistant_mut() {
                         if last.content_before_tools.is_none() {
                             last.content_before_tools = Some(last.content.clone());
+                        }
+                        for call in &calls {
+                            last.append_tool_call_block(&call.id, &call.function.name);
                         }
                         let existing = last.tool_calls.get_or_insert_with(Vec::new);
                         for call in calls {

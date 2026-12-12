@@ -63,7 +63,7 @@ function normalizeReasoningDisplayContent(content: string): string {
         .trim();
 }
 
-const ReasoningBlock: React.FC<{ content: string; isActive?: boolean; hasContent?: boolean }> = ({ content, isActive, hasContent }) => {
+const ReasoningBlock: React.FC<{ content: string; isActive?: boolean; hasContent?: boolean }> = React.memo(({ content, isActive, hasContent }) => {
     const { t } = useTranslation();
     const isReasoningActive = isActive === true;
     const [isExpanded, setIsExpanded] = useState(() => isReasoningActive);
@@ -227,7 +227,8 @@ const ReasoningBlock: React.FC<{ content: string; isActive?: boolean; hasContent
             )}
         </div>
     );
-};
+});
+ReasoningBlock.displayName = 'ReasoningBlock';
 
 const resolveImageUrls = (image: ChatImage) => {
     const attachment = image as ImageAttachment;
@@ -242,7 +243,7 @@ const resolveImageUrls = (image: ChatImage) => {
     };
 };
 
-const PlanSummaryDisplay: React.FC<{ todos: import('../types/events').TodoItem[] }> = ({ todos }) => {
+const PlanSummaryDisplay: React.FC<{ todos: import('../types/events').TodoItem[] }> = React.memo(({ todos }) => {
     const { t } = useTranslation();
     const [isExpanded, setIsExpanded] = useState(false);
     const completedCount = todos.filter(t => t.status === 'completed').length;
@@ -276,7 +277,8 @@ const PlanSummaryDisplay: React.FC<{ todos: import('../types/events').TodoItem[]
             )}
         </div>
     );
-};
+});
+PlanSummaryDisplay.displayName = 'PlanSummaryDisplay';
 
 /** Provenance of MCP resources the user attached; their text is not shown. */
 export const AttachedResourcesDisplay: React.FC<{ resources: ChatResource[] }> = ({ resources }) => {
@@ -687,15 +689,16 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
         () => deriveMessageRenderSegments(message, pendingActions),
         [message, pendingActions]
     );
+    const needsCompactWorkEntries = isAssistant && (showInlineWorkLog || workDetailsVisible !== true);
     const compactWorkEntries = useMemo(
-        () => isAssistant ? deriveChatWorkEntries([message]) : [],
-        [isAssistant, message],
+        () => (needsCompactWorkEntries ? deriveChatWorkEntries([message]) : []),
+        [needsCompactWorkEntries, message],
     );
-    const detailsLockedOpen = compactWorkEntries.some((entry) => entry.status === 'executing' || entry.status === 'pending')
+    const detailsLockedOpen = (needsCompactWorkEntries && compactWorkEntries.some((entry) => entry.status === 'executing' || entry.status === 'pending'))
         || !!pendingApprovalRequest
         || !!pendingActions?.length;
     const effectiveShowDetailedWork = workDetailsVisible ?? showDetailedWork;
-    const shouldShowDetailedWork = compactWorkEntries.length === 0 || effectiveShowDetailedWork || detailsLockedOpen;
+    const shouldShowDetailedWork = effectiveShowDetailedWork || compactWorkEntries.length === 0 || detailsLockedOpen;
     const handleToggleWorkDetails = useCallback(() => {
         if (onToggleWorkDetails) {
             onToggleWorkDetails();
@@ -775,9 +778,13 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
             backgroundColor: 'color-mix(in srgb, var(--border-default) 88%, transparent)'
         }
         : undefined;
-    const copyableMessageContent = getCopyableMessageContent(message);
+    const messageRef = useRef(message);
+    useEffect(() => {
+        messageRef.current = message;
+    }, [message]);
 
-    // Context menu for chat messages
+    // Context menu for chat messages — compute copyable content lazily on click
+    // rather than allocating RegExps across full message text on every render.
     const handleContextMenu = useCallback((e: React.MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
@@ -790,7 +797,7 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
                 shortcut: 'Ctrl+C',
                 onClick: async () => {
                     try {
-                        await navigator.clipboard.writeText(copyableMessageContent);
+                        await navigator.clipboard.writeText(getCopyableMessageContent(messageRef.current));
                     } catch (err) {
                         console.error('[Context] Failed to copy:', err);
                     }
@@ -802,7 +809,7 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
                 icon: <MessageSquare className="w-4 h-4" />,
                 onClick: async () => {
                     try {
-                        await navigator.clipboard.writeText(copyableMessageContent);
+                        await navigator.clipboard.writeText(getCopyableMessageContent(messageRef.current));
                     } catch (err) {
                         console.error('[Context] Failed to copy:', err);
                     }
@@ -837,7 +844,7 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
         }
 
         showMenu({ x: e.clientX, y: e.clientY }, items);
-    }, [copyableMessageContent, isUser, isAssistant, onEditMessage, showMenu, t]);
+    }, [isUser, isAssistant, onEditMessage, showMenu, t]);
 
     // Don't render Tool messages separately - they're shown in the tool call display
     // UNLESS this is a standalone tool message not handled by the previous assistant message.
@@ -1247,54 +1254,77 @@ export const ChatMessage = React.memo(ChatMessageComponent, (prevProps, nextProp
     if (prevProps.workDetailsVisible !== nextProps.workDetailsVisible) return false;
     if (prevProps.workspaceRoot !== nextProps.workspaceRoot) return false;
     
-    // Message content comparison - the most important check
+    // Message content comparison - fast-path identical reference first
     const prevMsg = prevProps.message;
     const nextMsg = nextProps.message;
-    if (prevMsg.id !== nextMsg.id) return false;
-    if (prevMsg.content !== nextMsg.content) return false;
-    if (prevMsg.reasoning !== nextMsg.reasoning) return false;
-    if ((prevMsg.streaming?.seq ?? null) !== (nextMsg.streaming?.seq ?? null)) return false;
-    if ((prevMsg.streaming?.endTime ?? null) !== (nextMsg.streaming?.endTime ?? null)) return false;
-    if ((prevMsg.streaming?.activeKind ?? null) !== (nextMsg.streaming?.activeKind ?? null)) return false;
-    if ((prevMsg.streaming?.activeBlockId ?? null) !== (nextMsg.streaming?.activeBlockId ?? null)) return false;
-    if (!areMentionsEqual(prevMsg.mentions, nextMsg.mentions)) return false;
-    // Attached resources are fixed when a message is created.
-    if (prevMsg.resources?.length !== nextMsg.resources?.length) return false;
-    if (prevMsg.tool_calls?.length !== nextMsg.tool_calls?.length) return false;
-    if (prevMsg.commandExecutions?.length !== nextMsg.commandExecutions?.length) return false;
-    if (prevMsg.blocks?.length !== nextMsg.blocks?.length) return false;
-    
-    // Check tool call statuses (important for showing execution state)
-    if (prevMsg.tool_calls && nextMsg.tool_calls) {
-        for (let i = 0; i < prevMsg.tool_calls.length; i++) {
-            if (prevMsg.tool_calls[i].status !== nextMsg.tool_calls[i].status) return false;
-            if (prevMsg.tool_calls[i].result !== nextMsg.tool_calls[i].result) return false;
-            if (prevMsg.tool_calls[i].function.name !== nextMsg.tool_calls[i].function.name) return false;
-            if (prevMsg.tool_calls[i].function.arguments !== nextMsg.tool_calls[i].function.arguments) return false;
+    if (prevMsg !== nextMsg) {
+        if (prevMsg.id !== nextMsg.id) return false;
+        if (prevMsg.content !== nextMsg.content) return false;
+        if (prevMsg.reasoning !== nextMsg.reasoning) return false;
+        if (prevMsg.content_before_tools !== nextMsg.content_before_tools) return false;
+        if (prevMsg.content_after_tools !== nextMsg.content_after_tools) return false;
+        if (prevMsg.planSummary !== nextMsg.planSummary) return false;
+        if ((prevMsg.images?.length ?? 0) !== (nextMsg.images?.length ?? 0)) return false;
+        if ((prevMsg.streaming?.seq ?? null) !== (nextMsg.streaming?.seq ?? null)) return false;
+        if ((prevMsg.streaming?.endTime ?? null) !== (nextMsg.streaming?.endTime ?? null)) return false;
+        if ((prevMsg.streaming?.activeKind ?? null) !== (nextMsg.streaming?.activeKind ?? null)) return false;
+        if ((prevMsg.streaming?.activeBlockId ?? null) !== (nextMsg.streaming?.activeBlockId ?? null)) return false;
+        if (!areMentionsEqual(prevMsg.mentions, nextMsg.mentions)) return false;
+        // Attached resources are fixed when a message is created.
+        if (prevMsg.resources?.length !== nextMsg.resources?.length) return false;
+        if (prevMsg.tool_calls?.length !== nextMsg.tool_calls?.length) return false;
+        if (prevMsg.commandExecutions?.length !== nextMsg.commandExecutions?.length) return false;
+
+        // Compare blocks by reference, then element-by-element (type, id, content)
+        if (prevMsg.blocks !== nextMsg.blocks) {
+            const prevBlocks = prevMsg.blocks ?? [];
+            const nextBlocks = nextMsg.blocks ?? [];
+            if (prevBlocks.length !== nextBlocks.length) return false;
+            for (let i = 0; i < prevBlocks.length; i++) {
+                const pb = prevBlocks[i];
+                const nb = nextBlocks[i];
+                if (pb === nb) continue;
+                if (pb.type !== nb.type || pb.id !== nb.id) return false;
+                if ((pb.type === 'text' && nb.type === 'text' && pb.content !== nb.content)
+                    || (pb.type === 'reasoning' && nb.type === 'reasoning' && pb.content !== nb.content)) {
+                    return false;
+                }
+            }
+        }
+
+        // Check tool call statuses (important for showing execution state)
+        if (prevMsg.tool_calls && nextMsg.tool_calls) {
+            for (let i = 0; i < prevMsg.tool_calls.length; i++) {
+                if (prevMsg.tool_calls[i] === nextMsg.tool_calls[i]) continue;
+                if (prevMsg.tool_calls[i].id !== nextMsg.tool_calls[i].id) return false;
+                if (prevMsg.tool_calls[i].status !== nextMsg.tool_calls[i].status) return false;
+                if (prevMsg.tool_calls[i].result !== nextMsg.tool_calls[i].result) return false;
+                if (prevMsg.tool_calls[i].function.name !== nextMsg.tool_calls[i].function.name) return false;
+                if (prevMsg.tool_calls[i].function.arguments !== nextMsg.tool_calls[i].function.arguments) return false;
+            }
+        }
+        if (prevMsg.commandExecutions && nextMsg.commandExecutions) {
+            for (let i = 0; i < prevMsg.commandExecutions.length; i++) {
+                if (prevMsg.commandExecutions[i] === nextMsg.commandExecutions[i]) continue;
+                if (prevMsg.commandExecutions[i].id !== nextMsg.commandExecutions[i].id) return false;
+                if (prevMsg.commandExecutions[i].command !== nextMsg.commandExecutions[i].command) return false;
+                if (prevMsg.commandExecutions[i].exitCode !== nextMsg.commandExecutions[i].exitCode) return false;
+                if (prevMsg.commandExecutions[i].output !== nextMsg.commandExecutions[i].output) return false;
+            }
         }
     }
-    if (prevMsg.commandExecutions && nextMsg.commandExecutions) {
-        for (let i = 0; i < prevMsg.commandExecutions.length; i++) {
-            if (prevMsg.commandExecutions[i].command !== nextMsg.commandExecutions[i].command) return false;
-            if (prevMsg.commandExecutions[i].exitCode !== nextMsg.commandExecutions[i].exitCode) return false;
-            if (prevMsg.commandExecutions[i].output !== nextMsg.commandExecutions[i].output) return false;
-        }
-    }
-    
+
     // Pending actions - check both reference AND presence change
     const prevHasPending = prevProps.pendingActions && prevProps.pendingActions.length > 0;
     const nextHasPending = nextProps.pendingActions && nextProps.pendingActions.length > 0;
     if (prevHasPending !== nextHasPending) return false;
     if (prevProps.pendingActions !== nextProps.pendingActions) return false;
     if (prevProps.pendingApprovalRequest?.toolCallId !== nextProps.pendingApprovalRequest?.toolCallId) return false;
-    
+
     // Callbacks - check presence change (undefined vs function)
-    const prevHasApprove = !!prevProps.onApproveCommand;
-    const nextHasApprove = !!nextProps.onApproveCommand;
-    const prevHasSkip = !!prevProps.onSkipCommand;
-    const nextHasSkip = !!nextProps.onSkipCommand;
-    if (prevHasApprove !== nextHasApprove) return false;
-    if (prevHasSkip !== nextHasSkip) return false;
-    
+    if (!!prevProps.onApproveCommand !== !!nextProps.onApproveCommand) return false;
+    if (!!prevProps.onSkipCommand !== !!nextProps.onSkipCommand) return false;
+    if (!!prevProps.onEditMessage !== !!nextProps.onEditMessage) return false;
+
     return true;
 });

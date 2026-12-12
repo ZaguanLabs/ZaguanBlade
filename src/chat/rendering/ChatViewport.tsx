@@ -1,27 +1,31 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ChatMessage as ChatMessageType, HookApprovalRequest, QueuedRequest, ToolActivityState } from '../../types/chat';
+import type { ChatMessage as ChatMessageType, HookApprovalRequest, QueuedRequest } from '../../types/chat';
 import type { StructuredAction } from '../../types/events';
 import { ChatMessage } from '../../components/ChatMessage';
 import { ProgressIndicator } from '../../components/ProgressIndicator';
-import {
-    estimateChatRowHeight,
-    findFirstUnvirtualizedChatRowIndex,
-    type ChatActivity,
-    type DerivedChatMessageRow,
-} from '../../utils/chatTimeline';
+import { estimateChatRowHeight } from '../../utils/chatTimeline';
 import { FloatingJumpToBottomButton } from './FloatingJumpToBottomButton';
 import { FloatingCommandApprovalPill } from './FloatingCommandApprovalPill';
-import { useChatTimelineRows } from './useChatTimelineRows';
 import { isNearChatBottom, shouldDetachChatAutoScrollOnWheel } from '../../utils/chatScroll';
 import { useSmoothWheelScroll } from '../../hooks/useSmoothWheelScroll';
 import { readDebugFlag } from '../../utils/debugFlags';
 import { recordDebugPerf } from '../../utils/debugPerf';
 import { computeVisibleVirtualRange, sameVisibleVirtualRange, type VisibleVirtualRange } from '../../utils/chatVirtualization';
+import {
+    chatStore,
+    useChatLoading,
+    useChatMessage,
+    useChatMessageOrder,
+    useChatPendingActions,
+    useChatPendingApprovalRequest,
+    useChatToolActivity,
+} from '../store/chatStore';
 import zbladeAppIcon from '../../assets/zblade-app-icon.png';
 
 const FOLLOW_BOTTOM_THRESHOLD_PX = 48;
 const DEFERRED_ROW_MINIMUM_COUNT = 24;
+const ALWAYS_UNVIRTUALIZED_TAIL_ROWS = 10;
 const EMPTY_VIRTUAL_RANGE: VisibleVirtualRange = {
     startIndex: 0,
     endIndex: 0,
@@ -45,12 +49,6 @@ interface ResearchProgress {
 }
 
 interface ChatViewportProps {
-    messages: ChatMessageType[];
-    loading: boolean;
-    pendingActions: StructuredAction[] | null;
-    pendingApprovalRequest: HookApprovalRequest | null;
-    toolActivity?: ToolActivityState | null;
-    chatActivities?: ChatActivity[];
     researchProgress?: ResearchProgress | null;
     onApproveCommand?: () => void;
     onSkipCommand?: () => void;
@@ -68,13 +66,109 @@ interface ChatViewportProps {
     onLoadOlderMessages?: () => Promise<void>;
 }
 
-const ChatViewportComponent: React.FC<ChatViewportProps> = ({
-    messages,
+interface SubscribedChatMessageRowProps {
+    messageId: string;
+    isContinued: boolean;
+    isLastMessage: boolean;
+    loading: boolean;
+    pendingActions?: StructuredAction[];
+    pendingApprovalRequest?: HookApprovalRequest;
+    onApproveCommand?: () => void;
+    onSkipCommand?: () => void;
+    onApproveApprovalRequest?: () => void;
+    onDenyApprovalRequest?: () => void;
+    onApproveSingleCommand?: (toolCallId: string) => void;
+    onSkipSingleCommand?: (toolCallId: string) => void;
+    onUndoTool?: (toolCallId: string) => void;
+    onStopCommand?: (toolCallId: string) => void;
+    onOpenFile?: (path: string) => void;
+    workspaceRoot?: string | null;
+    onEditMessage?: () => Promise<QueuedRequest | null>;
+}
+
+const SubscribedChatMessageRow = React.memo<SubscribedChatMessageRowProps>(({
+    messageId,
+    isContinued,
+    isLastMessage,
     loading,
     pendingActions,
     pendingApprovalRequest,
-    toolActivity,
-    chatActivities = [],
+    onApproveCommand,
+    onSkipCommand,
+    onApproveApprovalRequest,
+    onDenyApprovalRequest,
+    onApproveSingleCommand,
+    onSkipSingleCommand,
+    onUndoTool,
+    onStopCommand,
+    onOpenFile,
+    workspaceRoot,
+    onEditMessage,
+}) => {
+    const message = useChatMessage(messageId);
+    if (!message) {
+        return null;
+    }
+
+    const isActive = loading && (
+        isLastMessage
+        || Boolean(message.streaming && !message.streaming.endTime)
+    );
+
+    return (
+        <ChatMessage
+            message={message}
+            pendingActions={pendingActions}
+            pendingApprovalRequest={pendingApprovalRequest}
+            onApproveCommand={pendingActions ? onApproveCommand : undefined}
+            onSkipCommand={pendingActions ? onSkipCommand : undefined}
+            onApproveApprovalRequest={pendingApprovalRequest ? onApproveApprovalRequest : undefined}
+            onDenyApprovalRequest={pendingApprovalRequest ? onDenyApprovalRequest : undefined}
+            onApproveSingleCommand={pendingActions ? onApproveSingleCommand : undefined}
+            onSkipSingleCommand={pendingActions ? onSkipSingleCommand : undefined}
+            isContinued={isContinued}
+            isActive={isActive}
+            onUndoTool={onUndoTool}
+            onStopCommand={onStopCommand}
+            onOpenFile={onOpenFile}
+            workspaceRoot={workspaceRoot}
+            onEditMessage={onEditMessage}
+            showInlineWorkLog={false}
+            workDetailsVisible={true}
+        />
+    );
+});
+SubscribedChatMessageRow.displayName = 'SubscribedChatMessageRow';
+
+const PendingResponsePill = React.memo(() => {
+    const { t } = useTranslation();
+    const toolActivity = useChatToolActivity();
+    return (
+        <div className="px-4 py-3">
+            <div
+                role="status"
+                aria-live="polite"
+                className="inline-flex max-w-full items-center gap-3 rounded-[calc(var(--panel-radius)*0.9)] border border-[color-mix(in_srgb,var(--accent-ai)_18%,transparent)] bg-(--bg-surface)/70 px-4 py-3 text-[11px] font-medium text-(--fg-secondary)"
+            >
+                <span aria-hidden="true" className="h-2 w-2 rounded-full bg-(--accent-ai)" />
+                <span className="truncate">{toolActivity?.action ?? t('chat.assistantResponding')}</span>
+            </div>
+        </div>
+    );
+});
+PendingResponsePill.displayName = 'PendingResponsePill';
+
+function findLastAssistantId(messageOrder: string[]): string | null {
+    for (let i = messageOrder.length - 1; i >= 0; i -= 1) {
+        const id = messageOrder[i];
+        if (chatStore.getMessageById(id)?.role === 'Assistant') {
+            return id;
+        }
+    }
+    return null;
+}
+
+const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     researchProgress,
     onApproveCommand,
     onSkipCommand,
@@ -94,6 +188,15 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     const { t } = useTranslation();
     recordDebugPerf('ChatViewport.render');
     const compactEmptyStatesV1 = readDebugFlag('compactEmptyStatesV1');
+
+    // Subscribe ONLY to structural messageOrder & coarse lifecycle slices —
+    // NEVER to full `messages` or `toolActivity`. Streaming text/reasoning
+    // updates only re-render the single active SubscribedChatMessageRow.
+    const messageOrder = useChatMessageOrder();
+    const loading = useChatLoading();
+    const pendingActions = useChatPendingActions();
+    const pendingApprovalRequest = useChatPendingApprovalRequest();
+
     const scrollRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const [scrollMode, setScrollMode] = useState<'following' | 'detached'>('following');
@@ -117,80 +220,120 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
     const [smoothScrollResetKey, setSmoothScrollResetKey] = useState(0);
     const [viewportMetrics, setViewportMetrics] = useState({ width: 0, height: 0 });
     const [visibleVirtualRange, setVisibleVirtualRange] = useState<VisibleVirtualRange>(EMPTY_VIRTUAL_RANGE);
-    const { rows } = useChatTimelineRows({
-        messages,
-        activities: chatActivities,
-        loading,
-        pendingActions,
-        pendingApprovalRequest,
-    });
-    const messageRows = useMemo(
-        () => rows.filter((row): row is DerivedChatMessageRow => row.kind === 'message'),
-        [rows],
-    );
-    const firstLiveMessageRowIndex = useMemo(
-        () => findFirstUnvirtualizedChatRowIndex(messageRows, loading),
-        [loading, messageRows],
-    );
-    const shouldVirtualizeRows = messageRows.length >= DEFERRED_ROW_MINIMUM_COUNT;
-    const virtualizedMessageRows = useMemo(() => {
-        if (!shouldVirtualizeRows) {
-            return [];
+
+    const pendingActionTargetId = useMemo(() => {
+        if (!pendingActions || pendingActions.length === 0) {
+            return null;
         }
-        return messageRows.slice(0, firstLiveMessageRowIndex);
-    }, [firstLiveMessageRowIndex, messageRows, shouldVirtualizeRows]);
-    const liveMessageRows = useMemo(() => {
-        if (!shouldVirtualizeRows) {
-            return messageRows;
-        }
-        return messageRows.slice(firstLiveMessageRowIndex);
-    }, [firstLiveMessageRowIndex, messageRows, shouldVirtualizeRows]);
-    const pendingRunCommandId = useMemo(() => {
-        for (const row of messageRows) {
-            if (row.pendingActions) {
-                const runCommand = row.pendingActions.find(
-                    (action: StructuredAction) => action.actionKind === 'command' || action.is_generic_tool === false
-                );
-                if (runCommand) {
-                    return runCommand.id;
-                }
+        for (let i = pendingActions.length - 1; i >= 0; i -= 1) {
+            const ownerId = chatStore.getToolCallOwnerMessageId(pendingActions[i].id);
+            if (ownerId) {
+                return ownerId;
             }
         }
-        return null;
-    }, [messageRows]);
+        return findLastAssistantId(messageOrder);
+    }, [messageOrder, pendingActions]);
+
+    const pendingApprovalTargetId = useMemo(() => {
+        if (!pendingApprovalRequest) {
+            return null;
+        }
+        return chatStore.getToolCallOwnerMessageId(pendingApprovalRequest.toolCallId)
+            ?? findLastAssistantId(messageOrder);
+    }, [messageOrder, pendingApprovalRequest]);
+
+    const pendingRunCommandId = useMemo(() => {
+        if (!pendingActions || pendingActions.length === 0) {
+            return null;
+        }
+        const runCommand = pendingActions.find(
+            (action: StructuredAction) => action.actionKind === 'command' || action.is_generic_tool === false,
+        );
+        return runCommand?.id ?? null;
+    }, [pendingActions]);
     const hasPendingRunCommand = pendingRunCommandId !== null;
+
+    const continuedByIndex = useMemo(() => {
+        const flags: boolean[] = new Array(messageOrder.length);
+        let prevRole: ChatMessageType['role'] | undefined;
+        for (let i = 0; i < messageOrder.length; i += 1) {
+            const role = chatStore.getMessageById(messageOrder[i])?.role;
+            flags[i] = role === 'Assistant' && prevRole === 'Assistant';
+            prevRole = role;
+        }
+        return flags;
+    }, [messageOrder]);
+
+    const firstLiveRowIndex = useMemo(() => {
+        const firstTailIndex = Math.max(messageOrder.length - ALWAYS_UNVIRTUALIZED_TAIL_ROWS, 0);
+        if (!loading) {
+            return firstTailIndex;
+        }
+        // Keep the latest user turn + active assistant tail unvirtualized while loading
+        for (let i = messageOrder.length - 1; i >= 0; i -= 1) {
+            const role = chatStore.getMessageById(messageOrder[i])?.role;
+            if (role === 'User') {
+                return Math.min(i, firstTailIndex);
+            }
+        }
+        return firstTailIndex;
+    }, [loading, messageOrder]);
+
+    const shouldVirtualizeRows = messageOrder.length >= DEFERRED_ROW_MINIMUM_COUNT;
+    const virtualizedIds = useMemo(
+        () => (shouldVirtualizeRows ? messageOrder.slice(0, firstLiveRowIndex) : []),
+        [firstLiveRowIndex, messageOrder, shouldVirtualizeRows],
+    );
+    const liveIds = useMemo(
+        () => (shouldVirtualizeRows ? messageOrder.slice(firstLiveRowIndex) : messageOrder),
+        [firstLiveRowIndex, messageOrder, shouldVirtualizeRows],
+    );
+
     const virtualizedRowHeights = useMemo(() => {
         const viewportWidth = Math.round(viewportMetrics.width);
         const cache = virtualizedRowHeightCacheRef.current;
         const activeKeys = new Set<string>();
-        const heights = virtualizedMessageRows.map((row) => {
-            activeKeys.add(row.key);
-            const hasPendingUi = Boolean(row.pendingActions?.length || row.pendingApprovalRequest);
-            const cached = cache.get(row.key);
+        const heights = virtualizedIds.map((id, index) => {
+            activeKeys.add(id);
+            const message = chatStore.getMessageById(id);
+            if (!message) {
+                return 88;
+            }
+            const isContinued = continuedByIndex[index] ?? false;
+            const hasPendingUi = id === pendingActionTargetId || id === pendingApprovalTargetId;
+            const cached = cache.get(id);
             if (
                 cached
-                && cached.message === row.message
+                && cached.message === message
                 && cached.viewportWidth === viewportWidth
-                && cached.isContinued === row.isContinued
+                && cached.isContinued === isContinued
                 && cached.hasPendingUi === hasPendingUi
             ) {
                 return cached.height;
             }
 
-            const height = estimateChatRowHeight(row, { viewportWidthPx: viewportWidth });
-            cache.set(row.key, {
-                message: row.message,
+            const height = estimateChatRowHeight(
+                {
+                    kind: 'message',
+                    key: id,
+                    message,
+                    isContinued,
+                    isActive: false,
+                    ...(id === pendingActionTargetId && pendingActions ? { pendingActions } : {}),
+                    ...(id === pendingApprovalTargetId && pendingApprovalRequest ? { pendingApprovalRequest } : {}),
+                },
+                { viewportWidthPx: viewportWidth },
+            );
+            cache.set(id, {
+                message,
                 viewportWidth,
-                isContinued: row.isContinued,
+                isContinued,
                 hasPendingUi,
                 height,
             });
             return height;
         });
 
-        // Prepending history can leave old entries behind. Retain a small
-        // reserve for rows crossing the virtualized/live boundary while
-        // keeping the cache bounded for arbitrarily long sessions.
         if (cache.size > activeKeys.size + 32) {
             for (const key of cache.keys()) {
                 if (!activeKeys.has(key)) {
@@ -199,37 +342,54 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
             }
         }
         return heights;
-    }, [viewportMetrics.width, virtualizedMessageRows]);
+    }, [
+        continuedByIndex,
+        pendingActionTargetId,
+        pendingActions,
+        pendingApprovalRequest,
+        pendingApprovalTargetId,
+        viewportMetrics.width,
+        virtualizedIds,
+    ]);
+
     const virtualizedRowOffsets = useMemo(() => {
-        const offsets: number[] = [];
+        const offsets: number[] = new Array(virtualizedRowHeights.length);
         let runningTotal = 0;
-        for (const height of virtualizedRowHeights) {
-            offsets.push(runningTotal);
-            runningTotal += height;
+        for (let i = 0; i < virtualizedRowHeights.length; i += 1) {
+            offsets[i] = runningTotal;
+            runningTotal += virtualizedRowHeights[i];
         }
         return offsets;
     }, [virtualizedRowHeights]);
+
     const totalVirtualizedHeight = useMemo(
-        () => virtualizedRowHeights.reduce((sum, height) => sum + height, 0),
-        [virtualizedRowHeights],
+        () => (virtualizedRowHeights.length === 0
+            ? 0
+            : virtualizedRowOffsets[virtualizedRowOffsets.length - 1] + virtualizedRowHeights[virtualizedRowHeights.length - 1]),
+        [virtualizedRowHeights, virtualizedRowOffsets],
     );
-    const visibleVirtualRows = useMemo(
-        () => virtualizedMessageRows.slice(visibleVirtualRange.startIndex, visibleVirtualRange.endIndex),
-        [virtualizedMessageRows, visibleVirtualRange.endIndex, visibleVirtualRange.startIndex],
+
+    const visibleVirtualSlice = useMemo(
+        () => virtualizedIds.slice(visibleVirtualRange.startIndex, visibleVirtualRange.endIndex),
+        [virtualizedIds, visibleVirtualRange.endIndex, visibleVirtualRange.startIndex],
     );
+
     const lastUserMessageId = useMemo(() => {
-        for (let index = messages.length - 1; index >= 0; index -= 1) {
-            if (messages[index].role === 'User') {
-                return messages[index].id;
+        for (let index = messageOrder.length - 1; index >= 0; index -= 1) {
+            const id = messageOrder[index];
+            if (chatStore.getMessageById(id)?.role === 'User') {
+                return id;
             }
         }
         return undefined;
-    }, [messages]);
-    const firstMessageId = messages[0]?.id;
-    const lastMessage = messages[messages.length - 1];
-    const messageCount = messages.length;
+    }, [messageOrder]);
+
+    const firstMessageId = messageOrder[0];
+    const messageCount = messageOrder.length;
+    const lastMessageId = messageOrder[messageCount - 1];
+    const lastMessageRole = lastMessageId ? chatStore.getMessageById(lastMessageId)?.role : undefined;
     const showProgressIndicator = Boolean(researchProgress?.isActive);
-    const showPendingResponse = loading && messages[messages.length - 1]?.role !== 'Assistant' && !showProgressIndicator;
+    const showPendingResponse = loading && lastMessageRole !== 'Assistant' && !showProgressIndicator;
 
     const scheduleVisibleVirtualRangeUpdate = useCallback((scrollTop?: number, immediate = false) => {
         if (typeof scrollTop === 'number') {
@@ -250,7 +410,9 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                 virtualizedRowHeightsRef.current,
                 totalVirtualizedHeightRef.current,
             );
-            setVisibleVirtualRange((currentRange) => sameVisibleVirtualRange(currentRange, nextRange) ? currentRange : nextRange);
+            setVisibleVirtualRange((currentRange) => (
+                sameVisibleVirtualRange(currentRange, nextRange) ? currentRange : nextRange
+            ));
         };
 
         if (immediate) {
@@ -309,7 +471,6 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         const target = element.querySelector(`[data-tool-call-id="${CSS.escape(pendingRunCommandId)}"]`);
         if (target) {
             target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            // After scrolling, re-attach follow mode so future messages scroll naturally
             setStableScrollMode('following');
         }
     }, [pendingRunCommandId, setStableScrollMode]);
@@ -331,6 +492,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
             setStableScrollMode('detached');
         }
     }, [setStableScrollMode]);
+
     const handleSmoothWheel = useSmoothWheelScroll<HTMLDivElement>(handleWheel, {
         disabled: scrollMode === 'following',
         resetKey: smoothScrollResetKey,
@@ -342,16 +504,13 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         totalVirtualizedHeightRef.current = totalVirtualizedHeight;
         viewportHeightRef.current = viewportMetrics.height;
         scheduleVisibleVirtualRangeUpdate(scrollTopRef.current);
-    }, [scheduleVisibleVirtualRangeUpdate, totalVirtualizedHeight, viewportMetrics.height, virtualizedRowHeights, virtualizedRowOffsets]);
-
-    useEffect(() => {
-        if (virtualizedMessageRows.length > 0) {
-            recordDebugPerf('ChatViewport.virtualizedRows', virtualizedMessageRows.length);
-        }
-        if (visibleVirtualRows.length > 0) {
-            recordDebugPerf('ChatViewport.mountedVirtualRows', visibleVirtualRows.length);
-        }
-    }, [virtualizedMessageRows.length, visibleVirtualRows.length]);
+    }, [
+        scheduleVisibleVirtualRangeUpdate,
+        totalVirtualizedHeight,
+        viewportMetrics.height,
+        virtualizedRowHeights,
+        virtualizedRowOffsets,
+    ]);
 
     useEffect(() => {
         const element = scrollRef.current;
@@ -408,9 +567,6 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                 return;
             }
 
-            // ResizeObserver runs after layout. Following the new height here
-            // avoids the forced synchronous layout read that useLayoutEffect
-            // caused on every streamed React commit.
             const scrollElement = scrollRef.current;
             if (!scrollElement) {
                 return;
@@ -441,12 +597,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         } catch {
             prependAnchorRef.current = null;
         }
-    }, [
-        firstMessageId,
-        loadingOlderMessages,
-        messageCount,
-        onLoadOlderMessages,
-    ]);
+    }, [firstMessageId, loadingOlderMessages, messageCount, onLoadOlderMessages]);
 
     useLayoutEffect(() => {
         const anchor = prependAnchorRef.current;
@@ -497,11 +648,11 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
 
         previousMessageCountRef.current = messageCount;
 
-        if (lastMessage?.role === 'User' || isUserAtBottomRef.current) {
+        if (lastMessageRole === 'User' || isUserAtBottomRef.current) {
             const frameId = requestAnimationFrame(() => scrollToBottom());
             return () => cancelAnimationFrame(frameId);
         }
-    }, [lastMessage?.role, messageCount, scrollToBottom]);
+    }, [lastMessageRole, messageCount, scrollToBottom]);
 
     useEffect(() => () => {
         if (visibleRangeFrameRef.current !== null) {
@@ -510,39 +661,56 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         }
     }, []);
 
-    const renderMessageRow = useCallback((row: DerivedChatMessageRow) => (
-        <ChatMessage
-            message={row.message}
-            pendingActions={row.pendingActions}
-            pendingApprovalRequest={row.pendingApprovalRequest}
-            onApproveCommand={row.pendingActions ? onApproveCommand : undefined}
-            onSkipCommand={row.pendingActions ? onSkipCommand : undefined}
-            onApproveApprovalRequest={row.pendingApprovalRequest ? onApproveApprovalRequest : undefined}
-            onDenyApprovalRequest={row.pendingApprovalRequest ? onDenyApprovalRequest : undefined}
-            onApproveSingleCommand={row.pendingActions ? onApproveSingleCommand : undefined}
-            onSkipSingleCommand={row.pendingActions ? onSkipSingleCommand : undefined}
-            isContinued={row.isContinued}
-            isActive={row.isActive}
-            onUndoTool={onUndoTool}
-            onStopCommand={onStopCommand}
-            onOpenFile={onOpenFile}
-            workspaceRoot={workspaceRoot}
-            onEditMessage={row.message.id === lastUserMessageId ? onEditLastUserMessage : undefined}
-            showInlineWorkLog={false}
-            workDetailsVisible={true}
-        />
-    ), [
+    const renderRowById = useCallback((id: string, absoluteIndex: number) => {
+        const rowPendingActions = id === pendingActionTargetId && pendingActions && pendingActions.length > 0
+            ? pendingActions
+            : undefined;
+        const rowPendingApproval = id === pendingApprovalTargetId && pendingApprovalRequest
+            ? pendingApprovalRequest
+            : undefined;
+
+        return (
+            <div key={id}>
+                <SubscribedChatMessageRow
+                    messageId={id}
+                    isContinued={continuedByIndex[absoluteIndex] ?? false}
+                    isLastMessage={absoluteIndex === messageCount - 1}
+                    loading={loading}
+                    pendingActions={rowPendingActions}
+                    pendingApprovalRequest={rowPendingApproval}
+                    onApproveCommand={rowPendingActions ? onApproveCommand : undefined}
+                    onSkipCommand={rowPendingActions ? onSkipCommand : undefined}
+                    onApproveApprovalRequest={rowPendingApproval ? onApproveApprovalRequest : undefined}
+                    onDenyApprovalRequest={rowPendingApproval ? onDenyApprovalRequest : undefined}
+                    onApproveSingleCommand={rowPendingActions ? onApproveSingleCommand : undefined}
+                    onSkipSingleCommand={rowPendingActions ? onSkipSingleCommand : undefined}
+                    onUndoTool={onUndoTool}
+                    onStopCommand={onStopCommand}
+                    onOpenFile={onOpenFile}
+                    workspaceRoot={workspaceRoot}
+                    onEditMessage={id === lastUserMessageId ? onEditLastUserMessage : undefined}
+                />
+            </div>
+        );
+    }, [
+        continuedByIndex,
         lastUserMessageId,
+        loading,
+        messageCount,
         onApproveApprovalRequest,
         onApproveCommand,
+        onApproveSingleCommand,
         onDenyApprovalRequest,
         onEditLastUserMessage,
         onOpenFile,
         onSkipCommand,
-        onApproveSingleCommand,
         onSkipSingleCommand,
         onStopCommand,
         onUndoTool,
+        pendingActionTargetId,
+        pendingActions,
+        pendingApprovalRequest,
+        pendingApprovalTargetId,
         workspaceRoot,
     ]);
 
@@ -564,7 +732,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
             )}
             <div ref={scrollRef} onScroll={handleScroll} onWheel={handleSmoothWheel} className="h-full overflow-y-auto overscroll-contain [overflow-anchor:none] scrollbar-thin scrollbar-thumb-(--bg-surface-hover) scrollbar-track-transparent">
                 <div ref={contentRef} className="mx-auto flex w-full max-w-none flex-col gap-1 px-0.5 py-4 md:px-1">
-                    {messages.length === 0 && (
+                    {messageCount === 0 && (
                         compactEmptyStatesV1 ? (
                             <div className="mx-3 mt-3 border-b border-(--separator-subtle) px-1 pb-4 text-left">
                                 <div className="flex items-center gap-3">
@@ -600,34 +768,19 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                         <div style={{ height: `${visibleVirtualRange.topSpacerHeight}px` }} />
                     )}
 
-                    {visibleVirtualRows.map((row) => (
-                        <div key={row.key}>
-                            {renderMessageRow(row)}
-                        </div>
-                    ))}
+                    {visibleVirtualSlice.map((id, offset) =>
+                        renderRowById(id, visibleVirtualRange.startIndex + offset),
+                    )}
 
                     {visibleVirtualRange.bottomSpacerHeight > 0 && (
                         <div style={{ height: `${visibleVirtualRange.bottomSpacerHeight}px` }} />
                     )}
 
-                    {liveMessageRows.map((row) => (
-                        <div key={row.key}>
-                            {renderMessageRow(row)}
-                        </div>
-                    ))}
-
-                    {showPendingResponse && (
-                        <div className="px-4 py-3">
-                            <div
-                                role="status"
-                                aria-live="polite"
-                                className="inline-flex max-w-full items-center gap-3 rounded-[calc(var(--panel-radius)*0.9)] border border-[color-mix(in_srgb,var(--accent-ai)_18%,transparent)] bg-(--bg-surface)/70 px-4 py-3 text-[11px] font-medium text-(--fg-secondary)"
-                            >
-                                <span aria-hidden="true" className="h-2 w-2 rounded-full bg-(--accent-ai)" />
-                                <span className="truncate">{toolActivity?.action ?? t('chat.assistantResponding')}</span>
-                            </div>
-                        </div>
+                    {liveIds.map((id, offset) =>
+                        renderRowById(id, (shouldVirtualizeRows ? firstLiveRowIndex : 0) + offset),
                     )}
+
+                    {showPendingResponse && <PendingResponsePill />}
 
                     {showProgressIndicator && researchProgress && (
                         <div className="px-4">

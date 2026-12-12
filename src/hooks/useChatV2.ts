@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeEventType, waitForBladeEvent } from '../services/bladeEvents';
@@ -7,19 +7,51 @@ import { EditorFacade, isBackendAuthoritative } from '../services/editorFacade';
 import { ensureProblemCaptureStarted, getActiveDiagnostics } from '../services/problemStore';
 import { useEditorActions } from '../contexts/EditorContext';
 import { MessageBuffer } from '../utils/eventBuffer';
-import { ensureMessagesHaveBlocks, insertAssistantMessageAfterLastUser, insertToolCallBlockPreservingOrder, moveExistingContentAfterTools, upsertSplitTextBlocks } from '../utils/messageBlocks';
-import { EventNames, type ApprovalRequestPayload, type ChatDonePayload, type ChatErrorPayload, type ContextLengthExceededPayload, type MessageTooLargePayload, type RequestConfirmationPayload, type StructuredAction, type ToolExecutionCompletedPayload, type TodoItem } from '../types/events';
+import { ensureMessagesHaveBlocks, insertAssistantMessageAfterLastUser, upsertSplitTextBlocks } from '../utils/messageBlocks';
+import {
+    appendReasoningDeltaToBlocks,
+    appendTextDeltaToBlocks,
+    findLastBlockIdOfType,
+    insertCommandExecutionChronologically,
+    insertToolCallChronologically,
+} from '../chat/protocol/messageBlocksOrder';
+import { chatStore } from '../chat/store/chatStore';
+import {
+    EventNames,
+    type ApprovalRequestPayload,
+    type ChatDonePayload,
+    type ChatErrorPayload,
+    type ContextLengthExceededPayload,
+    type MessageTooLargePayload,
+    type RequestConfirmationPayload,
+    type StructuredAction,
+    type ToolExecutionCompletedPayload,
+    type TodoItem,
+} from '../types/events';
 import type { ChatMention } from '../types/blade';
-import type { ChatImage, ChatMessage, ChatMode, ChatResource, ComposerMention, CommandExecution, HookApprovalRequest, ImageAttachment, MessageBlock, ModelInfo, QueuedRequest, ResourceAttachment, StreamingState, ToolActivityState, ToolCall } from '../types/chat';
-import type { ChatActivity } from '../utils/chatTimeline';
+import type {
+    ChatImage,
+    ChatMessage,
+    ChatMode,
+    ChatResource,
+    CommandExecution,
+    ComposerMention,
+    HookApprovalRequest,
+    ImageAttachment,
+    MessageBlock,
+    ModelInfo,
+    QueuedRequest,
+    ResourceAttachment,
+    StreamingState,
+    ToolActivityState,
+    ToolCall,
+} from '../types/chat';
 import { buildContextLengthSystemMessage, buildMessageTooLargeSystemMessage, formatChatErrorPayload } from '../utils/localizedEvents';
 import { getStreamRenderIntervalMs } from '../utils/streamRendering';
 import i18n from '../i18n';
 
 const TOOL_ACTIVITY_DISPATCH_INTERVAL_MS = 120;
 const MESSAGE_COMPLETION_GRACE_MS = 1200;
-const MAX_CHAT_ACTIVITY_HISTORY = 200;
-const STREAM_DEBUG_ENABLED = false;
 const MODEL_CACHE_STORAGE_KEY = 'zblade.chat.models.v1';
 
 interface UseChatV2Options {
@@ -32,6 +64,45 @@ interface UseChatV2Options {
      * redundant read.
      */
     getActiveBufferContent?: () => string | null;
+}
+
+export interface ChatRuntimeActions {
+    sendMessage: (
+        text: string,
+        attachments?: ImageAttachment[],
+        mentions?: ComposerMention[],
+        mode?: ChatMode,
+        resources?: ResourceAttachment[],
+    ) => void;
+    stopGeneration: () => Promise<void>;
+    refreshModels: () => Promise<ModelInfo[]>;
+    setSelectedModelId: (modelId: string) => Promise<void>;
+    setChatMode: (mode: ChatMode) => void;
+    approveTool: (approved: boolean) => Promise<void>;
+    approveToolDecision: (decision: string) => Promise<void>;
+    respondToApprovalRequest: (approved: boolean) => Promise<void>;
+    approveSingleCommand: (callId: string) => Promise<void>;
+    skipSingleCommand: (callId: string) => Promise<void>;
+    newConversation: () => Promise<void>;
+    undoTool: (toolCallId: string) => Promise<void>;
+    setConversation: (messages: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => void;
+    loadConversation: (messages: ChatMessage[]) => void;
+    setActiveTodos: (value: TodoItem[] | ((current: TodoItem[]) => TodoItem[])) => void;
+    deleteQueuedRequest: (index: number) => void;
+    editLastUserMessage: () => Promise<QueuedRequest | null>;
+}
+
+interface PendingDeltaItem {
+    kind: 'content' | 'reasoning';
+    chunk: string;
+    seq: number;
+    receivedAt: number;
+}
+
+interface PendingToolCompletion {
+    status: 'complete' | 'error' | 'skipped';
+    skipped: boolean;
+    toolName: string;
 }
 
 function pickDefaultModel(models: ModelInfo[]): ModelInfo | null {
@@ -61,11 +132,11 @@ function readCachedModels(): ModelInfo[] {
             return [];
         }
 
-        return parsed.filter((model): model is ModelInfo => {
-            return typeof model?.id === 'string'
-                && typeof model?.name === 'string'
-                && typeof model?.description === 'string';
-        });
+        return parsed.filter((model): model is ModelInfo => (
+            typeof model?.id === 'string'
+            && typeof model?.name === 'string'
+            && typeof model?.description === 'string'
+        ));
     } catch {
         return [];
     }
@@ -83,6 +154,23 @@ function writeCachedModels(models: ModelInfo[]): void {
     }
 }
 
+function filterVisibleModels(allModels: ModelInfo[], hiddenLocalModels: string[], selectedModelId: string): ModelInfo[] {
+    if (hiddenLocalModels.length === 0) {
+        return allModels;
+    }
+    const hidden = new Set(hiddenLocalModels);
+    return allModels.filter((model) => {
+        const isLocal = model.provider === 'ollama' || model.provider === 'openai-compat';
+        if (!isLocal) {
+            return true;
+        }
+        if (model.id === selectedModelId) {
+            return true;
+        }
+        return !hidden.has(model.id);
+    });
+}
+
 function isImageAttachment(image: ChatImage): image is ImageAttachment {
     const candidate = image as Partial<ImageAttachment>;
     return typeof candidate.id === 'string'
@@ -95,35 +183,8 @@ function toChatResource({ server, name, uri, mime_type, bytes, truncated }: Reso
     return { server, name, uri, mime_type, bytes, truncated };
 }
 
-function areToolActivitiesEqual(a: ToolActivityState | null, b: ToolActivityState | null): boolean {
-    if (a === b) {
-        return true;
-    }
-    if (!a || !b) {
-        return false;
-    }
-    return a.toolName === b.toolName
-        && a.filePath === b.filePath
-        && a.action === b.action
-        && a.toolCallId === b.toolCallId
-        && a.chunkCount === b.chunkCount
-        && a.startedAt === b.startedAt
-        && a.lastChunkAt === b.lastChunkAt;
-}
-
 function isWhitespaceOnly(value: string): boolean {
     return value.trim().length === 0;
-}
-
-function findLastBlockIdOfType(blocks: MessageBlock[], type: 'text' | 'reasoning'): string | undefined {
-    for (let index = blocks.length - 1; index >= 0; index -= 1) {
-        const block = blocks[index];
-        if (block.type === type && !isWhitespaceOnly(block.content)) {
-            return block.id;
-        }
-    }
-
-    return undefined;
 }
 
 function markStreamingToolActivity(streaming: StreamingState | undefined): StreamingState | undefined {
@@ -138,31 +199,8 @@ function markStreamingToolActivity(streaming: StreamingState | undefined): Strea
     };
 }
 
-function updateStreamingStateMap(
-    states: Map<string, StreamingState>,
-    messageId: string,
-    streaming: StreamingState | undefined,
-): StreamingState | undefined {
-    if (streaming) {
-        states.set(messageId, streaming);
-    }
-
-    return streaming;
-}
-
 function isRunCommandAction(action: StructuredAction): boolean {
     return action.actionKind === 'command' || action.is_generic_tool === false;
-}
-
-function streamDebugPreview(value: string): string {
-    const normalized = value.replace(/\n/g, '\\n').replace(/\r/g, '\\r');
-    return normalized.length > 160 ? `${normalized.slice(0, 160)}…` : normalized;
-}
-
-function streamDebugLog(tag: string, payload: Record<string, unknown>): void {
-    const message = `${tag} ${JSON.stringify(payload)}`;
-    console.debug(message);
-    void invoke('log_frontend', { message }).catch(() => undefined);
 }
 
 function findTextBeforeFirstActivity(blocks: MessageBlock[]): string | undefined {
@@ -182,9 +220,9 @@ function findTextBeforeFirstActivity(blocks: MessageBlock[]): string | undefined
 }
 
 function findTextAfterLastActivity(blocks: MessageBlock[]): string | undefined {
-    const lastActivityIndex = blocks.reduce((lastIndex, block, index) => {
-        return block.type === 'tool_call' || block.type === 'command_execution' ? index : lastIndex;
-    }, -1);
+    const lastActivityIndex = blocks.reduce((lastIndex, block, index) => (
+        block.type === 'tool_call' || block.type === 'command_execution' ? index : lastIndex
+    ), -1);
     if (lastActivityIndex === -1) {
         return undefined;
     }
@@ -205,9 +243,9 @@ function hasInterleavedContentBetweenActivities(blocks: MessageBlock[]): boolean
         return false;
     }
 
-    const lastActivityIndex = blocks.reduce((lastIndex, block, index) => {
-        return block.type === 'tool_call' || block.type === 'command_execution' ? index : lastIndex;
-    }, -1);
+    const lastActivityIndex = blocks.reduce((lastIndex, block, index) => (
+        block.type === 'tool_call' || block.type === 'command_execution' ? index : lastIndex
+    ), -1);
     if (lastActivityIndex <= firstActivityIndex) {
         return false;
     }
@@ -241,14 +279,14 @@ function inferContentBeforeTools(message: ChatMessage | undefined, blocks: Messa
         }
 
         const textAfterLastActivity = findTextAfterLastActivity(blocks);
-        const hasOnlyActivityOrWhitespaceBlocks = blocks.every((block) => {
-            return block.type === 'tool_call'
-                || block.type === 'command_execution'
-                || (block.type === 'text' && isWhitespaceOnly(block.content));
-        });
-        const hasInFlightActivity = (message.tool_calls || []).some((toolCall) => {
-            return toolCall.status === undefined || toolCall.status === 'pending' || toolCall.status === 'executing';
-        });
+        const hasOnlyActivityOrWhitespaceBlocks = blocks.every((block) => (
+            block.type === 'tool_call'
+            || block.type === 'command_execution'
+            || (block.type === 'text' && isWhitespaceOnly(block.content))
+        ));
+        const hasInFlightActivity = (message.tool_calls || []).some((toolCall) => (
+            toolCall.status === undefined || toolCall.status === 'pending' || toolCall.status === 'executing'
+        ));
         const hasPriorReasoningContext = hasReasoningContext(message, blocks);
         if (
             !textAfterLastActivity
@@ -276,6 +314,11 @@ function inferContentBeforeTools(message: ChatMessage | undefined, blocks: Messa
     return '';
 }
 
+/**
+ * Legacy helper retained for backward-compatibility tests. Live streaming now
+ * uses strictly chronological append-only block operations in
+ * `src/chat/protocol/messageBlocksOrder.ts`.
+ */
 export function normalizeSplitBlocks(
     message: ChatMessage | undefined,
     blocks: MessageBlock[],
@@ -302,116 +345,6 @@ export function normalizeSplitBlocks(
         contentBeforeTools,
         contentAfterTools,
     };
-}
-
-type ChatState = {
-    messages: ChatMessage[];
-    loading: boolean;
-    error: string | null;
-    models: ModelInfo[];
-    selectedModelId: string;
-    chatMode: ChatMode;
-    pendingActions: StructuredAction[] | null;
-    pendingApprovalRequest: HookApprovalRequest | null;
-    waitingForApproval: boolean;
-    toolActivity: ToolActivityState | null;
-    chatActivities: ChatActivity[];
-    activeTodos: TodoItem[];
-    messageQueue: QueuedRequest[];
-};
-
-type ChatAction =
-    | { type: 'messages/replace'; messages: ChatMessage[] }
-    | { type: 'messages/update'; updater: (messages: ChatMessage[]) => ChatMessage[] }
-    | { type: 'loading/set'; loading: boolean }
-    | { type: 'error/set'; error: string | null }
-    | { type: 'models/set'; models: ModelInfo[] }
-    | { type: 'model/set'; modelId: string }
-    | { type: 'mode/set'; mode: ChatMode }
-    | { type: 'pending-actions/set'; actions: StructuredAction[] | null }
-    | { type: 'pending-approval-request/set'; request: HookApprovalRequest | null }
-    | { type: 'waiting-for-approval/set'; waiting: boolean }
-    | { type: 'tool-activity/set'; activity: ToolActivityState | null }
-    | { type: 'chat-activity/upsert'; activity: ChatActivity }
-    | { type: 'chat-activity/clear' }
-    | { type: 'todos/set'; todos: TodoItem[] }
-    | { type: 'queue/enqueue'; request: QueuedRequest }
-    | { type: 'queue/shift' }
-    | { type: 'queue/delete'; index: number }
-    | { type: 'queue/clear' };
-
-const initialState: ChatState = {
-    messages: [],
-    loading: false,
-    error: null,
-    models: [],
-    selectedModelId: 'anthropic/claude-sonnet-4-5-20250929',
-    chatMode: 'code',
-    pendingActions: null,
-    pendingApprovalRequest: null,
-    waitingForApproval: false,
-    toolActivity: null,
-    chatActivities: [],
-    activeTodos: [],
-    messageQueue: [],
-};
-
-function chatReducer(state: ChatState, action: ChatAction): ChatState {
-    switch (action.type) {
-        case 'messages/replace':
-            return { ...state, messages: action.messages };
-        case 'messages/update':
-            return { ...state, messages: action.updater(state.messages) };
-        case 'loading/set':
-            return { ...state, loading: action.loading };
-        case 'error/set':
-            return { ...state, error: action.error };
-        case 'models/set':
-            return { ...state, models: action.models };
-        case 'model/set':
-            return { ...state, selectedModelId: action.modelId };
-        case 'mode/set':
-            return { ...state, chatMode: action.mode };
-        case 'pending-actions/set':
-            return { ...state, pendingActions: action.actions };
-        case 'pending-approval-request/set':
-            return { ...state, pendingApprovalRequest: action.request };
-        case 'waiting-for-approval/set':
-            return { ...state, waitingForApproval: action.waiting };
-        case 'tool-activity/set':
-            if (areToolActivitiesEqual(state.toolActivity, action.activity)) {
-                return state;
-            }
-            return { ...state, toolActivity: action.activity };
-        case 'chat-activity/upsert': {
-            const existingIndex = state.chatActivities.findIndex((activity) => activity.id === action.activity.id);
-            if (existingIndex >= 0) {
-                const nextActivities = [...state.chatActivities];
-                nextActivities[existingIndex] = action.activity;
-                return { ...state, chatActivities: nextActivities };
-            }
-            return {
-                ...state,
-                chatActivities: [...state.chatActivities, action.activity].slice(-MAX_CHAT_ACTIVITY_HISTORY),
-            };
-        }
-        case 'chat-activity/clear':
-            return state.chatActivities.length === 0 ? state : { ...state, chatActivities: [] };
-        case 'todos/set':
-            return { ...state, activeTodos: action.todos };
-        case 'queue/enqueue':
-            return { ...state, messageQueue: [...state.messageQueue, action.request] };
-        case 'queue/shift':
-            return state.messageQueue.length > 0
-                ? { ...state, messageQueue: state.messageQueue.slice(1) }
-                : state;
-        case 'queue/delete':
-            return { ...state, messageQueue: state.messageQueue.filter((_, index) => index !== action.index) };
-        case 'queue/clear':
-            return { ...state, messageQueue: [] };
-        default:
-            return state;
-    }
 }
 
 function buildSystemAssistantMessage(id: string, content: string): ChatMessage {
@@ -529,50 +462,54 @@ function reconcileMessageImagePreviews(previousMessages: ChatMessage[], nextMess
     return changed ? reconciled : nextMessages;
 }
 
-export function useChatV2(options: UseChatV2Options = {}) {
+export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     const { getEditorSnapshot } = useEditorActions();
-    const [state, dispatch] = useReducer(chatReducer, initialState);
 
     const getEditorSnapshotRef = useRef(getEditorSnapshot);
     const getActiveBufferContentRef = useRef(options.getActiveBufferContent);
-    const firstDispatchRef = useRef(true);
-    const messagesRef = useRef<ChatMessage[]>([]);
-    const messageByIdRef = useRef<Map<string, ChatMessage>>(new Map());
-    const messageIndexByIdRef = useRef<Map<string, number>>(new Map());
-    const toolCallOwnerMessageIdRef = useRef<Map<string, string>>(new Map());
-    const pendingActionsRef = useRef<StructuredAction[] | null>(null);
-    const pendingApprovalRequestRef = useRef<HookApprovalRequest | null>(null);
     const autoApproveRunCommandsRef = useRef(options.autoApproveRunCommands === true);
-    const markToolCallsExecutingLocallyRef = useRef<(toolCallIds: string[]) => void>(() => undefined);
-    const selectedModelIdRef = useRef(state.selectedModelId);
-    const chatModeRef = useRef(state.chatMode);
-    const activeTodosRef = useRef<TodoItem[]>(state.activeTodos);
-    const toolActivityRef = useRef<ToolActivityState | null>(state.toolActivity);
+    const firstDispatchRef = useRef(true);
     const hasExplicitModelRef = useRef(false);
-    const blocksRef = useRef<Map<string, MessageBlock[]>>(new Map());
-    const messageBufferRef = useRef<MessageBuffer | null>(null);
-    const accumulatedContentRef = useRef<{ id: string; content: string }>({ id: '', content: '' });
-    const accumulatedReasoningRef = useRef<{ id: string; content: string }>({ id: '', content: '' });
+    const allModelsRef = useRef<ModelInfo[]>([]);
+    const hiddenLocalModelsRef = useRef<string[]>([]);
     const dispatchInFlightRef = useRef(false);
-    const loadingRef = useRef(state.loading);
-    const messageQueueRef = useRef<QueuedRequest[]>(state.messageQueue);
     const blockedQueuedRequestRef = useRef<QueuedRequest | null>(null);
-    const pendingUpdatesRef = useRef<Map<string, {
-        content: string;
-        reasoning: string;
-        blocks: MessageBlock[];
-        streaming?: StreamingState;
-        contentBeforeTools?: string;
-        contentAfterTools?: string;
-    }>>(new Map());
+
+    const messageBufferRef = useRef<MessageBuffer | null>(null);
+    const pendingDeltasRef = useRef<Map<string, PendingDeltaItem[]>>(new Map());
+    const pendingWhitespaceRef = useRef<Map<string, string>>(new Map());
+    const pendingCommandExecutionsRef = useRef<Map<string, CommandExecution>>(new Map());
+    const pendingToolCompletionsRef = useRef<Map<string, PendingToolCompletion>>(new Map());
     const flushFrameRef = useRef<number | null>(null);
     const flushTimerRef = useRef<number | null>(null);
     const lastMessageFlushAtRef = useRef(0);
-    const streamingStatesRef = useRef<Map<string, StreamingState>>(new Map());
     const toolChunkCountsRef = useRef<Map<string, { chunkCount: number; startedAt: number; lastChunkAt: number }>>(new Map());
     const messageCompletionCleanupTimersRef = useRef<Map<string, number>>(new Map());
-    const pendingRunCommandCompletionStatusRef = useRef<Map<string, 'complete' | 'error' | 'skipped'>>(new Map());
+    const todoSummaryTimerRef = useRef<number | null>(null);
+    const pendingTimeoutsRef = useRef<number[]>([]);
     const ignoredChatEventIdsRef = useRef<Set<string>>(new Set());
+    const lastToolActivityDispatchAtRef = useRef(0);
+    const tryDrainQueueRef = useRef<() => void>(() => undefined);
+    const markToolCallsExecutingLocallyRef = useRef<(toolCallIds: string[]) => void>(() => undefined);
+
+    useEffect(() => {
+        getEditorSnapshotRef.current = getEditorSnapshot;
+    }, [getEditorSnapshot]);
+
+    useEffect(() => {
+        getActiveBufferContentRef.current = options.getActiveBufferContent;
+    }, [options.getActiveBufferContent]);
+
+    useEffect(() => {
+        autoApproveRunCommandsRef.current = options.autoApproveRunCommands === true;
+    }, [options.autoApproveRunCommands]);
+
+    const publishVisibleModels = useCallback(() => {
+        const selectedModelId = chatStore.getState().selectedModelId;
+        chatStore.setModels(
+            filterVisibleModels(allModelsRef.current, hiddenLocalModelsRef.current, selectedModelId),
+        );
+    }, []);
 
     const toChatMentions = useCallback((mentions?: ComposerMention[]): ChatMention[] | undefined => {
         if (!mentions || mentions.length === 0) {
@@ -584,35 +521,31 @@ export function useChatV2(options: UseChatV2Options = {}) {
             is_dir: mention.is_dir,
         }));
     }, []);
-    const pendingTimeoutsRef = useRef<number[]>([]);
-    const lastToolActivityDispatchAtRef = useRef(0);
-
-    const setMessages = useCallback((updater: ChatMessage[] | ((messages: ChatMessage[]) => ChatMessage[])) => {
-        if (typeof updater === 'function') {
-            dispatch({ type: 'messages/update', updater });
-            return;
-        }
-        dispatch({ type: 'messages/replace', messages: updater });
-    }, []);
 
     const replaceMessagesPreservingImagePreviews = useCallback((incomingMessages: ChatMessage[]) => {
-        dispatch({
-            type: 'messages/replace',
-            messages: reconcileMessageImagePreviews(messagesRef.current, incomingMessages),
-        });
+        chatStore.setMessages(
+            reconcileMessageImagePreviews(chatStore.getState().messages, incomingMessages),
+        );
+    }, []);
+
+    const cancelTodoSummaryTimer = useCallback(() => {
+        if (todoSummaryTimerRef.current !== null) {
+            window.clearTimeout(todoSummaryTimerRef.current);
+            todoSummaryTimerRef.current = null;
+        }
     }, []);
 
     const clearPendingTimers = useCallback(() => {
-        if (pendingTimeoutsRef.current.length === 0) {
-            if (messageCompletionCleanupTimersRef.current.size === 0) {
-                return;
-            }
+        if (pendingTimeoutsRef.current.length > 0) {
+            pendingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
+            pendingTimeoutsRef.current = [];
         }
-        pendingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
-        pendingTimeoutsRef.current = [];
-        messageCompletionCleanupTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
-        messageCompletionCleanupTimersRef.current.clear();
-    }, []);
+        if (messageCompletionCleanupTimersRef.current.size > 0) {
+            messageCompletionCleanupTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+            messageCompletionCleanupTimersRef.current.clear();
+        }
+        cancelTodoSummaryTimer();
+    }, [cancelTodoSummaryTimer]);
 
     const cancelMessageCompletionCleanup = useCallback((id: string) => {
         const timerId = messageCompletionCleanupTimersRef.current.get(id);
@@ -628,51 +561,28 @@ export function useChatV2(options: UseChatV2Options = {}) {
         const timerId = window.setTimeout(() => {
             messageCompletionCleanupTimersRef.current.delete(id);
             messageBufferRef.current?.clear(id);
-            streamingStatesRef.current.delete(id);
-            if (accumulatedContentRef.current.id === id) {
-                accumulatedContentRef.current = { id: '', content: '' };
-            }
-            if (accumulatedReasoningRef.current.id === id) {
-                accumulatedReasoningRef.current = { id: '', content: '' };
-            }
-            toolActivityRef.current = null;
+            pendingWhitespaceRef.current.delete(id);
             lastToolActivityDispatchAtRef.current = Date.now();
-            dispatch({ type: 'tool-activity/set', activity: null });
-            setMessages((messages) => {
-                let changed = false;
-                const nextMessages = messages.map((message) => {
-                    if (message.id !== id || !message.streaming) {
-                        return message;
-                    }
-
-                    changed = true;
-                    return {
-                        ...message,
-                        streaming: undefined,
-                    };
-                });
-                return changed ? nextMessages : messages;
-            });
+            chatStore.setToolActivity(null);
+            chatStore.updateMessageById(id, (message) => (
+                message.streaming ? { ...message, streaming: undefined } : message
+            ));
         }, MESSAGE_COMPLETION_GRACE_MS);
         messageCompletionCleanupTimersRef.current.set(id, timerId);
-    }, [cancelMessageCompletionCleanup, setMessages]);
+    }, [cancelMessageCompletionCleanup]);
 
     const setToolActivity = useCallback((activity: ToolActivityState | null) => {
-        const previous = toolActivityRef.current;
-        toolActivityRef.current = activity;
-
-        if (areToolActivitiesEqual(previous, activity)) {
-            return;
-        }
-
+        const previous = chatStore.getState().toolActivity;
         if (!activity) {
             lastToolActivityDispatchAtRef.current = Date.now();
-            dispatch({ type: 'tool-activity/set', activity: null });
+            chatStore.setToolActivity(null);
             return;
         }
 
         const now = Date.now();
-        const previousKey = previous ? `${previous.toolCallId || `${previous.toolName}:${previous.filePath}`}:${previous.action}` : '';
+        const previousKey = previous
+            ? `${previous.toolCallId || `${previous.toolName}:${previous.filePath}`}:${previous.action}`
+            : '';
         const nextKey = `${activity.toolCallId || `${activity.toolName}:${activity.filePath}`}:${activity.action}`;
         const shouldDispatch = !previous
             || previousKey !== nextKey
@@ -685,73 +595,205 @@ export function useChatV2(options: UseChatV2Options = {}) {
         }
 
         lastToolActivityDispatchAtRef.current = now;
-        dispatch({ type: 'tool-activity/set', activity });
+        chatStore.setToolActivity(activity);
     }, []);
 
-    useEffect(() => {
-        getEditorSnapshotRef.current = getEditorSnapshot;
-    }, [getEditorSnapshot]);
+    const applyPendingDeltasForMessage = useCallback((id: string, items: PendingDeltaItem[]) => {
+        if (items.length === 0) {
+            return;
+        }
 
-    useEffect(() => {
-        getActiveBufferContentRef.current = options.getActiveBufferContent;
-    }, [options.getActiveBufferContent]);
+        const existing = chatStore.getMessageById(id);
+        let content = existing?.content ?? '';
+        let reasoning = existing?.reasoning ?? '';
+        let blocks: MessageBlock[] = existing?.blocks ? existing.blocks.slice() : [];
+        let pendingWs = pendingWhitespaceRef.current.get(id) ?? '';
+        let seq = existing?.streaming?.seq ?? 0;
+        const startTime = existing?.streaming?.startTime ?? items[0].receivedAt;
+        let lastSeqAt = existing?.streaming?.lastSeqAt ?? items[0].receivedAt;
+        let activeKind: StreamingState['activeKind'] = existing?.streaming?.activeKind;
+        let activeBlockId: string | undefined = existing?.streaming?.activeBlockId;
 
-    useEffect(() => {
-        messagesRef.current = state.messages;
-        const nextMessageById = new Map<string, ChatMessage>();
-        const nextMessageIndexById = new Map<string, number>();
-        const nextToolCallOwnerMessageId = new Map<string, string>();
-
-        state.messages.forEach((message, index) => {
-            if (message.id) {
-                nextMessageById.set(message.id, message);
-                nextMessageIndexById.set(message.id, index);
-                (message.tool_calls || []).forEach((toolCall) => {
-                    nextToolCallOwnerMessageId.set(toolCall.id, message.id!);
-                });
+        for (let i = 0; i < items.length; i += 1) {
+            const item = items[i];
+            if (item.seq > seq) {
+                seq = item.seq;
             }
-        });
+            lastSeqAt = item.receivedAt;
+            activeKind = item.kind;
 
-        messageByIdRef.current = nextMessageById;
-        messageIndexByIdRef.current = nextMessageIndexById;
-        toolCallOwnerMessageIdRef.current = nextToolCallOwnerMessageId;
-    }, [state.messages]);
+            if (item.kind === 'reasoning') {
+                reasoning += item.chunk;
+                const result = appendReasoningDeltaToBlocks(blocks, item.chunk);
+                blocks = result.blocks;
+                if (result.activeBlockId) {
+                    activeBlockId = result.activeBlockId;
+                }
+            } else {
+                content += item.chunk;
+                const result = appendTextDeltaToBlocks(blocks, item.chunk, pendingWs);
+                blocks = result.blocks;
+                pendingWs = result.pendingWhitespace;
+                if (result.activeBlockId) {
+                    activeBlockId = result.activeBlockId;
+                }
+            }
+        }
 
-    useEffect(() => {
-        pendingActionsRef.current = state.pendingActions;
-    }, [state.pendingActions]);
+        if (pendingWs.length > 0) {
+            pendingWhitespaceRef.current.set(id, pendingWs);
+        } else {
+            pendingWhitespaceRef.current.delete(id);
+        }
 
-    useEffect(() => {
-        pendingApprovalRequestRef.current = state.pendingApprovalRequest;
-    }, [state.pendingApprovalRequest]);
+        const streaming: StreamingState = {
+            seq,
+            startTime,
+            lastSeqAt,
+            activeKind,
+            activeBlockId: activeBlockId ?? (
+                activeKind === 'reasoning' || activeKind === 'content'
+                    ? findLastBlockIdOfType(blocks, activeKind === 'reasoning' ? 'reasoning' : 'text')
+                    : undefined
+            ),
+        };
 
-    useEffect(() => {
-        autoApproveRunCommandsRef.current = options.autoApproveRunCommands === true;
-    }, [options.autoApproveRunCommands]);
+        if (existing) {
+            chatStore.updateMessageById(id, (current) => ({
+                ...current,
+                content,
+                reasoning: reasoning.length > 0 ? reasoning : current.reasoning,
+                blocks,
+                streaming,
+            }));
+            return;
+        }
 
-    useEffect(() => {
-        selectedModelIdRef.current = state.selectedModelId;
-    }, [state.selectedModelId]);
+        // Wait until there is visible content or reasoning before inserting a brand-new row
+        if (blocks.length === 0 && isWhitespaceOnly(content) && isWhitespaceOnly(reasoning)) {
+            return;
+        }
 
-    useEffect(() => {
-        loadingRef.current = state.loading;
-    }, [state.loading]);
+        const nextMessage: ChatMessage = {
+            id,
+            role: 'Assistant',
+            content,
+            reasoning: reasoning.length > 0 ? reasoning : undefined,
+            blocks,
+            streaming,
+        };
+        chatStore.updateMessages((messages) => insertAssistantMessageAfterLastUser(messages, nextMessage));
+    }, []);
 
-    useEffect(() => {
-        messageQueueRef.current = state.messageQueue;
-    }, [state.messageQueue]);
+    const flushPendingDeltas = useCallback((onlyMessageId?: string) => {
+        if (onlyMessageId) {
+            const items = pendingDeltasRef.current.get(onlyMessageId);
+            if (!items || items.length === 0) {
+                return;
+            }
+            pendingDeltasRef.current.delete(onlyMessageId);
+            applyPendingDeltasForMessage(onlyMessageId, items);
+            return;
+        }
 
-    useEffect(() => {
-        chatModeRef.current = state.chatMode;
-    }, [state.chatMode]);
+        flushFrameRef.current = null;
+        if (pendingDeltasRef.current.size === 0) {
+            return;
+        }
+        const snapshot = Array.from(pendingDeltasRef.current.entries());
+        pendingDeltasRef.current.clear();
+        lastMessageFlushAtRef.current = performance.now();
 
-    useEffect(() => {
-        activeTodosRef.current = state.activeTodos;
-    }, [state.activeTodos]);
+        for (const [id, items] of snapshot) {
+            applyPendingDeltasForMessage(id, items);
+        }
+    }, [applyPendingDeltasForMessage]);
 
-    useEffect(() => {
-        toolActivityRef.current = state.toolActivity;
-    }, [state.toolActivity]);
+    const flushPendingDeltasImmediately = useCallback((onlyMessageId?: string) => {
+        if (!onlyMessageId) {
+            if (flushFrameRef.current !== null) {
+                window.cancelAnimationFrame(flushFrameRef.current);
+                flushFrameRef.current = null;
+            }
+            if (flushTimerRef.current !== null) {
+                window.clearTimeout(flushTimerRef.current);
+                flushTimerRef.current = null;
+            }
+        }
+        flushPendingDeltas(onlyMessageId);
+    }, [flushPendingDeltas]);
+
+    const scheduleFlush = useCallback((contentLength: number, reasoningLength: number) => {
+        if (flushFrameRef.current !== null || flushTimerRef.current !== null) {
+            return;
+        }
+
+        const scheduleFrame = () => {
+            flushTimerRef.current = null;
+            flushFrameRef.current = window.requestAnimationFrame(() => flushPendingDeltas());
+        };
+
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            flushTimerRef.current = window.setTimeout(() => {
+                flushTimerRef.current = null;
+                flushPendingDeltas();
+            }, 250);
+            return;
+        }
+
+        const interval = getStreamRenderIntervalMs(contentLength, reasoningLength);
+        const elapsed = performance.now() - lastMessageFlushAtRef.current;
+        const delay = Math.max(0, interval - elapsed);
+        if (delay <= 1) {
+            scheduleFrame();
+            return;
+        }
+
+        flushTimerRef.current = window.setTimeout(scheduleFrame, delay);
+    }, [flushPendingDeltas]);
+
+    const finalizeActiveStreamingMessages = useCallback(() => {
+        flushPendingDeltasImmediately();
+
+        const now = Date.now();
+        const messages = chatStore.getState().messages;
+        for (let i = 0; i < messages.length; i += 1) {
+            const msg = messages[i];
+            if (msg.id && msg.streaming && !msg.streaming.endTime) {
+                const msgId = msg.id;
+                chatStore.updateMessageById(msgId, (current) => (
+                    current.streaming && !current.streaming.endTime
+                        ? { ...current, streaming: { ...current.streaming, endTime: now } }
+                        : current
+                ));
+                scheduleMessageCompletionCleanup(msgId);
+            }
+        }
+    }, [flushPendingDeltasImmediately, scheduleMessageCompletionCleanup]);
+
+    const resetStreamingState = useCallback(() => {
+        messageBufferRef.current?.clearAll();
+        pendingDeltasRef.current.clear();
+        pendingWhitespaceRef.current.clear();
+        pendingCommandExecutionsRef.current.clear();
+        pendingToolCompletionsRef.current.clear();
+        toolChunkCountsRef.current.clear();
+        if (flushFrameRef.current !== null) {
+            window.cancelAnimationFrame(flushFrameRef.current);
+            flushFrameRef.current = null;
+        }
+        if (flushTimerRef.current !== null) {
+            window.clearTimeout(flushTimerRef.current);
+            flushTimerRef.current = null;
+        }
+        lastMessageFlushAtRef.current = 0;
+        clearPendingTimers();
+        lastToolActivityDispatchAtRef.current = Date.now();
+        dispatchInFlightRef.current = false;
+        chatStore.setToolActivity(null);
+        chatStore.setLoading(false);
+        chatStore.setPendingActions(null);
+    }, [clearPendingTimers]);
 
     const buildEditorContext = useCallback((snapshot: {
         activeFile: string | null;
@@ -766,9 +808,6 @@ export function useChatV2(options: UseChatV2Options = {}) {
             ? snapshot.openFiles
             : (safeActiveFile ? [safeActiveFile] : []);
         const normalizedOpenFiles = Array.from(new Set(openFromState.filter(Boolean)));
-
-        // Dirty active-file buffer (null when clean/unavailable). The backend
-        // hashes it for the workspace payload; it is never forwarded to zcoderd.
         const activeBufferContent = safeActiveFile
             ? (getActiveBufferContentRef.current?.() ?? null)
             : null;
@@ -825,37 +864,45 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 if (envelope.event.type !== 'Editor') {
                     return false;
                 }
-
-                const payload = envelope.event.payload as { type: string; payload: any };
+                const payload = envelope.event.payload as { type: string; payload: unknown };
                 return payload.type === 'StateSnapshot';
             }, 300);
 
             await EditorFacade.getState();
             const snapshotEnvelope = await snapshotPromise;
-            const snapshot = (snapshotEnvelope.event.payload as { type: 'StateSnapshot'; payload: {
-                active_file: string | null;
-                open_files: string[];
-                cursor_line: number | null;
-                cursor_column: number | null;
-                selection_start: number | null;
-                selection_end: number | null;
-            } }).payload;
+            const snapshot = (snapshotEnvelope.event.payload as {
+                type: 'StateSnapshot';
+                payload: {
+                    active_file: string | null;
+                    open_files: string[];
+                    cursor_line: number | null;
+                    cursor_column: number | null;
+                    selection_start: number | null;
+                    selection_end: number | null;
+                };
+            }).payload;
             return buildEditorContext(mergeEditorSnapshots(snapshot, cachedSnapshot));
         } catch {
             return buildEditorContext(getEditorSnapshotRef.current());
         }
     }, [buildEditorContext, mergeEditorSnapshots]);
 
-    const syncSelectedModel = useCallback(async (modelId: string, explicit: boolean) => {
-        const isSameSelection = selectedModelIdRef.current === modelId;
-        const isSameExplicitState = hasExplicitModelRef.current === explicit;
-        if (isSameSelection && isSameExplicitState) {
+    const setLocalSelectedModel = useCallback((modelId: string, explicit: boolean) => {
+        if (chatStore.getState().selectedModelId === modelId && hasExplicitModelRef.current === explicit) {
             return;
         }
-
         hasExplicitModelRef.current = explicit;
-        selectedModelIdRef.current = modelId;
-        dispatch({ type: 'model/set', modelId });
+        chatStore.setSelectedModelId(modelId);
+        publishVisibleModels();
+    }, [publishVisibleModels]);
+
+    const syncSelectedModel = useCallback(async (modelId: string, explicit: boolean) => {
+        if (chatStore.getState().selectedModelId === modelId && hasExplicitModelRef.current === explicit) {
+            return;
+        }
+        hasExplicitModelRef.current = explicit;
+        chatStore.setSelectedModelId(modelId);
+        publishVisibleModels();
         try {
             await BladeDispatcher.chat({
                 type: 'SetSelectedModel',
@@ -864,292 +911,37 @@ export function useChatV2(options: UseChatV2Options = {}) {
         } catch (error) {
             console.error('[useChatV2] Failed to sync model to backend:', error);
         }
-    }, []);
-
-    const setLocalSelectedModel = useCallback((modelId: string, explicit: boolean) => {
-        if (selectedModelIdRef.current === modelId && hasExplicitModelRef.current === explicit) {
-            return;
-        }
-
-        hasExplicitModelRef.current = explicit;
-        selectedModelIdRef.current = modelId;
-        dispatch({ type: 'model/set', modelId });
-    }, []);
+    }, [publishVisibleModels]);
 
     const refreshModels = useCallback(async () => {
         const models = await invoke<ModelInfo[]>('list_models');
-        dispatch({ type: 'models/set', models });
+        allModelsRef.current = models;
         writeCachedModels(models);
 
-        if (models.length === 0) {
-            return models;
-        }
-
+        const currentSelected = chatStore.getState().selectedModelId;
         const hasSelectedModel = models.some((model) => (
-            model.id === selectedModelIdRef.current || model.api_id === selectedModelIdRef.current
+            model.id === currentSelected || model.api_id === currentSelected
         ));
-
-        if (!hasSelectedModel) {
+        if (models.length > 0 && !hasSelectedModel) {
             const defaultModel = pickDefaultModel(models);
             if (defaultModel) {
                 setLocalSelectedModel(defaultModel.id, false);
             }
         }
 
+        publishVisibleModels();
         return models;
-    }, [setLocalSelectedModel]);
+    }, [publishVisibleModels, setLocalSelectedModel]);
 
-    const resetStreamingState = useCallback(() => {
-        messageBufferRef.current?.clearAll();
-        accumulatedContentRef.current = { id: '', content: '' };
-        accumulatedReasoningRef.current = { id: '', content: '' };
-        blocksRef.current.clear();
-        pendingUpdatesRef.current.clear();
-        streamingStatesRef.current.clear();
-        toolChunkCountsRef.current.clear();
-        if (flushFrameRef.current !== null) {
-            window.cancelAnimationFrame(flushFrameRef.current);
-            flushFrameRef.current = null;
+    const loadHiddenLocalModels = useCallback(async () => {
+        try {
+            const config = await invoke<{ hidden_local_models?: string[] }>('get_local_ai_settings');
+            hiddenLocalModelsRef.current = config.hidden_local_models ?? [];
+            publishVisibleModels();
+        } catch (error) {
+            console.error('[useChatV2] Failed to load hidden local models:', error);
         }
-        if (flushTimerRef.current !== null) {
-            window.clearTimeout(flushTimerRef.current);
-            flushTimerRef.current = null;
-        }
-        lastMessageFlushAtRef.current = 0;
-        clearPendingTimers();
-        pendingRunCommandCompletionStatusRef.current.clear();
-        toolActivityRef.current = null;
-        lastToolActivityDispatchAtRef.current = Date.now();
-        dispatchInFlightRef.current = false;
-        dispatch({ type: 'loading/set', loading: false });
-        dispatch({ type: 'pending-actions/set', actions: null });
-    }, [clearPendingTimers]);
-
-    const flushPendingUpdates = useCallback(() => {
-        flushFrameRef.current = null;
-        const pending = new Map(pendingUpdatesRef.current);
-        pendingUpdatesRef.current.clear();
-        if (pending.size === 0) {
-            return;
-        }
-        lastMessageFlushAtRef.current = performance.now();
-        setMessages((previousMessages) => {
-            let nextMessages = previousMessages;
-            let changed = false;
-            const indexById = new Map<string, number>();
-
-            for (let index = 0; index < previousMessages.length; index += 1) {
-                const messageId = previousMessages[index].id;
-                if (messageId) {
-                    indexById.set(messageId, index);
-                }
-            }
-
-            pending.forEach((update, id) => {
-                const index = indexById.get(id) ?? -1;
-                if (index !== -1) {
-                    const existingMessage = nextMessages[index];
-                    const streamingChanged =
-                        (existingMessage.streaming?.seq ?? null) !== (update.streaming?.seq ?? null)
-                        || (existingMessage.streaming?.endTime ?? null) !== (update.streaming?.endTime ?? null)
-                        || (existingMessage.streaming?.activeKind ?? null) !== (update.streaming?.activeKind ?? null)
-                        || (existingMessage.streaming?.activeBlockId ?? null) !== (update.streaming?.activeBlockId ?? null);
-
-                    if (
-                        existingMessage.content !== update.content
-                        || existingMessage.reasoning !== update.reasoning
-                        || existingMessage.content_before_tools !== update.contentBeforeTools
-                        || existingMessage.content_after_tools !== update.contentAfterTools
-                        || streamingChanged
-                    ) {
-                        if (!changed) {
-                            nextMessages = [...previousMessages];
-                            changed = true;
-                        }
-
-                        const updateBlockIds = new Set(update.blocks.map((block) => block.id));
-                        const missingNonTextBlocks = (existingMessage.blocks || []).filter(
-                            (block) => block.type !== 'text' && block.type !== 'reasoning' && !updateBlockIds.has(block.id),
-                        );
-                        const mergedBlocks = [...update.blocks];
-
-                        if (missingNonTextBlocks.length > 0) {
-                            let insertIndex = mergedBlocks.length;
-                            for (let blockIndex = mergedBlocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
-                                if (mergedBlocks[blockIndex].type !== 'text' && mergedBlocks[blockIndex].type !== 'reasoning') {
-                                    insertIndex = blockIndex + 1;
-                                    break;
-                                }
-                            }
-                            mergedBlocks.splice(insertIndex, 0, ...missingNonTextBlocks);
-                        }
-
-                        nextMessages[index] = {
-                            ...existingMessage,
-                            content: update.content,
-                            reasoning: update.reasoning,
-                            content_before_tools: update.contentBeforeTools,
-                            content_after_tools: update.contentAfterTools,
-                            blocks: mergedBlocks,
-                            streaming: update.streaming,
-                        };
-                    }
-                    return;
-                }
-
-                if (!changed) {
-                    nextMessages = [...previousMessages];
-                    changed = true;
-                }
-
-                nextMessages.push({
-                    id,
-                    role: 'Assistant',
-                    content: update.content,
-                    reasoning: update.reasoning,
-                    content_before_tools: update.contentBeforeTools,
-                    content_after_tools: update.contentAfterTools,
-                    blocks: update.blocks,
-                    streaming: update.streaming,
-                });
-            });
-
-            return changed ? nextMessages : previousMessages;
-        });
-    }, [setMessages]);
-
-    const flushPendingUpdatesImmediately = useCallback(() => {
-        if (flushFrameRef.current !== null) {
-            window.cancelAnimationFrame(flushFrameRef.current);
-            flushFrameRef.current = null;
-        }
-        if (flushTimerRef.current !== null) {
-            window.clearTimeout(flushTimerRef.current);
-            flushTimerRef.current = null;
-        }
-        flushPendingUpdates();
-    }, [flushPendingUpdates]);
-
-    const finalizeActiveStreamingMessages = useCallback(() => {
-        flushPendingUpdatesImmediately();
-
-        const now = Date.now();
-        const activeIds = new Set<string>();
-        streamingStatesRef.current.forEach((_streaming, id) => activeIds.add(id));
-        messagesRef.current.forEach((message) => {
-            if (message.id && message.streaming && !message.streaming.endTime) {
-                activeIds.add(message.id);
-            }
-        });
-
-        if (activeIds.size === 0) {
-            return;
-        }
-
-        activeIds.forEach((id) => {
-            const existingStreaming = streamingStatesRef.current.get(id)
-                ?? messageByIdRef.current.get(id)?.streaming;
-            if (existingStreaming) {
-                streamingStatesRef.current.set(id, {
-                    ...existingStreaming,
-                    endTime: existingStreaming.endTime ?? now,
-                });
-            }
-            scheduleMessageCompletionCleanup(id);
-        });
-
-        setMessages((messages) => {
-            let changed = false;
-            const nextMessages = messages.map((message) => {
-                if (!message.id || !activeIds.has(message.id) || !message.streaming || message.streaming.endTime) {
-                    return message;
-                }
-
-                changed = true;
-                return {
-                    ...message,
-                    streaming: {
-                        ...message.streaming,
-                        endTime: now,
-                    },
-                };
-            });
-
-            return changed ? nextMessages : messages;
-        });
-    }, [flushPendingUpdatesImmediately, scheduleMessageCompletionCleanup, setMessages]);
-
-    const scheduleFlush = useCallback((contentLength: number, reasoningLength: number) => {
-        if (flushFrameRef.current !== null || flushTimerRef.current !== null) {
-            return;
-        }
-
-        const scheduleFrame = () => {
-            flushTimerRef.current = null;
-            flushFrameRef.current = window.requestAnimationFrame(flushPendingUpdates);
-        };
-        const interval = getStreamRenderIntervalMs(contentLength, reasoningLength);
-        const elapsed = performance.now() - lastMessageFlushAtRef.current;
-        const delay = Math.max(0, interval - elapsed);
-        if (delay <= 1) {
-            scheduleFrame();
-            return;
-        }
-
-        flushTimerRef.current = window.setTimeout(scheduleFrame, delay);
-    }, [flushPendingUpdates]);
-
-    const queueMessageUpdate = useCallback((
-        id: string,
-        content: string,
-        reasoning: string,
-        blocks: MessageBlock[],
-        streaming?: StreamingState,
-        contentBeforeTools?: string,
-        contentAfterTools?: string,
-    ) => {
-        pendingUpdatesRef.current.set(id, {
-            content,
-            reasoning,
-            blocks,
-            streaming,
-            contentBeforeTools,
-            contentAfterTools,
-        });
-        scheduleFlush(content.length, reasoning.length);
-    }, [scheduleFlush]);
-
-    const setSelectedModelId = useCallback(async (modelId: string) => {
-        await syncSelectedModel(modelId, true);
-    }, [syncSelectedModel]);
-
-    const updateMessages = useCallback((updater: (messages: ChatMessage[]) => ChatMessage[]) => {
-        setMessages(updater);
-    }, [setMessages]);
-
-    const applyDeferredRunCommandCompletion = useCallback((toolCallId: string) => {
-        const pendingStatus = pendingRunCommandCompletionStatusRef.current.get(toolCallId);
-        if (!pendingStatus) {
-            return;
-        }
-
-        pendingRunCommandCompletionStatusRef.current.delete(toolCallId);
-        updateMessages((messages) => messages.map((message) => {
-            if (!message.tool_calls?.some((toolCall) => toolCall.id === toolCallId)) {
-                return message;
-            }
-            return {
-                ...message,
-                tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === toolCallId
-                    ? {
-                        ...toolCall,
-                        status: pendingStatus,
-                        ...(pendingStatus === 'skipped' && !toolCall.result ? { result: i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' }) } : {}),
-                    }
-                    : toolCall),
-            };
-        }));
-    }, [updateMessages]);
+    }, [publishVisibleModels]);
 
     const updateToolCallsStatusLocally = useCallback((
         toolCallIds: string[],
@@ -1160,7 +952,31 @@ export function useChatV2(options: UseChatV2Options = {}) {
             return;
         }
         const idSet = new Set(toolCallIds);
-        updateMessages((messages) => messages.map((message) => {
+        const targetMessageIds = new Set<string>();
+        for (const callId of toolCallIds) {
+            const owner = chatStore.getToolCallOwnerMessageId(callId);
+            if (owner) {
+                targetMessageIds.add(owner);
+            }
+        }
+
+        if (targetMessageIds.size > 0) {
+            for (const msgId of targetMessageIds) {
+                chatStore.updateMessageById(msgId, (message) => ({
+                    ...message,
+                    tool_calls: (message.tool_calls || []).map((toolCall) => idSet.has(toolCall.id)
+                        ? {
+                            ...toolCall,
+                            status: nextStatus,
+                            ...(!toolCall.result && fallbackResultText ? { result: fallbackResultText } : {}),
+                        }
+                        : toolCall),
+                }));
+            }
+            return;
+        }
+
+        chatStore.updateMessages((messages) => messages.map((message) => {
             if (!message.tool_calls?.some((toolCall) => idSet.has(toolCall.id))) {
                 return message;
             }
@@ -1175,7 +991,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
                     : toolCall),
             };
         }));
-    }, [updateMessages]);
+    }, []);
 
     const markToolCallsExecutingLocally = useCallback((toolCallIds: string[]) => {
         updateToolCallsStatusLocally(toolCallIds, 'executing');
@@ -1185,10 +1001,112 @@ export function useChatV2(options: UseChatV2Options = {}) {
         markToolCallsExecutingLocallyRef.current = markToolCallsExecutingLocally;
     }, [markToolCallsExecutingLocally]);
 
-    const markToolCallsSkippedLocally = useCallback((toolCallIds: string[], skippedResultText = i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' })) => {
+    const markToolCallsSkippedLocally = useCallback((
+        toolCallIds: string[],
+        skippedResultText = i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' }),
+    ) => {
         updateToolCallsStatusLocally(toolCallIds, 'skipped', skippedResultText);
     }, [updateToolCallsStatusLocally]);
 
+    const dispatchToBackend = useCallback(async (
+        text: string,
+        attachments?: ImageAttachment[],
+        mentions?: ComposerMention[],
+        mode?: ChatMode,
+        resources?: ResourceAttachment[],
+    ): Promise<boolean> => {
+        try {
+            dispatchInFlightRef.current = true;
+            chatStore.setLoading(true);
+            chatStore.setError(null);
+
+            const context = await requestFreshEditorContext();
+            await BladeDispatcher.chat({
+                type: 'SendMessage',
+                payload: {
+                    content: text,
+                    model: chatStore.getState().selectedModelId,
+                    images: attachments?.map((attachment) => ({
+                        data: attachment.data,
+                        mime_type: attachment.mime_type,
+                        name: attachment.name,
+                        size: attachment.size,
+                    })),
+                    context,
+                    mentions: toChatMentions(mentions),
+                    resources: resources?.map(({ server, name, uri, mime_type, text: resText, truncated }) => ({
+                        server,
+                        name,
+                        uri,
+                        mime_type: mime_type ?? null,
+                        text: resText,
+                        truncated,
+                    })),
+                    mode: mode ?? chatStore.getState().chatMode,
+                },
+            });
+            firstDispatchRef.current = false;
+            return true;
+        } catch (error) {
+            console.error('[useChatV2] Failed to send message:', error);
+            dispatchInFlightRef.current = false;
+            chatStore.setError(error instanceof Error ? error.message : String(error));
+            chatStore.setLoading(false);
+            return false;
+        }
+    }, [requestFreshEditorContext, toChatMentions]);
+
+    const tryDrainMessageQueue = useCallback(() => {
+        const snapshot = chatStore.getState();
+        if (snapshot.loading || dispatchInFlightRef.current || snapshot.messageQueue.length === 0) {
+            return;
+        }
+        const nextMessage = snapshot.messageQueue[0];
+        if (blockedQueuedRequestRef.current === nextMessage) {
+            return;
+        }
+        dispatchInFlightRef.current = true;
+        void (async () => {
+            const userMessage: ChatMessage = {
+                id: crypto.randomUUID(),
+                role: 'User',
+                content: nextMessage.text,
+                images: nextMessage.attachments,
+                resources: nextMessage.resources?.map(toChatResource),
+                mentions: nextMessage.mentions,
+            };
+            chatStore.updateMessages((messages) => [...messages, userMessage]);
+
+            const accepted = await dispatchToBackend(
+                nextMessage.text,
+                nextMessage.attachments,
+                nextMessage.mentions,
+                nextMessage.mode,
+                nextMessage.resources,
+            );
+            if (accepted) {
+                blockedQueuedRequestRef.current = null;
+                chatStore.shiftQueue();
+            } else {
+                blockedQueuedRequestRef.current = nextMessage;
+            }
+        })();
+    }, [dispatchToBackend]);
+
+    useEffect(() => {
+        tryDrainQueueRef.current = tryDrainMessageQueue;
+    }, [tryDrainMessageQueue]);
+
+    const scheduleCompletedPlanSummary = useCallback((todos: TodoItem[], delayMs: number) => {
+        cancelTodoSummaryTimer();
+        todoSummaryTimerRef.current = window.setTimeout(() => {
+            todoSummaryTimerRef.current = null;
+            chatStore.setActiveTodos([]);
+            chatStore.updateMessages((messages) => [...messages, createPlanSummaryMessage(todos)]);
+        }, delayMs);
+    }, [cancelTodoSummaryTimer]);
+
+    // Initial hydration
     useEffect(() => {
         async function init() {
             try {
@@ -1200,11 +1118,12 @@ export function useChatV2(options: UseChatV2Options = {}) {
 
                 const cachedModels = readCachedModels();
                 if (cachedModels.length > 0) {
-                    dispatch({ type: 'models/set', models: cachedModels });
+                    allModelsRef.current = cachedModels;
+                    publishVisibleModels();
                 }
 
                 const [history, isStreaming] = await Promise.all([
-                invoke<ChatMessage[]>('get_conversation_tail', { limit: 100 }),
+                    invoke<ChatMessage[]>('get_conversation_tail', { limit: 100 }),
                     invoke<boolean>('get_chat_status'),
                 ]);
 
@@ -1212,34 +1131,20 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 replaceMessagesPreservingImagePreviews(migratedHistory);
 
                 if (isStreaming) {
-                    dispatch({ type: 'loading/set', loading: true });
+                    chatStore.setLoading(true);
                 }
             } catch (error) {
                 console.error('[useChatV2] Failed to initialize chat:', error);
             }
 
+            void loadHiddenLocalModels();
             void refreshModels().catch((error) => {
                 console.error('[useChatV2] Failed to refresh models in background:', error);
             });
         }
 
         void init();
-    }, [refreshModels, replaceMessagesPreservingImagePreviews]);
-
-    const [hiddenLocalModels, setHiddenLocalModels] = useState<string[]>([]);
-
-    const loadHiddenLocalModels = useCallback(async () => {
-        try {
-            const config = await invoke<{ hidden_local_models?: string[] }>('get_local_ai_settings');
-            setHiddenLocalModels(config.hidden_local_models ?? []);
-        } catch (error) {
-            console.error('[useChatV2] Failed to load hidden local models:', error);
-        }
-    }, []);
-
-    useEffect(() => {
-        void loadHiddenLocalModels();
-    }, [loadHiddenLocalModels]);
+    }, [loadHiddenLocalModels, publishVisibleModels, refreshModels, replaceMessagesPreservingImagePreviews]);
 
     useEffect(() => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
@@ -1254,6 +1159,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
         });
     }, [refreshModels, loadHiddenLocalModels]);
 
+    // Main Tauri & Blade event bridge
     useEffect(() => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
             return;
@@ -1263,324 +1169,154 @@ export function useChatV2(options: UseChatV2Options = {}) {
             messageBufferRef.current = new MessageBuffer(
                 (id, seq, chunk, _isFinal, type) => {
                     cancelMessageCompletionCleanup(id);
-                    const now = Date.now();
-                    const previousStreaming = streamingStatesRef.current.get(id);
-                    let streaming: StreamingState = {
-                        seq: Math.max(seq, previousStreaming?.seq ?? 0),
-                        startTime: previousStreaming?.startTime ?? now,
-                        lastSeqAt: now,
-                        activeKind: type,
-                    };
-                    streamingStatesRef.current.set(id, streaming);
-
-                    // Delta-mode append: the backend sends true deltas sequenced
-                    // via EventBuffer, so we simply append each chunk.
-                    if (type === 'reasoning') {
-                        if (accumulatedReasoningRef.current.id !== id) {
-                            accumulatedReasoningRef.current = { id, content: '' };
-                        }
-                        accumulatedReasoningRef.current.content += chunk;
-                        if (STREAM_DEBUG_ENABLED) {
-                            streamDebugLog('[stream-debug][ui-merge][reasoning]', {
-                                id,
-                                seq,
-                                incomingLength: chunk.length,
-                                previousLength: accumulatedReasoningRef.current.content.length - chunk.length,
-                                appendLength: chunk.length,
-                                changed: chunk.length > 0,
-                                incomingPreview: streamDebugPreview(chunk),
-                                nextPreview: streamDebugPreview(accumulatedReasoningRef.current.content),
-                            });
-                        }
-                    } else {
-                        if (accumulatedContentRef.current.id !== id) {
-                            accumulatedContentRef.current = { id, content: '' };
-                        }
-                        accumulatedContentRef.current.content += chunk;
-                        if (STREAM_DEBUG_ENABLED) {
-                            streamDebugLog('[stream-debug][ui-merge][text]', {
-                                id,
-                                seq,
-                                incomingLength: chunk.length,
-                                previousLength: accumulatedContentRef.current.content.length - chunk.length,
-                                appendLength: chunk.length,
-                                changed: chunk.length > 0,
-                                incomingPreview: streamDebugPreview(chunk),
-                                nextPreview: streamDebugPreview(accumulatedContentRef.current.content),
-                            });
-                        }
-                    }
-
                     if (chunk.length === 0) {
                         return;
                     }
 
-                    // --- Block assembly ---
-                    const existingMessage = messageByIdRef.current.get(id);
-                    let blocks = blocksRef.current.get(id) || [];
+                    const now = Date.now();
+                    let queue = pendingDeltasRef.current.get(id);
+                    if (!queue) {
+                        queue = [];
+                        pendingDeltasRef.current.set(id, queue);
+                    }
+                    queue.push({ kind: type, chunk, seq, receivedAt: now });
 
-                    if (blocks.length === 0 && existingMessage?.blocks && existingMessage.blocks.length > 0) {
-                        blocks = existingMessage.blocks.filter((block) => block.type !== 'text' && block.type !== 'reasoning');
+                    const existing = chatStore.getMessageById(id);
+                    if (!existing && !isWhitespaceOnly(chunk)) {
+                        flushPendingDeltasImmediately(id);
+                        return;
                     }
 
-                    if (type === 'reasoning') {
-                        // Drop trailing whitespace-only text block before reasoning
-                        const lastBlock = blocks[blocks.length - 1];
-                        if (lastBlock?.type === 'text' && isWhitespaceOnly(lastBlock.content)) {
-                            blocks = blocks.slice(0, -1);
-                        }
-                        // Find the last reasoning block to append to (may not be the very last block)
-                        let lastReasoningIndex = -1;
-                        for (let index = blocks.length - 1; index >= 0; index -= 1) {
-                            if (blocks[index].type === 'reasoning') {
-                                lastReasoningIndex = index;
-                                break;
-                            }
-                        }
-                        // If the last reasoning block is separated only by whitespace-only text blocks, continue it
-                        const lastBlock2 = blocks[blocks.length - 1];
-                        if (lastBlock2?.type === 'reasoning') {
-                            blocks[blocks.length - 1] = { ...lastBlock2, content: lastBlock2.content + chunk };
-                        } else if (lastReasoningIndex >= 0 && blocks.slice(lastReasoningIndex + 1).every((b) => b.type === 'text' && isWhitespaceOnly(b.content))) {
-                            // All blocks after last reasoning are whitespace text - continue the reasoning block
-                            const targetBlock = blocks[lastReasoningIndex];
-                            if (targetBlock.type === 'reasoning') {
-                                // Remove whitespace-only text blocks between reasoning blocks
-                                blocks = [...blocks.slice(0, lastReasoningIndex), { ...targetBlock, content: targetBlock.content + chunk }, ...blocks.slice(lastReasoningIndex + 1).filter((b) => !(b.type === 'text' && isWhitespaceOnly(b.content)))];
-                            }
-                        } else if (lastReasoningIndex >= 0) {
-                            // There is an existing reasoning block but it's separated by real (non-whitespace)
-                            // text or activity blocks. Merge the new reasoning chunk into the existing
-                            // reasoning block instead of creating a second card. All intervening blocks
-                            // (text, tool calls, etc.) stay in place, so visual ordering is preserved.
-                            // This prevents the annoying split where a tiny trailing reasoning fragment
-                            // (e.g. a single word or ".") appears as a separate collapsed card after
-                            // the main response text.
-                            const targetBlock = blocks[lastReasoningIndex];
-                            if (targetBlock.type === 'reasoning') {
-                                blocks = [...blocks.slice(0, lastReasoningIndex), { ...targetBlock, content: targetBlock.content + chunk }, ...blocks.slice(lastReasoningIndex + 1)];
-                            }
-                        } else {
-                            blocks = [...blocks, { type: 'reasoning', content: chunk, id: crypto.randomUUID() }];
-                        }
-                    } else {
-                        const fullContent = accumulatedContentRef.current.content;
-                        const normalizedSplitState = normalizeSplitBlocks(existingMessage, blocks, fullContent);
-                        const effectiveBlocks = normalizedSplitState.blocks;
-                        const hasExistingTextBlock = effectiveBlocks.some((block) => block.type === 'text');
-                        const visibleContent = normalizedSplitState.contentBeforeTools !== undefined
-                            ? normalizedSplitState.contentAfterTools || ''
-                            : fullContent;
-                        // Defer creating a text block until we have non-whitespace content
-                        if (!hasExistingTextBlock && isWhitespaceOnly(visibleContent)) {
-                            blocksRef.current.set(id, effectiveBlocks);
-                            queueMessageUpdate(
-                                id,
-                                accumulatedContentRef.current.id === id ? accumulatedContentRef.current.content : '',
-                                accumulatedReasoningRef.current.id === id ? accumulatedReasoningRef.current.content : '',
-                                effectiveBlocks,
-                                streaming,
-                                normalizedSplitState.contentBeforeTools,
-                                normalizedSplitState.contentAfterTools,
-                            );
-                            return;
-                        }
-                        if (normalizedSplitState.contentBeforeTools !== undefined) {
-                            blocks = normalizedSplitState.blocks;
-                        } else {
-                        // Find the last text block to continue (not necessarily the very last block)
-                            let lastTextIndex = -1;
-                            for (let index = blocks.length - 1; index >= 0; index -= 1) {
-                                if (blocks[index].type === 'text') {
-                                    lastTextIndex = index;
-                                    break;
-                                }
-                            }
-                            if (lastTextIndex >= 0) {
-                                // Update existing text block with full accumulated content
-                                const targetBlock = blocks[lastTextIndex];
-                                if (targetBlock.type === 'text') {
-                                    blocks[lastTextIndex] = { ...targetBlock, content: fullContent };
-                                }
-                            } else {
-                                // Create new text block with full accumulated content
-                                blocks = [...blocks, { type: 'text', content: fullContent, id: crypto.randomUUID() }];
-                            }
-                        }
-                    }
-
-                    blocksRef.current.set(id, blocks);
-                    const normalizedBlocks = normalizeSplitBlocks(existingMessage, blocks, accumulatedContentRef.current.id === id ? accumulatedContentRef.current.content : '');
-                    streaming = {
-                        ...streaming,
-                        activeBlockId: findLastBlockIdOfType(
-                            normalizedBlocks.blocks,
-                            type === 'reasoning' ? 'reasoning' : 'text',
-                        ),
-                    };
-                    streamingStatesRef.current.set(id, streaming);
-                    queueMessageUpdate(
-                        id,
-                        accumulatedContentRef.current.id === id ? accumulatedContentRef.current.content : '',
-                        accumulatedReasoningRef.current.id === id ? accumulatedReasoningRef.current.content : '',
-                        normalizedBlocks.blocks,
-                        streaming,
-                        normalizedBlocks.contentBeforeTools,
-                        normalizedBlocks.contentAfterTools,
-                    );
-                    if (
-                        !existingMessage
-                        && normalizedBlocks.blocks.some((block) => block.type === 'text' && !isWhitespaceOnly(block.content))
-                    ) {
-                        flushPendingUpdatesImmediately();
-                    }
+                    const contentLength = (existing?.content.length ?? 0) + chunk.length;
+                    const reasoningLength = (existing?.reasoning?.length ?? 0) + (type === 'reasoning' ? chunk.length : 0);
+                    scheduleFlush(contentLength, reasoningLength);
                 },
                 (id) => {
-                    const previousStreaming = streamingStatesRef.current.get(id);
-                    const streaming = previousStreaming
-                        ? { ...previousStreaming, endTime: Date.now() }
-                        : undefined;
-
-                    if (streaming) {
-                        streamingStatesRef.current.set(id, streaming);
-                    }
-
-                    const existingMessage = messageByIdRef.current.get(id);
-                    const blocks = blocksRef.current.get(id) || existingMessage?.blocks || [];
-                    const fullContent = accumulatedContentRef.current.id === id
-                        ? accumulatedContentRef.current.content
-                        : (existingMessage?.content || '');
-                    const normalizedBlocks = normalizeSplitBlocks(existingMessage, blocks, fullContent);
-                    queueMessageUpdate(
-                        id,
-                        fullContent,
-                        accumulatedReasoningRef.current.id === id ? accumulatedReasoningRef.current.content : (existingMessage?.reasoning || ''),
-                        normalizedBlocks.blocks,
-                        streaming,
-                        normalizedBlocks.contentBeforeTools,
-                        normalizedBlocks.contentAfterTools,
-                    );
-                    flushPendingUpdatesImmediately();
-                    blocksRef.current.delete(id);
+                    flushPendingDeltasImmediately(id);
+                    const now = Date.now();
+                    chatStore.updateMessageById(id, (current) => (
+                        current.streaming
+                            ? { ...current, streaming: { ...current.streaming, endTime: current.streaming.endTime ?? now } }
+                            : current
+                    ));
                 },
             );
         }
 
         const unlistenDone = listenSafe<ChatDonePayload>('chat-done', (event) => {
-                const finishReason = event.payload?.finish_reason || 'stop';
-                dispatchInFlightRef.current = false;
-                dispatch({ type: 'loading/set', loading: false });
-                dispatch({ type: 'waiting-for-approval/set', waiting: finishReason === 'approval_required' });
-                if (finishReason !== 'approval_required') {
-                    dispatch({ type: 'pending-actions/set', actions: null });
-                    dispatch({ type: 'pending-approval-request/set', request: null });
-                }
+            const finishReason = event.payload?.finish_reason || 'stop';
+            dispatchInFlightRef.current = false;
+            chatStore.setLoading(false);
+            chatStore.setWaitingForApproval(finishReason === 'approval_required');
+            if (finishReason !== 'approval_required') {
+                chatStore.setPendingActions(null);
+                chatStore.setPendingApprovalRequest(null);
+            }
 
-                if (finishReason === 'approval_required') {
+            if (finishReason === 'approval_required') {
+                return;
+            }
+
+            finalizeActiveStreamingMessages();
+            lastToolActivityDispatchAtRef.current = Date.now();
+            chatStore.setToolActivity(null);
+
+            const settleTodosTimer = window.setTimeout(() => {
+                const currentTodos = chatStore.getState().activeTodos;
+                if (currentTodos.length === 0 || currentTodos.every((todo) => todo.status === 'completed')) {
                     return;
                 }
+                const completed = currentTodos.map((todo) => ({ ...todo, status: 'completed' as const }));
+                chatStore.setActiveTodos(completed);
+                scheduleCompletedPlanSummary(completed, 1500);
+            }, 500);
+            pendingTimeoutsRef.current.push(settleTodosTimer);
 
-                finalizeActiveStreamingMessages();
-                toolActivityRef.current = null;
-                lastToolActivityDispatchAtRef.current = Date.now();
-                dispatch({ type: 'tool-activity/set', activity: null });
-
-                const settleTodosTimer = window.setTimeout(() => {
-                    const currentTodos = activeTodosRef.current;
-                    if (currentTodos.length === 0 || currentTodos.every((todo) => todo.status === 'completed')) {
-                        return;
-                    }
-                    const completed = currentTodos.map((todo) => ({ ...todo, status: 'completed' as const }));
-                    dispatch({ type: 'todos/set', todos: completed });
-                    const finalizeTimer = window.setTimeout(() => {
-                        dispatch({ type: 'todos/set', todos: [] });
-                        updateMessages((messages) => [...messages, createPlanSummaryMessage(completed)]);
-                    }, 1500);
-                    pendingTimeoutsRef.current.push(finalizeTimer);
-                }, 500);
-                pendingTimeoutsRef.current.push(settleTodosTimer);
-            });
+            tryDrainQueueRef.current();
+        });
 
         const unlistenError = listenSafe<ChatErrorPayload>('chat-error', (event) => {
-                const errorText = formatChatErrorPayload(event.payload);
-                const inFlightToolCallIds = Array.from(new Set(
-                    messagesRef.current.flatMap((message) => (message.tool_calls || [])
-                        .filter((toolCall) => toolCall.status === undefined || toolCall.status === 'pending' || toolCall.status === 'executing')
-                        .map((toolCall) => toolCall.id)),
-                ));
-                if (inFlightToolCallIds.length > 0) {
-                    updateToolCallsStatusLocally(inFlightToolCallIds, 'error', errorText);
-                }
-                finalizeActiveStreamingMessages();
-                toolActivityRef.current = null;
-                lastToolActivityDispatchAtRef.current = Date.now();
-                dispatchInFlightRef.current = false;
-                dispatch({ type: 'loading/set', loading: false });
-                dispatch({ type: 'pending-actions/set', actions: null });
-                dispatch({ type: 'pending-approval-request/set', request: null });
-                dispatch({ type: 'waiting-for-approval/set', waiting: false });
-                dispatch({ type: 'tool-activity/set', activity: null });
-                dispatch({ type: 'error/set', error: errorText });
-            });
+            const errorText = formatChatErrorPayload(event.payload);
+            const inFlightToolCallIds = Array.from(new Set(
+                chatStore.getState().messages.flatMap((message) => (message.tool_calls || [])
+                    .filter((toolCall) => toolCall.status === undefined || toolCall.status === 'pending' || toolCall.status === 'executing')
+                    .map((toolCall) => toolCall.id)),
+            ));
+            if (inFlightToolCallIds.length > 0) {
+                updateToolCallsStatusLocally(inFlightToolCallIds, 'error', errorText);
+            }
+            finalizeActiveStreamingMessages();
+            lastToolActivityDispatchAtRef.current = Date.now();
+            dispatchInFlightRef.current = false;
+            chatStore.setLoading(false);
+            chatStore.setPendingActions(null);
+            chatStore.setPendingApprovalRequest(null);
+            chatStore.setWaitingForApproval(false);
+            chatStore.setToolActivity(null);
+            chatStore.setError(errorText);
+            tryDrainQueueRef.current();
+        });
 
         const unlistenContextLength = listenSafe<ContextLengthExceededPayload>('context-length-exceeded', (event) => {
-                finalizeActiveStreamingMessages();
-                toolActivityRef.current = null;
-                lastToolActivityDispatchAtRef.current = Date.now();
-                dispatchInFlightRef.current = false;
-                dispatch({ type: 'loading/set', loading: false });
-                dispatch({ type: 'pending-actions/set', actions: null });
-                dispatch({ type: 'tool-activity/set', activity: null });
-                dispatch({ type: 'pending-approval-request/set', request: null });
-                dispatch({ type: 'waiting-for-approval/set', waiting: false });
-                updateMessages((messages) => [
-                    ...messages,
-                    buildSystemAssistantMessage(
-                        `system-context-${Date.now()}`,
-                        buildContextLengthSystemMessage(event.payload),
-                    ),
-                ]);
-            });
+            finalizeActiveStreamingMessages();
+            lastToolActivityDispatchAtRef.current = Date.now();
+            dispatchInFlightRef.current = false;
+            chatStore.setLoading(false);
+            chatStore.setPendingActions(null);
+            chatStore.setToolActivity(null);
+            chatStore.setPendingApprovalRequest(null);
+            chatStore.setWaitingForApproval(false);
+            chatStore.updateMessages((messages) => [
+                ...messages,
+                buildSystemAssistantMessage(
+                    `system-context-${Date.now()}`,
+                    buildContextLengthSystemMessage(event.payload),
+                ),
+            ]);
+            tryDrainQueueRef.current();
+        });
 
         const unlistenMessageTooLarge = listenSafe<MessageTooLargePayload>('message-too-large', (event) => {
-                finalizeActiveStreamingMessages();
-                toolActivityRef.current = null;
-                lastToolActivityDispatchAtRef.current = Date.now();
-                dispatchInFlightRef.current = false;
-                dispatch({ type: 'loading/set', loading: false });
-                dispatch({ type: 'pending-actions/set', actions: null });
-                dispatch({ type: 'tool-activity/set', activity: null });
-                dispatch({ type: 'pending-approval-request/set', request: null });
-                dispatch({ type: 'waiting-for-approval/set', waiting: false });
-                updateMessages((messages) => [
-                    ...messages,
-                    buildSystemAssistantMessage(
-                        `system-size-${Date.now()}`,
-                        buildMessageTooLargeSystemMessage(event.payload),
-                    ),
-                ]);
-            });
+            finalizeActiveStreamingMessages();
+            lastToolActivityDispatchAtRef.current = Date.now();
+            dispatchInFlightRef.current = false;
+            chatStore.setLoading(false);
+            chatStore.setPendingActions(null);
+            chatStore.setToolActivity(null);
+            chatStore.setPendingApprovalRequest(null);
+            chatStore.setWaitingForApproval(false);
+            chatStore.updateMessages((messages) => [
+                ...messages,
+                buildSystemAssistantMessage(
+                    `system-size-${Date.now()}`,
+                    buildMessageTooLargeSystemMessage(event.payload),
+                ),
+            ]);
+            tryDrainQueueRef.current();
+        });
 
         const unlistenPermission = listenSafe<RequestConfirmationPayload>('request-confirmation', (event) => {
-                if (
-                    autoApproveRunCommandsRef.current
-                    && event.payload.actions.length > 0
-                    && event.payload.actions.every(isRunCommandAction)
-                ) {
-                    dispatch({ type: 'pending-actions/set', actions: null });
-                    dispatch({ type: 'waiting-for-approval/set', waiting: false });
-                    void BladeDispatcher.workflow({
-                        type: 'ApproveToolDecision',
-                        payload: { decision: 'approve_once' },
-                    }).catch((error) => {
-                        console.error('[useChatV2] Failed to auto-approve command decision:', error);
-                    });
-                    return;
-                }
-                dispatch({ type: 'pending-actions/set', actions: event.payload.actions });
-            });
+            if (
+                autoApproveRunCommandsRef.current
+                && event.payload.actions.length > 0
+                && event.payload.actions.every(isRunCommandAction)
+            ) {
+                chatStore.setPendingActions(null);
+                chatStore.setWaitingForApproval(false);
+                void BladeDispatcher.workflow({
+                    type: 'ApproveToolDecision',
+                    payload: { decision: 'approve_once' },
+                }).catch((error) => {
+                    console.error('[useChatV2] Failed to auto-approve command decision:', error);
+                });
+                return;
+            }
+            chatStore.setPendingActions(event.payload.actions);
+        });
 
-            const normalizeApprovalRequest = (payload: ApprovalRequestPayload): HookApprovalRequest => ({
+        const unlistenApprovalRequest = listenSafe<ApprovalRequestPayload>(EventNames.APPROVAL_REQUEST, (event) => {
+            const payload = event.payload;
+            const request: HookApprovalRequest = {
                 sessionId: payload.session_id,
                 approvalId: payload.approval_id,
                 toolCallId: payload.tool_call_id,
@@ -1590,495 +1326,379 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 ruleName: payload.rule_name,
                 message: payload.message,
                 decision: payload.decision,
-            });
+            };
 
-        const unlistenApprovalRequest = listenSafe<ApprovalRequestPayload>(EventNames.APPROVAL_REQUEST, (event) => {
-                const request = normalizeApprovalRequest(event.payload);
-                if (autoApproveRunCommandsRef.current && request.toolName === 'run_command') {
-                    markToolCallsExecutingLocallyRef.current([request.toolCallId]);
-                    dispatch({ type: 'pending-approval-request/set', request: null });
-                    dispatch({ type: 'waiting-for-approval/set', waiting: false });
-                    void invoke('send_approval_response', {
-                        sessionId: request.sessionId,
-                        approvalId: request.approvalId,
-                        toolCallId: request.toolCallId,
-                        approved: true,
-                    }).catch((error) => {
-                        console.error('[useChatV2] Failed to auto-approve command request:', error);
-                    });
-                    return;
-                }
-                dispatch({ type: 'pending-approval-request/set', request });
-                dispatch({ type: 'waiting-for-approval/set', waiting: true });
-                updateMessages((messages) => messages.map((message) => {
-                    if (!message.tool_calls?.some((toolCall) => toolCall.id === request.toolCallId)) {
-                        return message;
-                    }
-                    return {
-                        ...message,
-                        tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === request.toolCallId
-                            ? { ...toolCall, status: 'pending', result: undefined }
-                            : toolCall),
-                    };
+            if (autoApproveRunCommandsRef.current && request.toolName === 'run_command') {
+                markToolCallsExecutingLocallyRef.current([request.toolCallId]);
+                chatStore.setPendingApprovalRequest(null);
+                chatStore.setWaitingForApproval(false);
+                void invoke('send_approval_response', {
+                    sessionId: request.sessionId,
+                    approvalId: request.approvalId,
+                    toolCallId: request.toolCallId,
+                    approved: true,
+                }).catch((error) => {
+                    console.error('[useChatV2] Failed to auto-approve command request:', error);
+                });
+                return;
+            }
+
+            chatStore.setPendingApprovalRequest(request);
+            chatStore.setWaitingForApproval(true);
+            const ownerId = chatStore.getToolCallOwnerMessageId(request.toolCallId);
+            if (ownerId) {
+                chatStore.updateMessageById(ownerId, (message) => ({
+                    ...message,
+                    tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === request.toolCallId
+                        ? { ...toolCall, status: 'pending', result: undefined }
+                        : toolCall),
                 }));
-            });
+            }
+        });
 
         const unlistenCommand = listenSafe<{
-                command: string;
-                cwd?: string;
-                output: string;
-                exitCode: number;
-                duration?: number;
-                call_id: string;
-            }>('command-executed', (event) => {
-                const { command, cwd, output, exitCode, duration, call_id: callId } = event.payload;
-                updateMessages((messages) => {
-                    const targetMessageId = toolCallOwnerMessageIdRef.current.get(callId);
-                    let messageIndex = targetMessageId ? (messageIndexByIdRef.current.get(targetMessageId) ?? -1) : -1;
-                    if (messageIndex >= messages.length || (messageIndex >= 0 && messages[messageIndex]?.id !== targetMessageId)) {
-                        messageIndex = -1;
-                    }
-                    if (messageIndex === -1) {
-                        messageIndex = messages.findIndex((message) => message.tool_calls?.some((toolCall) => toolCall.id === callId));
-                    }
-                    if (messageIndex === -1) {
-                        return messages;
-                    }
+            command: string;
+            cwd?: string;
+            output: string;
+            exitCode: number;
+            duration?: number;
+            call_id: string;
+        }>('command-executed', (event) => {
+            const { command, cwd, output, exitCode, duration, call_id: callId } = event.payload;
+            const execution: CommandExecution = {
+                id: callId,
+                command,
+                cwd,
+                output,
+                exitCode,
+                duration,
+                timestamp: Date.now(),
+            };
 
-                    const nextMessages = [...messages];
-                    const message = { ...nextMessages[messageIndex] };
-                    const execution: CommandExecution = {
-                        id: callId,
-                        command,
-                        cwd,
-                        output,
-                        exitCode,
-                        duration,
-                        timestamp: Date.now(),
-                    };
+            const ownerId = chatStore.getToolCallOwnerMessageId(callId)
+                ?? chatStore.getState().messages.find((m) => m.tool_calls?.some((tc) => tc.id === callId))?.id;
 
-                    const executions = [...(message.commandExecutions || [])];
-                    const existingExecutionIndex = executions.findIndex((item) => item.id === callId);
-                    if (existingExecutionIndex >= 0) {
-                        executions[existingExecutionIndex] = execution;
-                    } else {
-                        executions.push(execution);
-                    }
+            if (!ownerId) {
+                // Stash if command-executed ever outraces ToolUpdate; it will attach immediately on ToolUpdate.
+                pendingCommandExecutionsRef.current.set(callId, execution);
+                return;
+            }
 
-                    const liveBlocks = message.id ? blocksRef.current.get(message.id) : undefined;
-                    const blocks = liveBlocks ? [...liveBlocks] : [...(message.blocks || [])];
-                    if (!blocks.some((block) => block.type === 'command_execution' && block.id === callId)) {
-                        const toolBlockIndex = blocks.findIndex((block) => block.type === 'tool_call' && block.id === callId);
-                        if (toolBlockIndex >= 0) {
-                            blocks.splice(toolBlockIndex + 1, 0, { type: 'command_execution', id: callId });
-                        } else {
-                            blocks.push({ type: 'command_execution', id: callId });
+            flushPendingDeltasImmediately(ownerId);
+            pendingWhitespaceRef.current.delete(ownerId);
+
+            chatStore.updateMessageById(ownerId, (message) => {
+                const executions = [...(message.commandExecutions || [])];
+                const existingIdx = executions.findIndex((item) => item.id === callId);
+                if (existingIdx >= 0) {
+                    executions[existingIdx] = execution;
+                } else {
+                    executions.push(execution);
+                }
+
+                const nextBlocks = insertCommandExecutionChronologically(message.blocks || [], callId);
+                const pendingCompletion = pendingToolCompletionsRef.current.get(callId);
+                if (pendingCompletion) {
+                    pendingToolCompletionsRef.current.delete(callId);
+                }
+                const nextStatus = pendingCompletion?.skipped
+                    ? 'skipped'
+                    : (exitCode === 0 ? 'complete' : 'error');
+
+                return {
+                    ...message,
+                    tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === callId
+                        ? {
+                            ...toolCall,
+                            status: nextStatus,
+                            ...(pendingCompletion?.skipped && !toolCall.result
+                                ? { result: i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' }) }
+                                : {}),
                         }
-                    }
-
-                    const fullContent = accumulatedContentRef.current.id === message.id
-                        ? accumulatedContentRef.current.content
-                        : message.content;
-                    const normalizedBlocks = normalizeSplitBlocks(message, blocks, fullContent);
-
-                    if (message.id) {
-                        blocksRef.current.set(message.id, normalizedBlocks.blocks);
-                    }
-
-                    nextMessages[messageIndex] = {
-                        ...message,
-                        tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === callId
-                            ? {
-                                ...toolCall,
-                                status: exitCode === 0 ? 'complete' : 'error',
-                            }
-                            : toolCall),
-                        blocks: normalizedBlocks.blocks,
-                        content_before_tools: normalizedBlocks.contentBeforeTools,
-                        content_after_tools: normalizedBlocks.contentAfterTools,
-                        commandExecutions: executions,
-                        streaming: message.id
-                            ? updateStreamingStateMap(
-                                streamingStatesRef.current,
-                                message.id,
-                                markStreamingToolActivity(message.streaming),
-                            )
-                            : message.streaming,
-                    };
-                    return nextMessages;
-                });
-                applyDeferredRunCommandCompletion(callId);
+                        : toolCall),
+                    blocks: nextBlocks,
+                    commandExecutions: executions,
+                    streaming: markStreamingToolActivity(message.streaming),
+                };
             });
+        });
 
         const unlistenToolCompleted = listenSafe<ToolExecutionCompletedPayload>('tool-execution-completed', (event) => {
-                const { tool_name: toolName, tool_call_id: toolCallId, success, skipped } = event.payload;
-                const nextStatus: 'complete' | 'error' | 'skipped' = skipped
-                    ? 'skipped'
-                    : success
-                        ? 'complete'
-                        : 'error';
+            const { tool_name: toolName, tool_call_id: toolCallId, success, skipped } = event.payload;
+            const nextStatus: 'complete' | 'error' | 'skipped' = skipped
+                ? 'skipped'
+                : success
+                    ? 'complete'
+                    : 'error';
 
-                updateMessages((messages) => messages.map((message) => {
-                    if (!message.tool_calls?.some((toolCall) => toolCall.id === toolCallId)) {
-                        return message;
-                    }
+            const ownerId = chatStore.getToolCallOwnerMessageId(toolCallId)
+                ?? chatStore.getState().messages.find((m) => m.tool_calls?.some((tc) => tc.id === toolCallId))?.id;
+
+            if (!ownerId) {
+                pendingToolCompletionsRef.current.set(toolCallId, {
+                    status: nextStatus,
+                    skipped: Boolean(skipped),
+                    toolName,
+                });
+            } else {
+                chatStore.updateMessageById(ownerId, (message) => {
                     const commandExecution = toolName === 'run_command'
                         ? message.commandExecutions?.find((execution) => execution.id === toolCallId)
                         : undefined;
                     const effectiveStatus = !skipped && commandExecution?.exitCode === 0
                         ? 'complete'
                         : nextStatus;
+
                     return {
                         ...message,
                         tool_calls: (message.tool_calls || []).map((toolCall) => toolCall.id === toolCallId
                             ? {
                                 ...toolCall,
                                 status: effectiveStatus,
-                                ...(skipped && !toolCall.result ? { result: i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' }) } : {}),
+                                ...(skipped && !toolCall.result
+                                    ? { result: i18n.t('toolCall.skippedByUser', { defaultValue: 'Skipped by user' }) }
+                                    : {}),
                             }
                             : toolCall),
                     };
-                }));
+                });
+            }
 
-                pendingRunCommandCompletionStatusRef.current.delete(toolCallId);
-
-                if (skipped) {
-                    dispatch({
-                        type: 'pending-actions/set',
-                        actions: pendingActionsRef.current?.filter((action) => action.id !== toolCallId) || null,
-                    });
-                }
-            });
+            if (skipped) {
+                const currentPending = chatStore.getState().pendingActions;
+                chatStore.setPendingActions(
+                    currentPending?.filter((action) => action.id !== toolCallId) || null,
+                );
+            }
+        });
 
         const unlistenTodoUpdated = listenSafe<{ todos: TodoItem[] }>(EventNames.TODO_UPDATED, (event) => {
-                const todos = event.payload.todos;
-                dispatch({ type: 'todos/set', todos });
-                const allCompleted = todos.length > 0 && todos.every((todo) => todo.status === 'completed');
-                if (!allCompleted) {
-                    return;
-                }
-                const timer = window.setTimeout(() => {
-                    dispatch({ type: 'todos/set', todos: [] });
-                    updateMessages((messages) => [...messages, createPlanSummaryMessage(todos)]);
-                }, 1500);
-                pendingTimeoutsRef.current.push(timer);
-            });
+            const todos = event.payload.todos;
+            chatStore.setActiveTodos(todos);
+            const allCompleted = todos.length > 0 && todos.every((todo) => todo.status === 'completed');
+            if (!allCompleted) {
+                cancelTodoSummaryTimer();
+                return;
+            }
+            scheduleCompletedPlanSummary(todos, 1500);
+        });
 
         const unlistenBladeEvent = subscribeBladeEventType('Chat', (event) => {
-                const chatEvent = event.event.payload as { type: string; payload: any };
-                if (chatEvent.type === 'MessageDelta') {
-                    if (ignoredChatEventIdsRef.current.has(chatEvent.payload.id)) {
-                        return;
-                    }
-                    if (STREAM_DEBUG_ENABLED) {
-                        streamDebugLog('[stream-debug][ui-recv][text]', {
-                            id: chatEvent.payload.id,
-                            seq: chatEvent.payload.seq,
-                            isFinal: chatEvent.payload.is_final,
-                            length: chatEvent.payload.chunk.length,
-                            preview: streamDebugPreview(chatEvent.payload.chunk),
-                        });
-                    }
-                    messageBufferRef.current?.addMessageDelta(
-                        chatEvent.payload.id,
-                        chatEvent.payload.seq,
-                        chatEvent.payload.chunk,
-                        chatEvent.payload.is_final,
-                    );
+            const chatEvent = event.event.payload as { type: string; payload: any };
+
+            if (chatEvent.type === 'MessageDelta') {
+                if (ignoredChatEventIdsRef.current.has(chatEvent.payload.id)) {
+                    return;
+                }
+                messageBufferRef.current?.addMessageDelta(
+                    chatEvent.payload.id,
+                    chatEvent.payload.seq,
+                    chatEvent.payload.chunk,
+                    chatEvent.payload.is_final,
+                );
+                return;
+            }
+
+            if (chatEvent.type === 'ReasoningDelta') {
+                if (ignoredChatEventIdsRef.current.has(chatEvent.payload.id)) {
+                    return;
+                }
+                messageBufferRef.current?.addReasoningDelta(
+                    chatEvent.payload.id,
+                    chatEvent.payload.seq,
+                    chatEvent.payload.chunk,
+                    chatEvent.payload.is_final,
+                );
+                return;
+            }
+
+            if (chatEvent.type === 'MessageCompleted') {
+                const { id } = chatEvent.payload;
+                if (ignoredChatEventIdsRef.current.has(id)) {
+                    return;
+                }
+                flushPendingDeltasImmediately(id);
+                const completedAt = Date.now();
+                chatStore.updateMessageById(id, (message) => (
+                    message.streaming && !message.streaming.endTime
+                        ? { ...message, streaming: { ...message.streaming, endTime: completedAt } }
+                        : message
+                ));
+                scheduleMessageCompletionCleanup(id);
+                toolChunkCountsRef.current.clear();
+                return;
+            }
+
+            if (chatEvent.type === 'ToolUpdate') {
+                const {
+                    message_id: messageId,
+                    tool_call_id: toolCallId,
+                    status,
+                    result,
+                    tool_call: incomingToolCall,
+                } = chatEvent.payload;
+
+                if (ignoredChatEventIdsRef.current.has(messageId) || ignoredChatEventIdsRef.current.has(toolCallId)) {
                     return;
                 }
 
-                if (chatEvent.type === 'ReasoningDelta') {
-                    if (ignoredChatEventIdsRef.current.has(chatEvent.payload.id)) {
-                        return;
+                // Flush any queued pre-tool text/reasoning deltas for this message
+                // BEFORE inserting the tool call block so chronological order is exact.
+                flushPendingDeltasImmediately(messageId);
+                pendingWhitespaceRef.current.delete(messageId);
+                toolChunkCountsRef.current.delete(toolCallId);
+                setToolActivity(null);
+
+                const stashedExecution = pendingCommandExecutionsRef.current.get(toolCallId);
+                if (stashedExecution) {
+                    pendingCommandExecutionsRef.current.delete(toolCallId);
+                }
+                const stashedCompletion = pendingToolCompletionsRef.current.get(toolCallId);
+                if (stashedCompletion) {
+                    pendingToolCompletionsRef.current.delete(toolCallId);
+                }
+
+                const effectiveStatus = stashedCompletion?.status
+                    ?? (stashedExecution ? (stashedExecution.exitCode === 0 ? 'complete' : 'error') : status);
+
+                const existingMessage = chatStore.getMessageById(messageId);
+                if (!existingMessage) {
+                    const toolName = (incomingToolCall as ToolCall | undefined)?.function?.name;
+                    let blocks: MessageBlock[] = incomingToolCall
+                        ? insertToolCallChronologically([], toolCallId, toolName)
+                        : [];
+                    if (stashedExecution) {
+                        blocks = insertCommandExecutionChronologically(blocks, toolCallId);
                     }
-                    if (STREAM_DEBUG_ENABLED) {
-                        streamDebugLog('[stream-debug][ui-recv][reasoning]', {
-                            id: chatEvent.payload.id,
-                            seq: chatEvent.payload.seq,
-                            isFinal: chatEvent.payload.is_final,
-                            length: chatEvent.payload.chunk.length,
-                            preview: streamDebugPreview(chatEvent.payload.chunk),
-                        });
-                    }
-                    messageBufferRef.current?.addReasoningDelta(
-                        chatEvent.payload.id,
-                        chatEvent.payload.seq,
-                        chatEvent.payload.chunk,
-                        chatEvent.payload.is_final,
-                    );
+                    const newMessage: ChatMessage = {
+                        id: messageId,
+                        role: 'Assistant',
+                        content: '',
+                        tool_calls: incomingToolCall
+                            ? [{ ...(incomingToolCall as ToolCall), status: effectiveStatus, result: result ?? undefined }]
+                            : [],
+                        commandExecutions: stashedExecution ? [stashedExecution] : undefined,
+                        blocks,
+                    };
+                    chatStore.updateMessages((messages) => insertAssistantMessageAfterLastUser(messages, newMessage));
                     return;
                 }
 
-                if (chatEvent.type === 'MessageCompleted') {
-                    const { id } = chatEvent.payload;
-                    if (ignoredChatEventIdsRef.current.has(id)) {
-                        return;
-                    }
-                    flushPendingUpdatesImmediately();
-                    const completedAt = Date.now();
-                    const previousStreaming = streamingStatesRef.current.get(id)
-                        ?? messageByIdRef.current.get(id)?.streaming;
-                    if (previousStreaming && !previousStreaming.endTime) {
-                        streamingStatesRef.current.set(id, {
-                            ...previousStreaming,
-                            endTime: completedAt,
-                        });
-                    }
-                    setMessages((messages) => {
-                        let changed = false;
-                        const nextMessages = messages.map((message) => {
-                            if (message.id !== id || !message.streaming || message.streaming.endTime) {
-                                return message;
-                            }
+                chatStore.updateMessageById(messageId, (message) => {
+                    const existingTools = message.tool_calls || [];
+                    const toolIndex = existingTools.findIndex((toolCall) => toolCall.id === toolCallId);
+                    const resolvedToolName = (incomingToolCall as ToolCall | undefined)?.function?.name
+                        ?? existingTools[toolIndex]?.function?.name;
 
-                            changed = true;
-                            return {
-                                ...message,
-                                streaming: {
-                                    ...message.streaming,
-                                    endTime: completedAt,
-                                },
-                            };
-                        });
-                        return changed ? nextMessages : messages;
-                    });
-                    scheduleMessageCompletionCleanup(id);
-                    toolChunkCountsRef.current.clear();
-                    return;
-                }
+                    let nextTools = existingTools;
+                    let nextBlocks = message.blocks || [];
 
-                if (chatEvent.type === 'ToolUpdate') {
-                    const { message_id: messageId, tool_call_id: toolCallId, status, result, tool_call: incomingToolCall } = chatEvent.payload;
-                    if (ignoredChatEventIdsRef.current.has(messageId) || ignoredChatEventIdsRef.current.has(toolCallId)) {
-                        return;
-                    }
-                    toolChunkCountsRef.current.delete(toolCallId);
-                    setToolActivity(null);
-
-                    updateMessages((messages) => {
-                        let existingIndex = messageIndexByIdRef.current.get(messageId) ?? -1;
-                        if (existingIndex >= messages.length || (existingIndex >= 0 && messages[existingIndex]?.id !== messageId)) {
-                            existingIndex = -1;
-                        }
-                        if (existingIndex === -1) {
-                            existingIndex = messages.findIndex((message) => message.id === messageId);
-                        }
-                        if (existingIndex === -1) {
-                            const liveBlocks = blocksRef.current.get(messageId) || [];
-                            const nextBlocks = incomingToolCall
-                                ? insertToolCallBlockPreservingOrder(liveBlocks, toolCallId)
-                                : [...liveBlocks];
-                            const accumulatedContent = accumulatedContentRef.current.id === messageId
-                                ? accumulatedContentRef.current.content
-                                : '';
-                            const normalizedBlocks = accumulatedContent && !isWhitespaceOnly(accumulatedContent)
-                                ? moveExistingContentAfterTools(nextBlocks, accumulatedContent)
-                                : normalizeSplitBlocks(undefined, nextBlocks, accumulatedContent);
-                            blocksRef.current.set(messageId, normalizedBlocks.blocks);
-                            return insertAssistantMessageAfterLastUser(messages, {
-                                id: messageId,
-                                role: 'Assistant',
-                                content: accumulatedContent,
-                                content_before_tools: normalizedBlocks.contentBeforeTools,
-                                content_after_tools: normalizedBlocks.contentAfterTools,
-                                tool_calls: incomingToolCall ? [{ ...(incomingToolCall as ToolCall), status, result: result ?? undefined }] : [],
-                                blocks: normalizedBlocks.blocks,
-                                streaming: accumulatedContent
-                                    ? updateStreamingStateMap(
-                                        streamingStatesRef.current,
-                                        messageId,
-                                        markStreamingToolActivity(streamingStatesRef.current.get(messageId)),
-                                    )
-                                    : undefined,
-                            });
-                        }
-
-                        return messages.map((message) => {
-                            if (message.id !== messageId) {
-                                return message;
-                            }
-
-                            const existingTools = message.tool_calls || [];
-                            const toolIndex = existingTools.findIndex((toolCall) => toolCall.id === toolCallId);
-                            const liveBlocks = blocksRef.current.get(messageId);
-                            const nextBlocks = liveBlocks ? [...liveBlocks] : [...(message.blocks || [])];
-
-                            if (toolIndex >= 0) {
-                                const nextTools = [...existingTools];
-                                nextTools[toolIndex] = {
-                                    ...nextTools[toolIndex],
-                                    ...(incomingToolCall || {}),
-                                    status,
-                                    ...(result ? { result } : {}),
-                                };
-                                const orderedBlocks = insertToolCallBlockPreservingOrder(nextBlocks, toolCallId);
-                                const fullContent = accumulatedContentRef.current.id === messageId
-                                    ? accumulatedContentRef.current.content
-                                    : message.content;
-                                const normalizedBlocks = normalizeSplitBlocks(message, orderedBlocks, fullContent);
-                                blocksRef.current.set(messageId, normalizedBlocks.blocks);
-                                return {
-                                    ...message,
-                                    tool_calls: nextTools,
-                                    content_before_tools: normalizedBlocks.contentBeforeTools,
-                                    content_after_tools: normalizedBlocks.contentAfterTools,
-                                    blocks: normalizedBlocks.blocks,
-                                    streaming: updateStreamingStateMap(
-                                        streamingStatesRef.current,
-                                        messageId,
-                                        markStreamingToolActivity(message.streaming),
-                                    ),
-                                };
-                            }
-
-                            if (!incomingToolCall) {
-                                blocksRef.current.set(messageId, nextBlocks);
-                                return {
-                                    ...message,
-                                    streaming: updateStreamingStateMap(
-                                        streamingStatesRef.current,
-                                        messageId,
-                                        markStreamingToolActivity(message.streaming),
-                                    ),
-                                };
-                            }
-
-                            const orderedBlocks = insertToolCallBlockPreservingOrder(nextBlocks, toolCallId);
-                            const accumulatedContent = accumulatedContentRef.current.id === messageId
-                                ? accumulatedContentRef.current.content
-                                : message.content;
-                            const isFirstToolInsertion = existingTools.length === 0
-                                && message.content_before_tools === undefined
-                                && message.content_after_tools === undefined
-                                && !isWhitespaceOnly(accumulatedContent);
-                            const normalizedBlocks = isFirstToolInsertion
-                                ? moveExistingContentAfterTools(orderedBlocks, accumulatedContent)
-                                : normalizeSplitBlocks(
-                                    {
-                                        ...message,
-                                        content_before_tools: message.content_before_tools !== undefined
-                                            ? message.content_before_tools
-                                            : accumulatedContent,
-                                    },
-                                    orderedBlocks,
-                                    accumulatedContent,
-                                );
-                            blocksRef.current.set(messageId, normalizedBlocks.blocks);
-
-                            return {
-                                ...message,
-                                content_before_tools: normalizedBlocks.contentBeforeTools,
-                                content_after_tools: normalizedBlocks.contentAfterTools,
-                                tool_calls: [
-                                    ...existingTools,
-                                    {
-                                        ...(incomingToolCall as ToolCall),
-                                        status,
-                                        ...(result ? { result } : {}),
-                                    },
-                                ],
-                                blocks: normalizedBlocks.blocks,
-                                streaming: updateStreamingStateMap(
-                                    streamingStatesRef.current,
-                                    messageId,
-                                    markStreamingToolActivity(message.streaming),
-                                ),
-                            };
-                        });
-                    });
-                    return;
-                }
-
-                if (chatEvent.type === 'ToolActivity') {
-                    const { tool_name: toolName, file_path: filePath, action, tool_call_id: toolCallId } = chatEvent.payload;
-                    const key = toolCallId || `${toolName}:${filePath}`;
-                    const now = Date.now();
-                    let tracked = toolChunkCountsRef.current.get(key);
-                    if (!tracked) {
-                        tracked = { chunkCount: 0, startedAt: now, lastChunkAt: now };
-                    }
-                    if (action === 'streaming') {
-                        tracked = {
-                            chunkCount: tracked.chunkCount + 1,
-                            startedAt: tracked.startedAt,
-                            lastChunkAt: now,
+                    if (toolIndex >= 0) {
+                        nextTools = existingTools.slice();
+                        nextTools[toolIndex] = {
+                            ...existingTools[toolIndex],
+                            ...(incomingToolCall || {}),
+                            status: effectiveStatus,
+                            ...(result ? { result } : {}),
                         };
-                        toolChunkCountsRef.current.set(key, tracked);
-                    } else {
-                        tracked = {
-                            chunkCount: tracked.chunkCount,
-                            startedAt: tracked.startedAt,
-                            lastChunkAt: now,
-                        };
+                        nextBlocks = insertToolCallChronologically(nextBlocks, toolCallId, resolvedToolName);
+                    } else if (incomingToolCall) {
+                        nextTools = [
+                            ...existingTools,
+                            {
+                                ...(incomingToolCall as ToolCall),
+                                status: effectiveStatus,
+                                ...(result ? { result } : {}),
+                            },
+                        ];
+                        nextBlocks = insertToolCallChronologically(nextBlocks, toolCallId, resolvedToolName);
                     }
 
-                    setToolActivity({
-                        toolName,
-                        filePath,
-                        action,
-                        toolCallId,
+                    let nextExecutions = message.commandExecutions;
+                    if (stashedExecution) {
+                        const executions = [...(message.commandExecutions || [])];
+                        const execIdx = executions.findIndex((item) => item.id === toolCallId);
+                        if (execIdx >= 0) {
+                            executions[execIdx] = stashedExecution;
+                        } else {
+                            executions.push(stashedExecution);
+                        }
+                        nextExecutions = executions;
+                        nextBlocks = insertCommandExecutionChronologically(nextBlocks, toolCallId);
+                    }
+
+                    return {
+                        ...message,
+                        tool_calls: nextTools,
+                        commandExecutions: nextExecutions,
+                        blocks: nextBlocks,
+                        streaming: markStreamingToolActivity(message.streaming),
+                    };
+                });
+                return;
+            }
+
+            if (chatEvent.type === 'ToolActivity') {
+                const { tool_name: toolName, file_path: filePath, action, tool_call_id: toolCallId } = chatEvent.payload;
+                const key = toolCallId || `${toolName}:${filePath}`;
+                const now = Date.now();
+                let tracked = toolChunkCountsRef.current.get(key);
+                if (!tracked) {
+                    tracked = { chunkCount: 0, startedAt: now, lastChunkAt: now };
+                }
+                if (action === 'streaming') {
+                    tracked = {
+                        chunkCount: tracked.chunkCount + 1,
+                        startedAt: tracked.startedAt,
+                        lastChunkAt: now,
+                    };
+                    toolChunkCountsRef.current.set(key, tracked);
+                } else {
+                    tracked = {
                         chunkCount: tracked.chunkCount,
                         startedAt: tracked.startedAt,
-                        lastChunkAt: tracked.lastChunkAt,
-                    });
-                    if (action === 'streaming' && toolCallId) {
-                        updateMessages((messages) => {
-                            let changed = false;
-                            const nextMessages = messages.map((message) => {
-                                if (
-                                    message.id
-                                    && message.streaming
-                                    && message.streaming.activeKind !== 'tool'
-                                    && message.tool_calls?.some((toolCall) => toolCall.id === toolCallId)
-                                ) {
-                                    const streaming = updateStreamingStateMap(
-                                        streamingStatesRef.current,
-                                        message.id,
-                                        markStreamingToolActivity(message.streaming),
-                                    );
-                                    changed = true;
-                                    return { ...message, streaming };
-                                }
-                                return message;
-                            });
-
-                            return changed ? nextMessages : messages;
-                        });
-                    }
-                    dispatch({
-                        type: 'chat-activity/upsert',
-                        activity: {
-                            id: key,
-                            kind: 'tool',
-                            toolName,
-                            action,
-                            ...(toolCallId ? { toolCallId } : {}),
-                            ...(filePath ? { filePath } : {}),
-                            detail: filePath || action,
-                            status: action === 'streaming' ? 'executing' : 'complete',
-                            startedAt: tracked.startedAt,
-                            updatedAt: tracked.lastChunkAt,
-                        },
-                    });
-
-                    if (action !== 'streaming') {
-                        toolChunkCountsRef.current.delete(key);
-                        const timer = window.setTimeout(() => {
-                            const current = toolActivityRef.current;
-                            if (!current) {
-                                return;
-                            }
-                            const currentKey = current.toolCallId || `${current.toolName}:${current.filePath}`;
-                            if (currentKey === key) {
-                                setToolActivity(null);
-                            }
-                        }, 2000);
-                        pendingTimeoutsRef.current.push(timer);
-                    }
-                    return;
+                        lastChunkAt: now,
+                    };
                 }
-            });
+
+                setToolActivity({
+                    toolName,
+                    filePath,
+                    action,
+                    toolCallId,
+                    chunkCount: tracked.chunkCount,
+                    startedAt: tracked.startedAt,
+                    lastChunkAt: tracked.lastChunkAt,
+                });
+
+                if (action === 'streaming' && toolCallId) {
+                    const ownerId = chatStore.getToolCallOwnerMessageId(toolCallId);
+                    if (ownerId) {
+                        chatStore.updateMessageById(ownerId, (message) => (
+                            message.streaming && message.streaming.activeKind !== 'tool'
+                                ? { ...message, streaming: markStreamingToolActivity(message.streaming) }
+                                : message
+                        ));
+                    }
+                }
+
+                if (action !== 'streaming') {
+                    toolChunkCountsRef.current.delete(key);
+                    const timer = window.setTimeout(() => {
+                        const current = chatStore.getState().toolActivity;
+                        if (!current) {
+                            return;
+                        }
+                        const currentKey = current.toolCallId || `${current.toolName}:${current.filePath}`;
+                        if (currentKey === key) {
+                            setToolActivity(null);
+                        }
+                    }, 2000);
+                    pendingTimeoutsRef.current.push(timer);
+                }
+            }
+        });
+
         return () => {
             unlistenDone();
             unlistenError();
@@ -2100,79 +1720,31 @@ export function useChatV2(options: UseChatV2Options = {}) {
             }
             clearPendingTimers();
         };
-    }, [applyDeferredRunCommandCompletion, cancelMessageCompletionCleanup, clearPendingTimers, finalizeActiveStreamingMessages, flushPendingUpdates, flushPendingUpdatesImmediately, queueMessageUpdate, scheduleMessageCompletionCleanup, setMessages, setToolActivity, updateMessages, updateToolCallsStatusLocally]);
+    }, [
+        cancelMessageCompletionCleanup,
+        cancelTodoSummaryTimer,
+        clearPendingTimers,
+        finalizeActiveStreamingMessages,
+        flushPendingDeltasImmediately,
+        scheduleCompletedPlanSummary,
+        scheduleFlush,
+        scheduleMessageCompletionCleanup,
+        setToolActivity,
+        updateToolCallsStatusLocally,
+    ]);
 
-    const dispatchToBackend = useCallback(async (text: string, attachments?: ImageAttachment[], mentions?: ComposerMention[], mode?: ChatMode, resources?: ResourceAttachment[]): Promise<boolean> => {
-        try {
-            dispatchInFlightRef.current = true;
-            dispatch({ type: 'loading/set', loading: true });
-            dispatch({ type: 'error/set', error: null });
+    const sendMessage = useCallback((
+        text: string,
+        attachments?: ImageAttachment[],
+        mentions?: ComposerMention[],
+        mode?: ChatMode,
+        resources?: ResourceAttachment[],
+    ) => {
+        const snapshot = chatStore.getState();
+        const requestMode = mode ?? snapshot.chatMode;
+        const request: QueuedRequest = { text, attachments, resources, mentions, mode: requestMode };
 
-            const context = await requestFreshEditorContext();
-            await BladeDispatcher.chat({
-                type: 'SendMessage',
-                payload: {
-                    content: text,
-                    model: selectedModelIdRef.current,
-                    images: attachments?.map((attachment) => ({
-                        data: attachment.data,
-                        mime_type: attachment.mime_type,
-                        name: attachment.name,
-                        size: attachment.size,
-                    })),
-                    context,
-                    mentions: toChatMentions(mentions),
-                    resources: resources?.map(({ server, name, uri, mime_type, text, truncated }) => ({ server, name, uri, mime_type: mime_type ?? null, text, truncated })),
-                    mode: mode ?? chatModeRef.current,
-                },
-            });
-            firstDispatchRef.current = false;
-            return true;
-        } catch (error) {
-            console.error('[useChatV2] Failed to send message:', error);
-            dispatchInFlightRef.current = false;
-            dispatch({ type: 'error/set', error: error instanceof Error ? error.message : String(error) });
-            dispatch({ type: 'loading/set', loading: false });
-            return false;
-        }
-    }, [requestFreshEditorContext, toChatMentions]);
-
-    useEffect(() => {
-        if (state.loading || dispatchInFlightRef.current || state.messageQueue.length === 0) {
-            return;
-        }
-        const nextMessage = state.messageQueue[0];
-        if (blockedQueuedRequestRef.current === nextMessage) {
-            return;
-        }
-        dispatchInFlightRef.current = true;
-        void (async () => {
-            // Add user message to UI before dispatching from queue
-            const userMessage: ChatMessage = {
-                id: crypto.randomUUID(),
-                role: 'User',
-                content: nextMessage.text,
-                images: nextMessage.attachments,
-                resources: nextMessage.resources?.map(toChatResource),
-                mentions: nextMessage.mentions,
-            };
-            updateMessages((messages) => [...messages, userMessage]);
-
-            const accepted = await dispatchToBackend(nextMessage.text, nextMessage.attachments, nextMessage.mentions, nextMessage.mode, nextMessage.resources);
-            if (accepted) {
-                blockedQueuedRequestRef.current = null;
-                dispatch({ type: 'queue/shift' });
-            } else {
-                blockedQueuedRequestRef.current = nextMessage;
-            }
-        })();
-    }, [dispatchToBackend, state.loading, state.messageQueue, updateMessages]);
-
-    const sendMessage = useCallback((text: string, attachments?: ImageAttachment[], mentions?: ComposerMention[], mode?: ChatMode, resources?: ResourceAttachment[]) => {
-        const requestMode = mode ?? chatModeRef.current;
-        const request = { text, attachments, resources, mentions, mode: requestMode };
-
-        if (!loadingRef.current && !dispatchInFlightRef.current && messageQueueRef.current.length === 0) {
+        if (!snapshot.loading && !dispatchInFlightRef.current && snapshot.messageQueue.length === 0) {
             const userMessage: ChatMessage = {
                 id: crypto.randomUUID(),
                 role: 'User',
@@ -2181,47 +1753,59 @@ export function useChatV2(options: UseChatV2Options = {}) {
                 resources: request.resources?.map(toChatResource),
                 mentions: request.mentions,
             };
-            updateMessages((messages) => [...messages, userMessage]);
+            chatStore.updateMessages((messages) => [...messages, userMessage]);
             void dispatchToBackend(request.text, request.attachments, request.mentions, request.mode, request.resources);
             return;
         }
 
         blockedQueuedRequestRef.current = null;
-        dispatch({ type: 'queue/enqueue', request });
-    }, [dispatchToBackend, updateMessages]);
+        chatStore.enqueueRequest(request);
+        tryDrainMessageQueue();
+    }, [dispatchToBackend, tryDrainMessageQueue]);
+
+    const setSelectedModelId = useCallback(async (modelId: string) => {
+        await syncSelectedModel(modelId, true);
+    }, [syncSelectedModel]);
 
     const setChatMode = useCallback((mode: ChatMode) => {
-        dispatch({ type: 'mode/set', mode });
+        chatStore.setChatMode(mode);
     }, []);
 
     const deleteQueuedRequest = useCallback((index: number) => {
-        dispatch({ type: 'queue/delete', index });
-    }, []);
+        blockedQueuedRequestRef.current = null;
+        chatStore.deleteQueuedRequest(index);
+        tryDrainMessageQueue();
+    }, [tryDrainMessageQueue]);
 
     const editLastUserMessage = useCallback(async (): Promise<QueuedRequest | null> => {
-        if (state.loading || dispatchInFlightRef.current) {
+        if (chatStore.getState().loading || dispatchInFlightRef.current) {
             try {
                 await BladeDispatcher.chat({ type: 'StopGeneration', payload: {} });
             } catch (error) {
                 console.error('[useChatV2] Failed to stop generation before message edit:', error);
             }
             dispatchInFlightRef.current = false;
-            dispatch({ type: 'loading/set', loading: false });
+            chatStore.setLoading(false);
         }
 
-        const messages = messagesRef.current;
-        const userIndex = [...messages].reverse().findIndex((message) => message.role === 'User');
-        if (userIndex === -1) {
+        const messages = chatStore.getState().messages;
+        let messageIndex = -1;
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+            if (messages[i].role === 'User') {
+                messageIndex = i;
+                break;
+            }
+        }
+        if (messageIndex === -1) {
             return null;
         }
 
-        const messageIndex = messages.length - 1 - userIndex;
         const message = messages[messageIndex];
         const request: QueuedRequest = {
             text: message.content,
             attachments: message.images?.filter(isImageAttachment),
             mentions: message.mentions,
-            mode: chatModeRef.current,
+            mode: chatStore.getState().chatMode,
         };
 
         try {
@@ -2232,7 +1816,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
             });
         } catch (error) {
             console.error('[useChatV2] Failed to truncate conversation for message edit:', error);
-            dispatch({ type: 'error/set', error: error instanceof Error ? error.message : String(error) });
+            chatStore.setError(error instanceof Error ? error.message : String(error));
             return null;
         }
 
@@ -2245,22 +1829,22 @@ export function useChatV2(options: UseChatV2Options = {}) {
             });
         });
         resetStreamingState();
-        dispatch({ type: 'messages/replace', messages: messages.slice(0, messageIndex) });
-        dispatch({ type: 'chat-activity/clear' });
-        dispatch({ type: 'todos/set', todos: [] });
-        dispatch({ type: 'queue/clear' });
-        dispatch({ type: 'pending-actions/set', actions: null });
-        dispatch({ type: 'pending-approval-request/set', request: null });
-        dispatch({ type: 'waiting-for-approval/set', waiting: false });
+        chatStore.setMessages(messages.slice(0, messageIndex));
+        chatStore.setActiveTodos([]);
+        chatStore.clearQueue();
+        chatStore.setPendingActions(null);
+        chatStore.setPendingApprovalRequest(null);
+        chatStore.setWaitingForApproval(false);
         return request;
-    }, [resetStreamingState, state.loading]);
+    }, [resetStreamingState]);
 
     const stopGeneration = useCallback(async () => {
+        const snapshot = chatStore.getState();
         const inFlightToolCallIds = Array.from(new Set([
-            ...messagesRef.current.flatMap((message) => (message.tool_calls || [])
+            ...snapshot.messages.flatMap((message) => (message.tool_calls || [])
                 .filter((toolCall) => toolCall.status === undefined || toolCall.status === 'pending' || toolCall.status === 'executing')
                 .map((toolCall) => toolCall.id)),
-            ...(pendingActionsRef.current?.map((action) => action.id) || []),
+            ...(snapshot.pendingActions?.map((action) => action.id) || []),
         ]));
 
         if (inFlightToolCallIds.length > 0) {
@@ -2270,18 +1854,19 @@ export function useChatV2(options: UseChatV2Options = {}) {
         toolChunkCountsRef.current.clear();
         setToolActivity(null);
         blockedQueuedRequestRef.current = null;
-        dispatch({ type: 'pending-actions/set', actions: null });
-        dispatch({ type: 'pending-approval-request/set', request: null });
-        dispatch({ type: 'waiting-for-approval/set', waiting: false });
+        chatStore.setPendingActions(null);
+        chatStore.setPendingApprovalRequest(null);
+        chatStore.setWaitingForApproval(false);
 
         try {
             await BladeDispatcher.chat({ type: 'StopGeneration', payload: {} });
             dispatchInFlightRef.current = false;
-            dispatch({ type: 'loading/set', loading: false });
+            chatStore.setLoading(false);
+            tryDrainMessageQueue();
         } catch (error) {
             console.error('[useChatV2] Failed to stop generation:', error);
         }
-    }, [markToolCallsSkippedLocally, setToolActivity]);
+    }, [markToolCallsSkippedLocally, setToolActivity, tryDrainMessageQueue]);
 
     const approveTool = useCallback(async (approved: boolean) => {
         try {
@@ -2296,12 +1881,12 @@ export function useChatV2(options: UseChatV2Options = {}) {
 
     const approveToolDecision = useCallback(async (decision: string) => {
         try {
-            const pendingIds = pendingActionsRef.current?.map((action) => action.id) || [];
+            const pendingIds = chatStore.getState().pendingActions?.map((action) => action.id) || [];
             if (decision === 'reject' && pendingIds.length > 0) {
                 markToolCallsSkippedLocally(pendingIds);
             }
-            dispatch({ type: 'pending-actions/set', actions: null });
-            dispatch({ type: 'waiting-for-approval/set', waiting: false });
+            chatStore.setPendingActions(null);
+            chatStore.setWaitingForApproval(false);
             await BladeDispatcher.workflow({
                 type: 'ApproveToolDecision',
                 payload: { decision },
@@ -2312,7 +1897,7 @@ export function useChatV2(options: UseChatV2Options = {}) {
     }, [markToolCallsSkippedLocally]);
 
     const respondToApprovalRequest = useCallback(async (approved: boolean) => {
-        const request = pendingApprovalRequestRef.current;
+        const request = chatStore.getState().pendingApprovalRequest;
         if (!request) {
             return;
         }
@@ -2323,8 +1908,8 @@ export function useChatV2(options: UseChatV2Options = {}) {
             markToolCallsSkippedLocally([request.toolCallId], i18n.t('toolCall.deniedByUser', { defaultValue: 'Denied by user' }));
         }
 
-        dispatch({ type: 'pending-approval-request/set', request: null });
-        dispatch({ type: 'waiting-for-approval/set', waiting: false });
+        chatStore.setPendingApprovalRequest(null);
+        chatStore.setWaitingForApproval(false);
 
         try {
             await invoke('send_approval_response', {
@@ -2340,10 +1925,8 @@ export function useChatV2(options: UseChatV2Options = {}) {
 
     const skipSingleCommand = useCallback(async (callId: string) => {
         markToolCallsSkippedLocally([callId]);
-        dispatch({
-            type: 'pending-actions/set',
-            actions: pendingActionsRef.current?.filter((action) => action.id !== callId) || null,
-        });
+        const currentPending = chatStore.getState().pendingActions;
+        chatStore.setPendingActions(currentPending?.filter((action) => action.id !== callId) || null);
         try {
             await invoke('approve_single_command', { callId, approved: false });
         } catch (error) {
@@ -2353,10 +1936,8 @@ export function useChatV2(options: UseChatV2Options = {}) {
 
     const approveSingleCommand = useCallback(async (callId: string) => {
         markToolCallsExecutingLocally([callId]);
-        dispatch({
-            type: 'pending-actions/set',
-            actions: pendingActionsRef.current?.filter((action) => action.id !== callId) || null,
-        });
+        const currentPending = chatStore.getState().pendingActions;
+        chatStore.setPendingActions(currentPending?.filter((action) => action.id !== callId) || null);
         try {
             await invoke('approve_single_command', { callId, approved: true });
         } catch (error) {
@@ -2368,17 +1949,16 @@ export function useChatV2(options: UseChatV2Options = {}) {
         try {
             await BladeDispatcher.chat({
                 type: 'NewConversation',
-                payload: { model: selectedModelIdRef.current },
+                payload: { model: chatStore.getState().selectedModelId },
             });
             resetStreamingState();
             firstDispatchRef.current = true;
-            dispatch({ type: 'messages/replace', messages: [] });
-            dispatch({ type: 'chat-activity/clear' });
-                dispatch({ type: 'todos/set', todos: [] });
-            dispatch({ type: 'queue/clear' });
-            dispatch({ type: 'pending-actions/set', actions: null });
-            dispatch({ type: 'pending-approval-request/set', request: null });
-            dispatch({ type: 'waiting-for-approval/set', waiting: false });
+            chatStore.setMessages([]);
+            chatStore.setActiveTodos([]);
+            chatStore.clearQueue();
+            chatStore.setPendingActions(null);
+            chatStore.setPendingApprovalRequest(null);
+            chatStore.setWaitingForApproval(false);
         } catch (error) {
             console.error('[useChatV2] Failed to start new conversation:', error);
         }
@@ -2396,64 +1976,35 @@ export function useChatV2(options: UseChatV2Options = {}) {
         resetStreamingState();
         firstDispatchRef.current = true;
         replaceMessagesPreservingImagePreviews(messages);
-        dispatch({ type: 'chat-activity/clear' });
-        dispatch({ type: 'todos/set', todos: [] });
-        dispatch({ type: 'queue/clear' });
-        dispatch({ type: 'pending-actions/set', actions: null });
-        dispatch({ type: 'pending-approval-request/set', request: null });
-        dispatch({ type: 'waiting-for-approval/set', waiting: false });
+        chatStore.setActiveTodos([]);
+        chatStore.clearQueue();
+        chatStore.setPendingActions(null);
+        chatStore.setPendingApprovalRequest(null);
+        chatStore.setWaitingForApproval(false);
     }, [replaceMessagesPreservingImagePreviews, resetStreamingState]);
 
     const setConversation = useCallback((messages: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => {
         if (typeof messages === 'function') {
-            setMessages(messages);
+            chatStore.updateMessages(messages);
             return;
         }
         replaceMessagesPreservingImagePreviews(messages);
-    }, [replaceMessagesPreservingImagePreviews, setMessages]);
+    }, [replaceMessagesPreservingImagePreviews]);
 
     const setActiveTodos = useCallback((value: TodoItem[] | ((current: TodoItem[]) => TodoItem[])) => {
         if (typeof value === 'function') {
-            dispatch({ type: 'todos/set', todos: value(activeTodosRef.current) });
+            chatStore.setActiveTodos(value(chatStore.getState().activeTodos));
             return;
         }
-        dispatch({ type: 'todos/set', todos: value });
+        chatStore.setActiveTodos(value);
     }, []);
 
-    // Hide local models the user has unchecked in Settings -> Local AI (cloud models
-    // and the currently-selected model are always kept visible).
-    const visibleModels = useMemo(() => {
-        if (hiddenLocalModels.length === 0) {
-            return state.models;
-        }
-        const hidden = new Set(hiddenLocalModels);
-        return state.models.filter((model) => {
-            const isLocal = model.provider === 'ollama' || model.provider === 'openai-compat';
-            if (!isLocal) {
-                return true;
-            }
-            if (model.id === state.selectedModelId) {
-                return true;
-            }
-            return !hidden.has(model.id);
-        });
-    }, [state.models, hiddenLocalModels, state.selectedModelId]);
-
-    return {
-        messages: state.messages,
-        loading: state.loading,
-        error: state.error,
+    return useMemo<ChatRuntimeActions>(() => ({
         sendMessage,
         stopGeneration,
-        models: visibleModels,
         refreshModels,
-        selectedModelId: state.selectedModelId,
         setSelectedModelId,
-        chatMode: state.chatMode,
         setChatMode,
-        pendingActions: state.pendingActions,
-        pendingApprovalRequest: state.pendingApprovalRequest,
-        waitingForApproval: state.waitingForApproval,
         approveTool,
         approveToolDecision,
         respondToApprovalRequest,
@@ -2463,12 +2014,26 @@ export function useChatV2(options: UseChatV2Options = {}) {
         undoTool,
         setConversation,
         loadConversation,
-        toolActivity: state.toolActivity,
-        chatActivities: state.chatActivities,
-        activeTodos: state.activeTodos,
         setActiveTodos,
-        messageQueue: state.messageQueue,
         deleteQueuedRequest,
         editLastUserMessage,
-    };
+    }), [
+        approveSingleCommand,
+        approveTool,
+        approveToolDecision,
+        deleteQueuedRequest,
+        editLastUserMessage,
+        loadConversation,
+        newConversation,
+        refreshModels,
+        respondToApprovalRequest,
+        sendMessage,
+        setActiveTodos,
+        setChatMode,
+        setConversation,
+        setSelectedModelId,
+        skipSingleCommand,
+        stopGeneration,
+        undoTool,
+    ]);
 }

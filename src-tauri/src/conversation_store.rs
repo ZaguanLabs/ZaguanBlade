@@ -83,6 +83,8 @@ pub struct SerializableChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_after_tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<crate::protocol::MessageBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_activity: Option<crate::integrations::acp_session::AgentActivity>,
 }
 
@@ -107,6 +109,7 @@ impl From<&ChatMessage> for SerializableChatMessage {
             progress: msg.progress.clone(),
             content_before_tools: msg.content_before_tools.clone(),
             content_after_tools: msg.content_after_tools.clone(),
+            blocks: msg.blocks.clone(),
             agent_activity: msg.agent_activity.clone(),
         }
     }
@@ -133,6 +136,7 @@ impl From<ChatMessage> for SerializableChatMessage {
             progress: msg.progress,
             content_before_tools: msg.content_before_tools,
             content_after_tools: msg.content_after_tools,
+            blocks: msg.blocks,
             agent_activity: msg.agent_activity,
         }
     }
@@ -163,6 +167,7 @@ impl From<SerializableChatMessage> for ChatMessage {
         chat_msg.progress = msg.progress;
         chat_msg.content_before_tools = msg.content_before_tools;
         chat_msg.content_after_tools = msg.content_after_tools;
+        chat_msg.blocks = msg.blocks;
         chat_msg.agent_activity = msg.agent_activity;
         chat_msg
     }

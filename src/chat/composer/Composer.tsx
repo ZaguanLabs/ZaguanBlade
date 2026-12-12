@@ -44,7 +44,7 @@ function collectMentions(text: string, selected: Record<string, WorkspacePathMat
         .map((entry) => ({ kind: 'path' as const, path: entry.path, is_dir: entry.is_dir }));
 }
 
-export const Composer: React.FC<ComposerProps> = ({
+const ComposerComponent: React.FC<ComposerProps> = ({
     onSend,
     onStop,
     disabled,
@@ -428,3 +428,5 @@ export const Composer: React.FC<ComposerProps> = ({
         </>
     );
 };
+
+export const Composer = React.memo(ComposerComponent);

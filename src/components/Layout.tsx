@@ -15,7 +15,8 @@ import { ShutdownDialogs } from './layout/ShutdownDialogs';
 import { useStartupBootstrap } from '../contexts/StartupBootstrapContext';
 import { EditorProvider, useEditorActions } from '../contexts/EditorContext';
 import { useUncommittedChanges } from '../hooks/useUncommittedChanges';
-import { useChatV2 } from '../hooks/useChatV2';
+import { useChatV2, type ChatRuntimeActions } from '../hooks/useChatV2';
+import { chatStore, useChatSelectedModelId } from '../chat/store/chatStore';
 import { useProjectState, type ProjectState } from '../hooks/useProjectState';
 import { useWarmup, type EditorWarmupSnapshot } from '../hooks/useWarmup';
 import { useGitStatus } from '../hooks/useGitStatus';
@@ -24,7 +25,7 @@ import { useResizeHandlers } from '../hooks/useResizeHandlers';
 import { useLayoutEvents } from '../hooks/useLayoutEvents';
 import { readDebugFlag, readDebugSurfaceFlag } from '../utils/debugFlags';
 import { useSymbolsIndexStatus } from '../hooks/useSymbolsIndexStatus';
-import type { ChatMessage, ChatMode, ModelInfo } from '../types/chat';
+import type { ChatMessage, ModelInfo } from '../types/chat';
 import type { BackendSettings } from '../types/settings';
 import type { IndexHealthSnapshot } from '../types/blade';
 import type { UncommittedChange } from '../types/uncommitted';
@@ -116,16 +117,12 @@ function findMatchingChangeRange(
     };
 }
 
-function useNoopChat() {
-    const [messages, setMessages] = useState<any[]>([]);
-    const [selectedModelId, setSelectedModelId] = useState<string>('disabled');
-    const [chatMode, setChatMode] = useState<ChatMode>('planning');
-    const [activeTodos, setActiveTodos] = useState<any[]>([]);
-    const [messageQueue, setMessageQueue] = useState<any[]>([]);
-
-    const sendMessage = useCallback(() => Promise.resolve(), []);
+function useNoopChat(): ChatRuntimeActions {
+    const sendMessage = useCallback(() => undefined, []);
     const stopGeneration = useCallback(() => Promise.resolve(), []);
     const refreshModels = useCallback(() => Promise.resolve<ModelInfo[]>([]), []);
+    const setSelectedModelId = useCallback(() => Promise.resolve(), []);
+    const setChatMode = useCallback(() => undefined, []);
     const approveTool = useCallback(() => Promise.resolve(), []);
     const approveToolDecision = useCallback(() => Promise.resolve(), []);
     const respondToApprovalRequest = useCallback(() => Promise.resolve(), []);
@@ -133,27 +130,18 @@ function useNoopChat() {
     const skipSingleCommand = useCallback(() => Promise.resolve(), []);
     const newConversation = useCallback(() => Promise.resolve(), []);
     const undoTool = useCallback(() => Promise.resolve(), []);
-    const loadConversation = useCallback(() => Promise.resolve(), []);
+    const setConversation = useCallback(() => undefined, []);
+    const loadConversation = useCallback(() => undefined, []);
+    const setActiveTodos = useCallback(() => undefined, []);
     const editLastUserMessage = useCallback(() => Promise.resolve(null), []);
-    const deleteQueuedRequest = useCallback((index: number) => {
-        setMessageQueue(prev => prev.filter((_, currentIndex) => currentIndex !== index));
-    }, []);
+    const deleteQueuedRequest = useCallback(() => undefined, []);
 
-    return {
-        messages,
-        loading: false,
-        error: null as string | null,
+    return useMemo<ChatRuntimeActions>(() => ({
         sendMessage,
         stopGeneration,
-        models: [],
         refreshModels,
-        selectedModelId,
         setSelectedModelId,
-        chatMode,
         setChatMode,
-        pendingActions: null,
-        pendingApprovalRequest: null,
-        waitingForApproval: false,
         approveTool,
         approveToolDecision,
         respondToApprovalRequest,
@@ -161,16 +149,30 @@ function useNoopChat() {
         skipSingleCommand,
         newConversation,
         undoTool,
-        setConversation: setMessages,
+        setConversation,
         loadConversation,
-        toolActivity: null,
-        chatActivities: [],
-        activeTodos,
         setActiveTodos,
-        messageQueue,
         deleteQueuedRequest,
         editLastUserMessage,
-    };
+    }), [
+        approveSingleCommand,
+        approveTool,
+        approveToolDecision,
+        deleteQueuedRequest,
+        editLastUserMessage,
+        loadConversation,
+        newConversation,
+        refreshModels,
+        respondToApprovalRequest,
+        sendMessage,
+        setActiveTodos,
+        setChatMode,
+        setConversation,
+        setSelectedModelId,
+        skipSingleCommand,
+        stopGeneration,
+        undoTool,
+    ]);
 }
 
 function useNoopTabManager(
@@ -495,7 +497,8 @@ const AppLayoutInner: React.FC = () => {
         [],
     );
     const chat = useChatForLayout({ autoApproveRunCommands, getActiveBufferContent: getActiveBufferContentForChat });
-    const [wasStoppedByUser, setWasStoppedByUser] = useState(false);
+    const selectedModelId = useChatSelectedModelId();
+    const wasStoppedByUserRef = useRef(false);
     const {
         changes: uncommittedChanges,
         acceptFile: acceptFileChange,
@@ -522,7 +525,6 @@ const AppLayoutInner: React.FC = () => {
     } = useGitStatusForLayout({ includeFiles: isGitSidebarVisible });
     const gitChangedCount = gitStatus?.changedCount ?? 0;
     const {
-        selectedModelId,
         setSelectedModelId,
         refreshModels,
         stopGeneration: stopChatGeneration,
@@ -531,7 +533,7 @@ const AppLayoutInner: React.FC = () => {
     const terminalPaneRef = useRef<TerminalPaneHandle>(null);
 
     const handleStopGeneration = useCallback(async () => {
-        setWasStoppedByUser(true);
+        wasStoppedByUserRef.current = true;
         await stopChatGeneration();
     }, [stopChatGeneration]);
 
@@ -1255,16 +1257,19 @@ const AppLayoutInner: React.FC = () => {
             getSnapshot: getWarmupEditorSnapshot,
         });
 
+    // Finalize research activities when chat loading transitions, subscribed
+    // imperatively so chat streaming/loading changes never re-render Layout.
     useEffect(() => {
-        if (chat.loading) {
-            setWasStoppedByUser(false);
-        }
-    }, [chat.loading]);
-
-    // Finalize research activities when chat stops loading
-    useEffect(() => {
-        finalizeResearchActivities(chat.loading, wasStoppedByUser);
-    }, [chat.loading, wasStoppedByUser, finalizeResearchActivities]);
+        const syncLoading = () => {
+            const isLoading = chatStore.getState().loading;
+            if (isLoading) {
+                wasStoppedByUserRef.current = false;
+            }
+            finalizeResearchActivities(isLoading, wasStoppedByUserRef.current);
+        };
+        syncLoading();
+        return chatStore.subscribeSlice('loading', syncLoading);
+    }, [finalizeResearchActivities]);
 
     // Measure editor column width so AppBar can constrain the tab strip to it
     const [editorColumnWidth, setEditorColumnWidth] = useState<number | undefined>(undefined);
@@ -1588,13 +1593,14 @@ const AppLayoutInner: React.FC = () => {
                                 onPush={pushGit}
                                 onDiff={diffGit}
                                 onGenerateCommitMessage={async () => {
-                                    const hasValidModel = chat.models.some(
-                                        (m) => m.id === selectedModelId || m.api_id === selectedModelId
+                                    const { models, selectedModelId: currentModelId } = chatStore.getState();
+                                    const hasValidModel = models.some(
+                                        (m) => m.id === currentModelId || m.api_id === currentModelId
                                     );
                                     if (!hasValidModel) {
                                         throw new Error(t('errors.noModelSelected'));
                                     }
-                                    return generateGitCommitMessage(selectedModelId);
+                                    return generateGitCommitMessage(currentModelId);
                                 }}
                                 onCommitPreflight={commitPreflightGit}
                             />
@@ -1744,18 +1750,10 @@ const AppLayoutInner: React.FC = () => {
                         >
                             <Suspense fallback={<div className="flex-1 bg-(--bg-panel) h-full w-full" />}>
                                 <ChatPanelV3
-                                    messages={chat.messages}
-                                    loading={chat.loading}
-                                    error={chat.error}
                                     sendMessage={chat.sendMessage}
                                     stopGeneration={handleStopGeneration}
-                                    models={chat.models}
-                                    selectedModelId={chat.selectedModelId}
                                     setSelectedModelId={chat.setSelectedModelId}
-                                    chatMode={chat.chatMode}
                                     setChatMode={chat.setChatMode}
-                                    pendingActions={chat.pendingActions}
-                                    pendingApprovalRequest={chat.pendingApprovalRequest}
                                     approveToolDecision={chat.approveToolDecision}
                                     respondToApprovalRequest={chat.respondToApprovalRequest}
                                     approveSingleCommand={chat.approveSingleCommand}
@@ -1771,10 +1769,6 @@ const AppLayoutInner: React.FC = () => {
                                     uncommittedChanges={uncommittedChanges}
                                     onAcceptAllChanges={acceptAllChanges}
                                     onRejectAllChanges={rejectAllChanges}
-                                    toolActivity={chat.toolActivity}
-                                    chatActivities={chat.chatActivities}
-                                    activeTodos={chat.activeTodos}
-                                    queuedRequests={chat.messageQueue}
                                     deleteQueuedRequest={chat.deleteQueuedRequest}
                                     editLastUserMessage={chat.editLastUserMessage}
                                     onImplementPlan={handleImplementPlan}

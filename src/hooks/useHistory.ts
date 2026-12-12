@@ -37,6 +37,7 @@ function mapHistoryMessage(msg: HistoryMessage | any): ChatMessage {
         progress: msg.progress,
         content_before_tools: msg.content_before_tools,
         content_after_tools: msg.content_after_tools,
+        blocks: Array.isArray(msg.blocks) ? msg.blocks : undefined,
         agent_activity: msg.agent_activity,
         commandExecutions,
     };

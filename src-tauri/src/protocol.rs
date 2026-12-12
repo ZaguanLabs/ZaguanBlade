@@ -40,6 +40,15 @@ pub struct ChatResource {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageBlock {
+    Text { id: String, content: String },
+    Reasoning { id: String, content: String },
+    ToolCall { id: String },
+    CommandExecution { id: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Option<String>,
@@ -63,6 +72,10 @@ pub struct ChatMessage {
     pub content_before_tools: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_after_tools: Option<String>,
+    /// Chronological ordered display blocks persisted so reloaded history
+    /// reproduces multi-step reasoning/text/tool interleaving faithfully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<MessageBlock>>,
     /// What an ACP agent reported during this turn. Display only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_activity: Option<crate::integrations::acp_session::AgentActivity>,
@@ -84,8 +97,60 @@ impl ChatMessage {
             progress: None,
             content_before_tools: None,
             content_after_tools: None,
+            blocks: None,
             agent_activity: None,
         }
+    }
+
+    /// Append a streamed text chunk in strict chronological order.
+    pub fn append_text_block(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let blocks = self.blocks.get_or_insert_with(Vec::new);
+        if let Some(MessageBlock::Text { content, .. }) = blocks.last_mut() {
+            content.push_str(chunk);
+            return;
+        }
+        if chunk.trim().is_empty() {
+            return;
+        }
+        blocks.push(MessageBlock::Text {
+            id: Uuid::new_v4().to_string(),
+            content: chunk.to_string(),
+        });
+    }
+
+    /// Append a streamed reasoning chunk in strict chronological order.
+    pub fn append_reasoning_block(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let blocks = self.blocks.get_or_insert_with(Vec::new);
+        if let Some(MessageBlock::Reasoning { content, .. }) = blocks.last_mut() {
+            content.push_str(chunk);
+            return;
+        }
+        blocks.push(MessageBlock::Reasoning {
+            id: Uuid::new_v4().to_string(),
+            content: chunk.to_string(),
+        });
+    }
+
+    /// Append a tool call marker in strict chronological order.
+    pub fn append_tool_call_block(&mut self, tool_call_id: &str, tool_name: &str) {
+        if tool_name == "todo_write" {
+            return;
+        }
+        let blocks = self.blocks.get_or_insert_with(Vec::new);
+        if blocks.iter().any(|block| {
+            matches!(block, MessageBlock::ToolCall { id } if id == tool_call_id)
+        }) {
+            return;
+        }
+        blocks.push(MessageBlock::ToolCall {
+            id: tool_call_id.to_string(),
+        });
     }
 }
 

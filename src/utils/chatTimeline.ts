@@ -315,9 +315,12 @@ export function deriveMessageRenderSegments(
         }
 
         if (items.length > 0) {
+            // Stable key anchored on the first item in this contiguous activity run so
+            // appending subsequent tool calls or command outputs does not unmount and
+            // remount existing ToolCallDisplay / CommandOutputDisplay cards.
             segments.push({
                 kind: 'activity_group',
-                id: items.map((item) => item.id).join(':'),
+                id: `activity-group:${items[0].id}`,
                 items,
             });
         }
