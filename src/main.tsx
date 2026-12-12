@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect } from 'react';
+import { Suspense, useEffect } from 'react';
 import ReactDOM from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -6,16 +6,22 @@ import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ContextMenuProvider } from './components/ui/ContextMenu';
 import { LanguageProvider } from './contexts/LanguageContext';
-import { StartupBootstrapProvider, useStartupBootstrap } from './contexts/StartupBootstrapContext';
+import { StartupBootstrapProvider } from './contexts/StartupBootstrapContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { DisplaySettingsProvider } from './contexts/DisplaySettingsContext';
 import './index.css';
-import './i18n'; // Initialize i18n
+import i18n, { i18nReady, normalizeAppLanguage } from './i18n';
+import { applyThemeToDocument } from './themes';
+import type { BootstrapState } from './types/bootstrap';
 import { parseBooleanFlag, readDebugFlag } from './utils/debugFlags';
 import { startDebugPerfReporter } from './utils/debugPerf';
 import { markStartup } from './utils/startupMarks';
 
 markStartup('first_html');
+
+const FONT_WAIT_CAP_MS = 150;
+const CHUNK_PRELOAD_CAP_MS = 200;
+const REVEAL_SAFETY_TIMEOUT_MS = 650;
 
 let hasHiddenLoadingScreen = false;
 let hasShownWindow = false;
@@ -43,20 +49,19 @@ window.__ZBLADE_DEBUG_FLAGS__ = {
     debugPerf: undefined,
 };
 
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 // NVIDIA/X11 WebKitGTK recovery (safety net). On NVIDIA/X11 the GPU context can be
 // lost after the display sleeps for a long time, leaving a stale/black surface when
 // the window is resumed. Forcing a full webview repaint when the window regains
 // focus / becomes visible re-paints the layer and recovers the view. Most useful
 // when GPU compositing is enabled (ZBLADE_WEBKIT_KEEP_COMPOSITING=1 — see
-// src-tauri/src/linux_webkit_workaround.rs); harmless otherwise. Best-effort: only
-// helps if the view is black-but-alive (events still flow); a hard GPU hang needs
-// the default (compositing disabled). At most one imperceptible repaint per focus.
+// src-tauri/src/linux_webkit_workaround.rs); harmless otherwise.
 function forceWebviewRepaint() {
     try {
         const root = document.documentElement;
-        // A sub-1 opacity promotes the root to its own compositor layer and marks
-        // it dirty; holding it for a couple of frames then reverting forces a fresh
-        // paint with no layout change and no visible flicker.
         root.style.opacity = '0.9999';
         requestAnimationFrame(() => {
             requestAnimationFrame(() => {
@@ -78,7 +83,7 @@ if (typeof window !== 'undefined') {
     });
 }
 
-function hideLoadingScreen() {
+function hideLoadingScreen(instant: boolean) {
     if (hasHiddenLoadingScreen) {
         return;
     }
@@ -87,108 +92,78 @@ function hideLoadingScreen() {
     const loadingScreen = document.getElementById('loading-screen');
     if (!loadingScreen) return;
 
+    if (instant) {
+        loadingScreen.remove();
+        return;
+    }
+
     loadingScreen.classList.add('loaded');
     const remove = () => loadingScreen.remove();
     loadingScreen.addEventListener('transitionend', remove, { once: true });
-    window.setTimeout(remove, 220);
+    window.setTimeout(remove, 200);
 }
 
-async function revealWindow(signalPostUiStartup: boolean) {
-    hideLoadingScreen();
+function markRootReady() {
+    const root = document.getElementById('root');
+    if (!root) return;
+    root.classList.remove('zblade-entering');
+    root.classList.add('zblade-ready');
+}
 
-    if (!hasShownWindow) {
-        hasShownWindow = true;
-        try {
-            await getCurrentWindow().show();
-            markStartup('window_show');
-        } catch (err) {
-            hasShownWindow = false;
-            console.error('[WINDOW] Failed to show main window:', err);
-        }
+async function showMainWindow() {
+    if (hasShownWindow) {
+        return;
     }
-
-    if (signalPostUiStartup && !hasTriggeredPostUiStartup) {
-        hasTriggeredPostUiStartup = true;
-        window.setTimeout(() => {
-            void invoke('frontend_shell_ready').catch((err) => {
-                console.error('[WINDOW] Failed to trigger post-UI startup:', err);
-            });
-        }, 0);
+    hasShownWindow = true;
+    try {
+        await getCurrentWindow().show();
+        markStartup('window_show');
+    } catch (err) {
+        hasShownWindow = false;
+        console.error('[WINDOW] Failed to show main window:', err);
     }
 }
 
-const StartupWindowController = () => {
-    const { isLoading, error } = useStartupBootstrap();
+function triggerPostUiStartup() {
+    if (hasTriggeredPostUiStartup) {
+        return;
+    }
+    hasTriggeredPostUiStartup = true;
+    window.setTimeout(() => {
+        void invoke('frontend_shell_ready').catch((err) => {
+            console.error('[WINDOW] Failed to trigger post-UI startup:', err);
+        });
+    }, 0);
+}
 
+const ShellRevealEffect = ({ safetyTimerId }: { safetyTimerId: number }) => {
     useEffect(() => {
         markStartup('first_react_commit');
-        requestAnimationFrame(() => {
-            void revealWindow(false);
-        });
+        window.clearTimeout(safetyTimerId);
 
-        const timeoutId = window.setTimeout(() => {
-            console.warn('[WINDOW] Startup reveal fallback triggered before shell-ready');
-            void revealWindow(false);
-        }, 800);
-
-        return () => window.clearTimeout(timeoutId);
-    }, []);
-
-    useEffect(() => {
-        if (isLoading) {
-            return;
-        }
-
-        void revealWindow(true);
-        markStartup('bootstrap_complete');
-
-        if (error) {
-            console.error('[WINDOW] Bootstrap completed with error:', error);
-        }
-    }, [error, isLoading]);
-
-    return null;
-};
-
-const DebugFlagBootstrap = ({ children }: { children: React.ReactNode }) => {
-    const [ready, setReady] = React.useState(false);
-
-    useEffect(() => {
         let cancelled = false;
+        const alreadyVisible = hasShownWindow;
 
-        const loadRuntimeFlags = async () => {
-            try {
-                const runtimeFlags = await invoke<Record<string, string | undefined>>('get_runtime_debug_flags');
-                if (!cancelled) {
-                    window.__ZBLADE_DEBUG_FLAGS__ = {
-                        ...window.__ZBLADE_DEBUG_FLAGS__,
-                        ...runtimeFlags,
-                    };
-                    if (runtimeFlags.debugPerf === 'true') {
-                        startDebugPerfReporter();
-                    }
-                }
-            } catch (error) {
-                console.error('[DEBUG] Failed to load runtime debug flags:', error);
-            } finally {
-                if (!cancelled) {
-                    setReady(true);
-                }
-            }
-        };
-
-        void loadRuntimeFlags();
+        // Wait two frames so the hydrated, themed shell is composited before revealing.
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                if (cancelled) return;
+                // If the window hasn't been shown yet, remove the veil instantly before
+                // showing so the very first visible frame is the assembled workspace.
+                hideLoadingScreen(!alreadyVisible);
+                markRootReady();
+                void showMainWindow().then(() => {
+                    triggerPostUiStartup();
+                });
+            });
+        });
 
         return () => {
             cancelled = true;
         };
-    }, []);
+    }, [safetyTimerId]);
 
-    if (!ready) {
-        return <div className="h-screen w-screen bg-[var(--bg-app)]" />;
-    }
-
-    return <>{children}</>;
+    return null;
 };
 
 const AppWrapper = () => {
@@ -196,7 +171,7 @@ const AppWrapper = () => {
 
     if (blankApp) {
         return (
-            <div className="h-screen w-screen bg-[var(--bg-app)] text-[var(--fg-secondary)] flex items-center justify-center">
+            <div className="h-screen w-screen bg-(--bg-app) text-(--fg-secondary) flex items-center justify-center">
                 Blank app mode enabled
             </div>
         );
@@ -209,21 +184,84 @@ const AppWrapper = () => {
     );
 };
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-    <StartupBootstrapProvider>
-        <StartupWindowController />
-        <ErrorBoundary>
-            <LanguageProvider>
-                <ThemeProvider>
-                    <DisplaySettingsProvider>
-                        <ContextMenuProvider>
-                            <DebugFlagBootstrap>
+async function bootApplication() {
+    // Safety net: never leave the window hidden if bootstrap or preload stalls.
+    const safetyTimerId = window.setTimeout(() => {
+        console.warn('[WINDOW] Startup reveal safety ceiling reached');
+        void showMainWindow();
+    }, REVEAL_SAFETY_TIMEOUT_MS);
+
+    // Kick off atomic Rust bootstrap, ChatPanel chunk, translations, and fonts in parallel.
+    const bootstrapPromise: Promise<{ data: BootstrapState | null; error: string | null }> =
+        invoke<BootstrapState>('bootstrap_state')
+            .then((data) => ({ data, error: null }))
+            .catch((err) => ({
+                data: null,
+                error: err instanceof Error ? err.message : String(err),
+            }));
+
+    const chatPreloadPromise = import('./chat/rendering/ChatPanel').catch(() => undefined);
+    const fontsReadyPromise = typeof document !== 'undefined' && 'fonts' in document
+        ? Promise.race([document.fonts.ready, sleep(FONT_WAIT_CAP_MS)])
+        : Promise.resolve();
+
+    const { data: bootstrap, error: bootstrapError } = await bootstrapPromise;
+
+    // Merge backend runtime debug flags synchronously before mounting <App />.
+    if (bootstrap?.runtime_debug_flags) {
+        window.__ZBLADE_DEBUG_FLAGS__ = {
+            ...window.__ZBLADE_DEBUG_FLAGS__,
+            ...bootstrap.runtime_debug_flags,
+        };
+        if (bootstrap.runtime_debug_flags.debugPerf === 'true') {
+            startDebugPerfReporter();
+        }
+    }
+
+    // Apply exact theme & language before React's first render so nothing flashes.
+    if (bootstrap) {
+        applyThemeToDocument(bootstrap.remote_settings.theme);
+        markStartup('bootstrap_complete');
+    } else if (bootstrapError) {
+        console.error('[WINDOW] Bootstrap completed with error:', bootstrapError);
+    }
+
+    await i18nReady;
+    const configuredLang = bootstrap?.remote_settings.language?.trim();
+    if (configuredLang) {
+        const nextLang = normalizeAppLanguage(configuredLang);
+        if (i18n.resolvedLanguage !== nextLang) {
+            await Promise.race([i18n.changeLanguage(nextLang), sleep(150)]).catch(() => undefined);
+        }
+    }
+
+    // Preload visible core surfaces (ChatPanel + CodeEditor when a file tab is restored)
+    // within a tight cap so the first visible frame has no blank Suspense panels.
+    const preloadTasks: Promise<unknown>[] = [chatPreloadPromise, fontsReadyPromise];
+    const hasRestoredFileTab = Boolean(
+        bootstrap?.project_state?.open_tabs?.some((tab) => tab.type === 'file'),
+    );
+    if (hasRestoredFileTab) {
+        preloadTasks.push(import('./components/CodeEditor').catch(() => undefined));
+    }
+    await Promise.race([Promise.all(preloadTasks), sleep(CHUNK_PRELOAD_CAP_MS)]);
+
+    ReactDOM.createRoot(document.getElementById('root')!).render(
+        <StartupBootstrapProvider initialBootstrap={bootstrap} initialError={bootstrapError}>
+            <ShellRevealEffect safetyTimerId={safetyTimerId} />
+            <ErrorBoundary>
+                <LanguageProvider>
+                    <ThemeProvider>
+                        <DisplaySettingsProvider>
+                            <ContextMenuProvider>
                                 <AppWrapper />
-                            </DebugFlagBootstrap>
-                        </ContextMenuProvider>
-                    </DisplaySettingsProvider>
-                </ThemeProvider>
-            </LanguageProvider>
-        </ErrorBoundary>
-    </StartupBootstrapProvider>
-);
+                            </ContextMenuProvider>
+                        </DisplaySettingsProvider>
+                    </ThemeProvider>
+                </LanguageProvider>
+            </ErrorBoundary>
+        </StartupBootstrapProvider>
+    );
+}
+
+void bootApplication();

@@ -127,6 +127,19 @@ impl Cli {
     }
 }
 
+/// Maps persisted theme IDs to their exact `--bg-app` RGBA surface color so
+/// the native window frame matches the webview before first paint.
+pub(crate) fn theme_background_color(theme_id: &str) -> tauri::window::Color {
+    match theme_id.trim() {
+        "blade-coder" => tauri::window::Color(18, 15, 12, 255),
+        "blade-cream" => tauri::window::Color(249, 248, 246, 255),
+        "blade-robot" => tauri::window::Color(213, 217, 224, 255),
+        "nebula-dust" => tauri::window::Color(22, 11, 31, 255),
+        "alpine-frost" => tauri::window::Color(237, 242, 247, 255),
+        _ => tauri::window::Color(16, 19, 26, 255), // zaguan-dark (#10131a)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crate::startup_marks::record("process_entry");
@@ -165,25 +178,64 @@ pub fn run() {
         .manage(terminal::TerminalManager::new())
         .setup(|app| {
             crate::startup_marks::record("tauri_setup");
+            {
+                use tauri::Manager;
+                let state = app.state::<AppState>();
+                let saved_theme = state.config.lock().unwrap().theme.clone();
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_background_color(Some(theme_background_color(&saved_theme)));
+                }
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use tauri::{Emitter, Manager};
                 let state = handle.state::<AppState>();
                 let config_path = crate::config::default_api_config_path();
-                let load_path = config_path.clone();
-                let config = tokio::task::spawn_blocking(move || {
-                    crate::config::load_api_config(&load_path)
-                })
-                .await
-                .unwrap_or_else(|_| crate::config::ApiConfig::default());
+
+                // Hydrate OS keyring API key concurrently with WebView startup (never blocking window creation).
+                let needs_keyring = state.config.lock().unwrap().api_key.trim().is_empty();
+                if needs_keyring {
+                    let keyring_key =
+                        tokio::task::spawn_blocking(crate::config::load_valid_keyring_api_key)
+                            .await
+                            .ok()
+                            .flatten();
+                    if let Some(api_key) = keyring_key {
+                        let user_id = {
+                            let mut cfg = state.config.lock().unwrap();
+                            if cfg.api_key.trim().is_empty() {
+                                cfg.api_key = api_key.clone();
+                            }
+                            cfg.user_id.clone()
+                        };
+                        let blade_url = crate::config::default_blade_url();
+                        state
+                            .warmup_client
+                            .update_credentials(blade_url.clone(), api_key.clone(), user_id);
+                        state
+                            .ws_connection
+                            .update_credentials(blade_url, api_key)
+                            .await;
+                        state.mark_keyring_hydrated();
+                        let _ = handle.emit("remote-settings-changed", ());
+                    } else {
+                        state.mark_keyring_hydrated();
+                    }
+                } else {
+                    state.mark_keyring_hydrated();
+                }
+
+                // Ensure prompts dir in background instead of blocking AppState::new().
+                let _ = tokio::task::spawn_blocking(crate::config::ensure_global_prompts_dir).await;
 
                 let default_ollama_url = crate::config::default_ollama_url();
-                let should_detect_local_ollama = {
+                let (should_detect_local_ollama, telegram_bot_token) = {
                     let config = state.config.lock().unwrap();
-                    !config.ollama_enabled
+                    let detect = !config.ollama_enabled
                         && (config.ollama_url.trim().is_empty()
                             || config.ollama_url.trim_end_matches('/')
-                                == default_ollama_url.trim_end_matches('/'))
+                                == default_ollama_url.trim_end_matches('/'));
+                    (detect, config.telegram_bot_token.trim().to_string())
                 };
 
                 if should_detect_local_ollama
@@ -217,14 +269,12 @@ pub fn run() {
                     }
                 }
 
-                if !config.telegram_bot_token.is_empty() {
-                    // Start polling
-                    let trimmed_token = config.telegram_bot_token.trim().to_string();
+                if !telegram_bot_token.is_empty() {
                     if let Ok(res) = state
                         .http_client
                         .get(format!(
                             "https://api.telegram.org/bot{}/getMe",
-                            trimmed_token
+                            telegram_bot_token
                         ))
                         .send()
                         .await
@@ -238,7 +288,7 @@ pub fn run() {
                                         .await;
                                     crate::telegram_service::start_polling(
                                         handle.clone(),
-                                        trimmed_token,
+                                        telegram_bot_token,
                                         bot_username.to_string(),
                                     )
                                     .await;

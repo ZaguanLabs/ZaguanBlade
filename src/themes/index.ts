@@ -817,6 +817,20 @@ export function getThemeById(themeId?: string | null): AppTheme {
     return availableThemes.find((theme) => theme.id === normalized) ?? zaguanDarkTheme;
 }
 
+const STARTUP_THEME_CACHE_KEY = 'zblade.startup.theme.v1';
+
+export function readCachedThemeId(): string {
+    if (typeof window === 'undefined') return defaultThemeId;
+    try {
+        const raw = window.localStorage.getItem(STARTUP_THEME_CACHE_KEY);
+        if (!raw) return defaultThemeId;
+        const parsed = JSON.parse(raw) as { id?: string } | null;
+        return normalizeThemeId(parsed?.id);
+    } catch {
+        return defaultThemeId;
+    }
+}
+
 export function applyThemeToDocument(themeId?: string | null) {
     if (typeof document === 'undefined') return;
 
@@ -828,4 +842,18 @@ export function applyThemeToDocument(themeId?: string | null) {
     Object.entries(theme.tokens).forEach(([token, value]) => {
         root.style.setProperty(token, value);
     });
+
+    try {
+        window.localStorage.setItem(STARTUP_THEME_CACHE_KEY, JSON.stringify({
+            id: theme.id,
+            appearance: theme.appearance,
+            bgApp: theme.tokens['--bg-app'],
+            bgPanel: theme.tokens['--bg-panel'],
+            bgEditor: theme.tokens['--bg-editor'],
+            accentAi: theme.tokens['--accent-ai'],
+            fgPrimary: theme.tokens['--fg-primary'],
+        }));
+    } catch {
+        // Ignore storage failures; startup cache is an optimization only.
+    }
 }

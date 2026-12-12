@@ -1,6 +1,6 @@
 use crate::app_state::AppState;
 use crate::config::{self, RemoteAiConfig};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
 pub fn get_remote_ai_settings(state: State<'_, AppState>) -> RemoteAiConfig {
@@ -9,12 +9,17 @@ pub fn get_remote_ai_settings(state: State<'_, AppState>) -> RemoteAiConfig {
 
 #[tauri::command]
 pub async fn save_remote_ai_settings(
+    app: AppHandle,
     settings: RemoteAiConfig,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.lock().unwrap();
         cfg.apply_remote_config(&settings);
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_background_color(Some(crate::theme_background_color(&settings.theme)));
     }
 
     let path = config::default_api_config_path();

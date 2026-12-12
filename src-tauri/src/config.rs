@@ -718,7 +718,7 @@ pub fn is_valid_zaguan_api_key(key: &str) -> bool {
 // A malformed keyring credential (e.g. a legacy 16-char-suffix key) can never
 // authenticate against CoreX; loading it would only produce a reconnect loop.
 // Drop it so the app behaves as signed-out and the user is asked to sign in.
-fn load_valid_keyring_api_key() -> Option<String> {
+pub fn load_valid_keyring_api_key() -> Option<String> {
     let api_key = crate::credential_store::load_api_key()?;
     if is_valid_zaguan_api_key(&api_key) {
         return Some(api_key);
@@ -730,15 +730,17 @@ fn load_valid_keyring_api_key() -> Option<String> {
     None
 }
 
-pub fn load_api_config(path: &Path) -> ApiConfig {
+/// Fast, non-blocking JSON-only config loader for process startup.
+/// Avoids hitting the OS keyring synchronously before the WebView initializes.
+pub fn load_api_config_without_keyring(path: &Path) -> ApiConfig {
     let Ok(bytes) = fs::read(path) else {
-        let mut cfg = ApiConfig::default();
-        if let Some(api_key) = load_valid_keyring_api_key() {
-            cfg.api_key = api_key;
-        }
-        return cfg;
+        return ApiConfig::default();
     };
-    let mut cfg = serde_json::from_slice::<ApiConfig>(&bytes).unwrap_or_default();
+    serde_json::from_slice::<ApiConfig>(&bytes).unwrap_or_default()
+}
+
+pub fn load_api_config(path: &Path) -> ApiConfig {
+    let mut cfg = load_api_config_without_keyring(path);
     if cfg.api_key.trim().is_empty() {
         if let Some(api_key) = load_valid_keyring_api_key() {
             cfg.api_key = api_key;

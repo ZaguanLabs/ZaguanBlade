@@ -94,17 +94,16 @@ pub struct AppState {
     pub ws_connection: Arc<WsConnectionManager>,       // Persistent WebSocket connection to zcoderd
     pub pending_error_feedback: Mutex<Option<String>>, // Recovery hint to prepend to next user message
     pub remote_control: crate::remote_control::RemoteControlService,
+    keyring_hydrated_tx: tokio::sync::watch::Sender<bool>,
+    keyring_hydrated_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl AppState {
     pub fn new(initial_path: Option<String>) -> Self {
-        // Load config from disk
+        // Fast JSON-only config read so OS keyring IPC never blocks WebView creation.
+        // Keyring hydration runs concurrently in setup() while the WebView boots.
         let config_path = config::default_api_config_path();
-        let mut config = config::load_api_config(&config_path);
-
-        if let Err(e) = config::ensure_global_prompts_dir() {
-            eprintln!("[CONFIG] Failed to ensure global prompts directory: {}", e);
-        }
+        let mut config = config::load_api_config_without_keyring(&config_path);
 
         // Blade URL is never read from config: the hardcoded endpoints in
         // blade_endpoint.rs are the only source of truth.
@@ -117,6 +116,10 @@ impl AppState {
             }
         }
 
+        let already_has_key = !config.api_key.trim().is_empty();
+        let (keyring_hydrated_tx, keyring_hydrated_rx) =
+            tokio::sync::watch::channel(already_has_key);
+
         // Initialize selected model index from config
         // We can't fetch models synchronously here, so we default to 0
         // The actual index will be corrected when models are fetched or when set_selected_model is called
@@ -128,8 +131,8 @@ impl AppState {
             workspace_manager.set_workspace(std::path::PathBuf::from(path_str));
         }
 
-        // Get or create user_id
-        let user_id = config::get_or_create_user_id(&config_path);
+        // Reuse user_id directly from the already-loaded config (no redundant disk/keyring read).
+        let user_id = config.user_id.clone();
         let user_id_state = if user_id.trim().is_empty() {
             None
         } else {
@@ -184,7 +187,25 @@ impl AppState {
             ws_connection,
             pending_error_feedback: Mutex::new(None),
             remote_control: crate::remote_control::RemoteControlService::new(),
+            keyring_hydrated_tx,
+            keyring_hydrated_rx,
         }
+    }
+
+    pub fn mark_keyring_hydrated(&self) {
+        let _ = self.keyring_hydrated_tx.send(true);
+    }
+
+    pub async fn wait_for_keyring_hydrated(&self) {
+        let mut rx = self.keyring_hydrated_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rx.wait_for(|ready| *ready),
+        )
+        .await;
     }
 
     pub fn workspace_root(&self) -> Option<PathBuf> {

@@ -5,7 +5,7 @@
   src: url('/fonts/InterVariable.ttf') format('truetype');
   font-weight: 100 900;
   font-style: normal;
-  font-display: swap;
+  font-display: block;
 }
 
 /* Italics use the browser's synthesized variable-font slant. Shipping separate
@@ -16,7 +16,7 @@
   src: url('/fonts/JetBrainsMono-Variable.ttf') format('truetype');
   font-weight: 100 800;
   font-style: normal;
-  font-display: swap;
+  font-display: block;
 }
 
 @font-face {

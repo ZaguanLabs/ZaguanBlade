@@ -173,9 +173,12 @@ function useNoopChat() {
     };
 }
 
-function useNoopTabManager(_uncommittedChanges: { file_path: string }[]) {
-    const [tabs, setTabs] = useState<Tab[]>([]);
-    const [activeTabId, setActiveTabId] = useState<string | null>(null);
+function useNoopTabManager(
+    _uncommittedChanges: { file_path: string }[],
+    options?: { initialTabs?: Tab[]; initialActiveTabId?: string | null },
+) {
+    const [tabs, setTabs] = useState<Tab[]>(() => options?.initialTabs ?? []);
+    const [activeTabId, setActiveTabId] = useState<string | null>(() => options?.initialActiveTabId ?? null);
     const [aiEditedFilePaths, setAiEditedFilePaths] = useState<Set<string>>(new Set());
     const [unseenAiEditedFilePaths, setUnseenAiEditedFilePaths] = useState<Set<string>>(new Set());
     const processingFilesRef = useRef<Set<string>>(new Set());
@@ -432,14 +435,23 @@ const AppLayoutInner: React.FC = () => {
 
     // Sidebar State
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+    const [hasOpenedSidebar, setHasOpenedSidebar] = useState(false);
     const [activeSidebar, setActiveSidebar] = useState<'explorer' | 'git' | 'history'>('explorer');
     const sidebarRef = useRef<HTMLDivElement>(null);
     const activityBarRef = useRef<HTMLDivElement>(null);
     const [shutdownPrompt, setShutdownPrompt] = useState<ShutdownPromptState | null>(null);
     const [shutdownSaveError, setShutdownSaveError] = useState<ShutdownSaveErrorState | null>(null);
-    const [autoApproveRunCommands, setAutoApproveRunCommands] = useState(false);
+    const [autoApproveRunCommands, setAutoApproveRunCommands] = useState<boolean>(
+        () => bootstrap?.auto_approve_run_commands ?? false,
+    );
     const [indexHealth, setIndexHealth] = useState<IndexHealthSnapshot | null>(null);
     const isGitSidebarVisible = isSidebarOpen && activeSidebar === 'git';
+
+    useEffect(() => {
+        if (isSidebarOpen && !hasOpenedSidebar) {
+            setHasOpenedSidebar(true);
+        }
+    }, [hasOpenedSidebar, isSidebarOpen]);
 
     // Track window maximized and fullscreen state for resize borders
     const [isMaximized, setIsMaximized] = useState(false);
@@ -523,8 +535,32 @@ const AppLayoutInner: React.FC = () => {
         await stopChatGeneration();
     }, [stopChatGeneration]);
 
+    // Derive initial restored tabs synchronously from bootstrap.project_state so
+    // the very first frame shows open tabs with zero WelcomePage flash.
+    const initialTabState = useMemo(() => {
+        const ps = bootstrap?.project_state;
+        if (!ps || !ps.open_tabs || ps.open_tabs.length === 0) {
+            return { initialTabs: [] as Tab[], initialActiveTabId: null as string | null };
+        }
+        const initialTabs: Tab[] = ps.open_tabs.map((tab) => ({
+            id: tab.id,
+            title: tab.title,
+            type: tab.type as 'file' | 'ephemeral',
+            path: tab.path,
+        }));
+        const matched = ps.active_file
+            ? initialTabs.find((tab) => tab.path === ps.active_file)
+            : undefined;
+        return {
+            initialTabs,
+            initialActiveTabId: matched?.id ?? initialTabs[0]?.id ?? null,
+        };
+        // Intentionally computed once from initial bootstrap snapshot.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
     // Tab management (CRUD, history, keyboard shortcuts, backend sync)
-    const tabManager = useTabManagerForLayout(uncommittedChanges);
+    const tabManager = useTabManagerForLayout(uncommittedChanges, initialTabState);
     const {
         tabs, setTabs, activeTabId, setActiveTabId, activeTab, activeFilename,
         aiEditedFilePaths, setAiEditedFilePaths,
@@ -888,13 +924,20 @@ const AppLayoutInner: React.FC = () => {
         };
     }, [sendChatMessage]);
 
-    // First-time setup modal state (RFC-002)
-    const [showStorageSetup, setShowStorageSetup] = useState(false);
-    const [workspacePath, setWorkspacePath] = useState<string | null>(null);
+    // First-time setup modal state (RFC-002) — hydrated synchronously from bootstrap
+    const [showStorageSetup, setShowStorageSetup] = useState<boolean>(
+        () => bootstrap?.has_zblade_directory === false,
+    );
+    const [workspacePath, setWorkspacePath] = useState<string | null>(
+        () => bootstrap?.core_state.workspace.path ?? null,
+    );
     const { status: symbolsIndexStatus } = useSymbolsIndexStatus(workspacePath, true);
     useEffect(() => { setIndexHealth(symbolsIndexStatus?.health ?? null); }, [symbolsIndexStatus]);
-    const [projectId, setProjectId] = useState<string | null>(null);
-    const bootstrapAppliedRef = useRef(false);
+    const [projectId, setProjectId] = useState<string | null>(
+        () => bootstrap?.core_state.workspace.project_id ?? null,
+    );
+    const bootstrapAppliedRef = useRef(Boolean(bootstrap));
+    const bootstrapWorkspacePathRef = useRef<string | null>(bootstrap?.core_state.workspace.path ?? null);
     const bootstrapHasApiKey = useMemo(() => {
         const apiKey = bootstrap?.remote_settings.api_key;
         return apiKey ? apiKey.length > 0 : null;
@@ -963,7 +1006,12 @@ const AppLayoutInner: React.FC = () => {
             }
         };
 
-        void loadAutoApproveRunCommands();
+        const isInitialBootstrapWorkspace =
+            bootstrap !== null && workspacePath === bootstrapWorkspacePathRef.current;
+
+        if (!isInitialBootstrapWorkspace) {
+            void loadAutoApproveRunCommands();
+        }
         void listen('project-settings-changed', () => {
             void loadAutoApproveRunCommands();
         }).then((unlisten) => {
@@ -978,16 +1026,40 @@ const AppLayoutInner: React.FC = () => {
             disposed = true;
             unlistenProjectSettings?.();
         };
-    }, [workspacePath]);
+    }, [bootstrap, workspacePath]);
 
-    // Resize handlers (terminal + chat panel drag) — must be before handleStateLoaded
+    // Resize handlers (terminal + chat panel drag) — initialized from bootstrap
+    // so terminal height and chat panel width never jump after launch.
     const editorColumnRef = useRef<HTMLDivElement>(null);
     const {
         terminalHeight, setTerminalHeight,
         chatPanelWidth, setChatPanelWidth,
         isTerminalDragging, isChatDragging,
         handleTerminalMouseDown, handleChatMouseDown,
-    } = useResizeHandlers({ editorColumnRef });
+    } = useResizeHandlers({
+        editorColumnRef,
+        initialTerminalHeight: bootstrap?.project_state?.terminal_height ?? 300,
+        initialChatPanelWidth: bootstrap?.project_state?.chat_panel_width ?? 450,
+    });
+
+    // Apply model and terminal restoration from pre-hydrated bootstrap.project_state once.
+    const bootstrapProjectRestoredRef = useRef(false);
+    useEffect(() => {
+        if (bootstrapProjectRestoredRef.current) return;
+        const ps = bootstrap?.project_state;
+        if (!ps) return;
+        bootstrapProjectRestoredRef.current = true;
+        if (ps.selected_model_id) {
+            setSelectedModelId(ps.selected_model_id);
+        }
+        if (ps.terminals && ps.terminals.length > 0 && terminalPaneRef.current) {
+            terminalPaneRef.current.restoreTerminals(
+                ps.terminals,
+                ps.active_terminal_id || undefined,
+            );
+        }
+        window.dispatchEvent(new CustomEvent('uncommitted-changes-updated'));
+    }, [bootstrap, setSelectedModelId]);
 
     // Handle project state restoration
     const handleStateLoaded = useCallback((state: ProjectState) => {
@@ -1134,6 +1206,8 @@ const AppLayoutInner: React.FC = () => {
             activeTerminalId: terminalState.activeId,
             terminalHeight,
             chatPanelWidth,
+            initialState: bootstrap ? bootstrap.project_state : undefined,
+            initialStateProjectPath: bootstrap?.core_state.workspace.path ?? null,
             onStateLoaded: handleStateLoaded,
             beforeShutdown: handleBeforeShutdown,
         });
@@ -1492,12 +1566,12 @@ const AppLayoutInner: React.FC = () => {
                         `}
                         style={sidebarStyle}
                     >
-                    {activeSidebar === 'explorer' && (
+                    {hasOpenedSidebar && activeSidebar === 'explorer' && (
                         <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingExplorer', 'Loading explorer...')}</div>}>
                             <ExplorerPanel onFileSelect={handleExplorerFileSelect} activeFile={tabs.find(t => t.id === activeTabId)?.path || null} />
                         </Suspense>
                     )}
-                    {activeSidebar === 'git' && (
+                    {hasOpenedSidebar && activeSidebar === 'git' && (
                         <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingGit')}</div>}>
                             <GitPanel
                                 status={gitStatus}
@@ -1526,7 +1600,7 @@ const AppLayoutInner: React.FC = () => {
                             />
                         </Suspense>
                     )}
-                    {activeSidebar === 'history' && (
+                    {hasOpenedSidebar && activeSidebar === 'history' && (
                         <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingHistory')}</div>}>
                             <FileHistoryPanel activeFile={tabs.find(t => t.id === activeTabId)?.path || null} />
                         </Suspense>

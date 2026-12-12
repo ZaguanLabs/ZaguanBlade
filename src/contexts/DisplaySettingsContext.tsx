@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
 import { useOptionalStartupBootstrap } from './StartupBootstrapContext';
@@ -21,6 +21,45 @@ interface DisplaySettingsContextValue {
 }
 
 const DisplaySettingsContext = createContext<DisplaySettingsContextValue | null>(null);
+
+const STARTUP_DISPLAY_CACHE_KEY = 'zblade.startup.display.v1';
+
+function readCachedFontSizes(): { editorFontSize: number; chatFontSize: number } {
+    if (typeof window === 'undefined') {
+        return {
+            editorFontSize: DEFAULT_EDITOR_FONT_SIZE,
+            chatFontSize: DEFAULT_CHAT_FONT_SIZE,
+        };
+    }
+    try {
+        const raw = window.localStorage.getItem(STARTUP_DISPLAY_CACHE_KEY);
+        if (!raw) {
+            return {
+                editorFontSize: DEFAULT_EDITOR_FONT_SIZE,
+                chatFontSize: DEFAULT_CHAT_FONT_SIZE,
+            };
+        }
+        const parsed = JSON.parse(raw) as { editorFontSize?: number; chatFontSize?: number } | null;
+        return {
+            editorFontSize: clampFontSize(parsed?.editorFontSize ?? DEFAULT_EDITOR_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE),
+            chatFontSize: clampFontSize(parsed?.chatFontSize ?? DEFAULT_CHAT_FONT_SIZE, DEFAULT_CHAT_FONT_SIZE),
+        };
+    } catch {
+        return {
+            editorFontSize: DEFAULT_EDITOR_FONT_SIZE,
+            chatFontSize: DEFAULT_CHAT_FONT_SIZE,
+        };
+    }
+}
+
+function writeCachedFontSizes(editorFontSize: number, chatFontSize: number) {
+    if (typeof window === 'undefined') return;
+    try {
+        window.localStorage.setItem(STARTUP_DISPLAY_CACHE_KEY, JSON.stringify({ editorFontSize, chatFontSize }));
+    } catch {
+        // Ignore storage failures; startup cache is an optimization only.
+    }
+}
 
 function clampFontSize(value: number, fallback: number) {
     if (!Number.isFinite(value) || value <= 0) {
@@ -50,13 +89,16 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
     const bootstrapContext = useOptionalStartupBootstrap();
     const bootstrap = bootstrapContext?.bootstrap ?? null;
     const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
-    const [editorFontSize, setEditorFontSizeState] = useState(DEFAULT_EDITOR_FONT_SIZE);
-    const [chatFontSize, setChatFontSizeState] = useState(DEFAULT_CHAT_FONT_SIZE);
-    const latestRemoteSettingsRef = useRef<RemoteAiConfig | null>(null);
-    const latestFontSizesRef = useRef({
-        editorFontSize: DEFAULT_EDITOR_FONT_SIZE,
-        chatFontSize: DEFAULT_CHAT_FONT_SIZE,
-    });
+    const initialFontSizes = useMemo(() => {
+        if (bootstrap) {
+            return normalizeRemoteFontSettings(bootstrap.remote_settings);
+        }
+        return readCachedFontSizes();
+    }, [bootstrap]);
+    const [editorFontSize, setEditorFontSizeState] = useState(initialFontSizes.editorFontSize);
+    const [chatFontSize, setChatFontSizeState] = useState(initialFontSizes.chatFontSize);
+    const latestRemoteSettingsRef = useRef<RemoteAiConfig | null>(bootstrap?.remote_settings ?? null);
+    const latestFontSizesRef = useRef(initialFontSizes);
     const saveTimeoutRef = useRef<number | null>(null);
 
     const applySettings = useCallback((settings: RemoteAiConfig) => {
@@ -94,10 +136,11 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
         });
     }, [loadSettings]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         document.documentElement.style.setProperty('--editor-content-font-size', `${editorFontSize}px`);
         document.documentElement.style.setProperty('--chat-content-font-size', `${chatFontSize}px`);
         document.documentElement.style.setProperty('--markdown-font-size', `${editorFontSize}px`);
+        writeCachedFontSizes(editorFontSize, chatFontSize);
     }, [chatFontSize, editorFontSize]);
 
     const persistFontSizes = useCallback((nextFontSizes: { editorFontSize: number; chatFontSize: number }) => {

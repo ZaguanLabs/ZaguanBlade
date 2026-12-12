@@ -2,6 +2,8 @@
 //!
 //! Tauri commands for querying core state and feature flags.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use tauri::{Manager, State};
 
@@ -13,6 +15,7 @@ use crate::core_state::{
     TerminalStateSnapshot, WorkspaceStateSnapshot,
 };
 use crate::feature_flags::FeatureFlagsSnapshot;
+use crate::project_state::ProjectState;
 
 #[derive(Clone, Serialize)]
 pub struct BootstrapState {
@@ -21,6 +24,9 @@ pub struct BootstrapState {
     pub remote_settings: RemoteAiConfig,
     pub user_id: Option<String>,
     pub has_zblade_directory: Option<bool>,
+    pub runtime_debug_flags: HashMap<String, String>,
+    pub project_state: Option<ProjectState>,
+    pub auto_approve_run_commands: bool,
 }
 
 fn build_core_state_snapshot(state: &AppState) -> CoreStateSnapshot {
@@ -83,7 +89,8 @@ fn build_core_state_snapshot(state: &AppState) -> CoreStateSnapshot {
     }
 }
 
-/// Returns the startup bootstrap payload used to hydrate the frontend shell.
+/// Returns the startup bootstrap payload used to hydrate the frontend shell
+/// in a single atomic roundtrip (avoiding sequential post-mount waterfalls).
 #[tauri::command]
 pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapState, String> {
     tokio::task::spawn_blocking(move || {
@@ -92,10 +99,31 @@ pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapSt
         let has_zblade_directory = workspace_root
             .as_ref()
             .map(|path| crate::project_settings::has_zblade_dir(path));
+
+        let (project_state, auto_approve_run_commands) = match workspace_root.as_ref() {
+            Some(path) => {
+                let path_str = path.to_string_lossy();
+                let loaded_state = crate::project_state::load_project_state(&path_str);
+                if let Some(ref ps) = loaded_state {
+                    state
+                        .uncommitted_changes
+                        .replace_all(ps.uncommitted_changes.clone());
+                } else {
+                    state.uncommitted_changes.clear();
+                }
+                let auto_approve = crate::project_settings::load_project_settings(path)
+                    .map(|settings| settings.auto_approve_run_commands)
+                    .unwrap_or(false);
+                (loaded_state, auto_approve)
+            }
+            None => (None, false),
+        };
+
         let core_state = build_core_state_snapshot(&state);
         let feature_flags = state.feature_flags.snapshot();
         let remote_settings = state.config.lock().unwrap().remote_config();
         let user_id = state.user_id.lock().unwrap().clone();
+        let runtime_debug_flags = crate::commands::misc::collect_runtime_debug_flags();
 
         BootstrapState {
             core_state,
@@ -103,6 +131,9 @@ pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapSt
             remote_settings,
             user_id,
             has_zblade_directory,
+            runtime_debug_flags,
+            project_state,
+            auto_approve_run_commands,
         }
     })
     .await

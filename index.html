@@ -4,10 +4,56 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Zaguán Blade</title>
+    <link rel="preload" href="/fonts/InterVariable.ttf" as="font" type="font/ttf" crossorigin />
+    <link rel="preload" href="/fonts/JetBrainsMono-Variable.ttf" as="font" type="font/ttf" crossorigin />
+    <script>
+      (function () {
+        var root = document.documentElement;
+        try {
+          var rawTheme = localStorage.getItem('zblade.startup.theme.v1');
+          if (rawTheme) {
+            var theme = JSON.parse(rawTheme);
+            if (theme && typeof theme === 'object') {
+              if (theme.id) root.dataset.theme = theme.id;
+              if (theme.appearance) root.style.colorScheme = theme.appearance;
+              if (theme.bgApp) root.style.setProperty('--bg-app', theme.bgApp);
+              if (theme.bgPanel) root.style.setProperty('--bg-panel', theme.bgPanel);
+              if (theme.bgEditor) root.style.setProperty('--bg-editor', theme.bgEditor);
+              if (theme.accentAi) root.style.setProperty('--accent-ai', theme.accentAi);
+              if (theme.fgPrimary) root.style.setProperty('--fg-primary', theme.fgPrimary);
+            }
+          }
+          var rawDisplay = localStorage.getItem('zblade.startup.display.v1');
+          if (rawDisplay) {
+            var display = JSON.parse(rawDisplay);
+            if (display && typeof display.editorFontSize === 'number') {
+              root.style.setProperty('--editor-content-font-size', display.editorFontSize + 'px');
+              root.style.setProperty('--markdown-font-size', display.editorFontSize + 'px');
+            }
+            if (display && typeof display.chatFontSize === 'number') {
+              root.style.setProperty('--chat-content-font-size', display.chatFontSize + 'px');
+            }
+          }
+          var savedLang = (localStorage.getItem('i18nextLng') || navigator.language || 'en').trim().toLowerCase();
+          var lang = savedLang.split('-')[0] === 'es' ? 'es' : 'en';
+          root.lang = lang;
+          window.__ZBLADE_INITIAL_LOCALE__ = {
+            lang: lang,
+            promise: fetch('/locales/' + lang + '/translation.json')
+              .then(function (res) { return res.ok ? res.json() : null; })
+              .catch(function () { return null; })
+          };
+        } catch (_) {}
+      })();
+    </script>
     <style>
       /* Critical CSS - inline to prevent FOUC */
       :root {
-        --bg-app: #0a0a0a;
+        --bg-app: #10131a;
+        --bg-panel: #141925;
+        --bg-editor: #171b24;
+        --accent-ai: #7c6af7;
+        --fg-primary: #e2e2e8;
       }
       html, body, #root {
         width: 100%;
@@ -18,10 +64,18 @@
       }
       body {
         background-color: var(--bg-app);
-        color: #fff;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: var(--fg-primary);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       }
-      /* Loading screen */
+      /* Subtle entrance settle on first reveal */
+      #root.zblade-entering {
+        opacity: 0;
+      }
+      #root.zblade-ready {
+        opacity: 1;
+        transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      /* Theme-matched startup veil (only visible if safety-ceiling reveal fires early) */
       #loading-screen {
         position: fixed;
         inset: 0;
@@ -33,27 +87,32 @@
       }
       #loading-screen.loaded {
         opacity: 0;
-        transition: opacity 0.3s ease-out;
+        transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
         pointer-events: none;
       }
-      .loading-spinner {
-        width: 40px;
-        height: 40px;
-        border: 3px solid rgba(52, 211, 153, 0.2);
-        border-top-color: rgb(52, 211, 153);
+      .loading-pulse {
+        width: 28px;
+        height: 28px;
         border-radius: 50%;
-        animation: spin 0.8s linear infinite;
+        border: 2px solid color-mix(in srgb, var(--accent-ai) 22%, transparent);
+        border-top-color: var(--accent-ai);
+        animation: zblade-spin 0.75s linear infinite;
       }
-      @keyframes spin {
+      @keyframes zblade-spin {
         to { transform: rotate(360deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #root.zblade-entering { opacity: 1; }
+        #root.zblade-ready, #loading-screen.loaded { transition: none; }
+        .loading-pulse { animation: none; }
       }
     </style>
   </head>
   <body>
-    <div id="loading-screen">
-      <div class="loading-spinner"></div>
+    <div id="loading-screen" aria-hidden="true">
+      <div class="loading-pulse"></div>
     </div>
-    <div id="root"></div>
+    <div id="root" class="zblade-entering"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

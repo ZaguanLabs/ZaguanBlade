@@ -21,7 +21,7 @@
         "visible": false,
         "transparent": false,
         "dragDropEnabled": false,
-        "backgroundColor": [10, 10, 10, 255]
+        "backgroundColor": [16, 19, 26, 255]
       }
     ],
     "security": {

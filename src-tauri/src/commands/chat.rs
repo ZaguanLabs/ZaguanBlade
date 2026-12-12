@@ -65,6 +65,7 @@ pub(crate) async fn graceful_close_active_chat_session(state: &AppState) {
 pub async fn list_models(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::models::registry::ModelInfo>, String> {
+    state.wait_for_keyring_hydrated().await;
     let config = { state.config.lock().unwrap().clone() };
     Ok(crate::models::catalog::list_all_models(&config).await)
 }

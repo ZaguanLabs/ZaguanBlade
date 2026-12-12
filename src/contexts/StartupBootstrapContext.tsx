@@ -1,6 +1,8 @@
 import React, { createContext, startTransition, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listenSafe } from '../services/tauriEvents';
 import type { BootstrapState } from '../types/bootstrap';
+import type { RemoteAiConfig } from '../types/settings';
 
 interface StartupBootstrapContextValue {
     bootstrap: BootstrapState | null;
@@ -9,12 +11,22 @@ interface StartupBootstrapContextValue {
     refresh: () => Promise<BootstrapState | null>;
 }
 
+interface StartupBootstrapProviderProps extends React.PropsWithChildren {
+    initialBootstrap?: BootstrapState | null;
+    initialError?: string | null;
+}
+
 const StartupBootstrapContext = createContext<StartupBootstrapContextValue | null>(null);
 
-export const StartupBootstrapProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
-    const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null);
-    const [isLoading, setIsLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
+export const StartupBootstrapProvider: React.FC<StartupBootstrapProviderProps> = ({
+    children,
+    initialBootstrap,
+    initialError = null,
+}) => {
+    const hasInitial = initialBootstrap !== undefined;
+    const [bootstrap, setBootstrap] = useState<BootstrapState | null>(initialBootstrap ?? null);
+    const [isLoading, setIsLoading] = useState(!hasInitial);
+    const [error, setError] = useState<string | null>(initialError);
 
     const refresh = useCallback(async () => {
         setIsLoading(true);
@@ -36,8 +48,29 @@ export const StartupBootstrapProvider: React.FC<React.PropsWithChildren> = ({ ch
     }, []);
 
     useEffect(() => {
+        if (hasInitial) {
+            return;
+        }
         void refresh();
-    }, [refresh]);
+    }, [hasInitial, refresh]);
+
+    useEffect(() => {
+        let mounted = true;
+        const unlisten = listenSafe('remote-settings-changed', () => {
+            void invoke<RemoteAiConfig>('get_remote_ai_settings')
+                .then((remoteSettings) => {
+                    if (!mounted) return;
+                    setBootstrap((prev) => (prev ? { ...prev, remote_settings: remoteSettings } : prev));
+                })
+                .catch(() => {
+                    // Best-effort refresh; individual providers also handle reloads.
+                });
+        });
+        return () => {
+            mounted = false;
+            unlisten();
+        };
+    }, []);
 
     const value = useMemo<StartupBootstrapContextValue>(() => ({
         bootstrap,

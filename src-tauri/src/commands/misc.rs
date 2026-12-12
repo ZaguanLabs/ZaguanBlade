@@ -42,8 +42,7 @@ pub fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
     window.set_title(&title).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub fn get_runtime_debug_flags() -> HashMap<String, String> {
+pub fn collect_runtime_debug_flags() -> HashMap<String, String> {
     fn read_bool_env(key: &str) -> Option<String> {
         match std::env::var(key)
             .ok()?
@@ -89,6 +88,11 @@ pub fn get_runtime_debug_flags() -> HashMap<String, String> {
         read_bool_env(env_key).map(|value| (String::from(flag_key), value))
     })
     .collect()
+}
+
+#[tauri::command]
+pub fn get_runtime_debug_flags() -> HashMap<String, String> {
+    collect_runtime_debug_flags()
 }
 
 // Virtual Buffer Management Commands - Removed

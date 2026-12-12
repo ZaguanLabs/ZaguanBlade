@@ -44,9 +44,17 @@ export interface AppBarTab {
     isDeletedOnDisk?: boolean;
 }
 
-export function useTabManager(_uncommittedChanges: UncommittedChange[]) {
-    const [activeTabId, setActiveTabId] = useState<string | null>(null);
-    const [tabs, setTabs] = useState<Tab[]>([]);
+export interface UseTabManagerOptions {
+    initialTabs?: Tab[];
+    initialActiveTabId?: string | null;
+}
+
+export function useTabManager(
+    _uncommittedChanges: UncommittedChange[],
+    options?: UseTabManagerOptions,
+) {
+    const [activeTabId, setActiveTabId] = useState<string | null>(() => options?.initialActiveTabId ?? null);
+    const [tabs, setTabs] = useState<Tab[]>(() => options?.initialTabs ?? []);
     const [aiEditedFilePaths, setAiEditedFilePaths] = useState<Set<string>>(new Set());
     const [unseenAiEditedFilePaths, setUnseenAiEditedFilePaths] = useState<Set<string>>(new Set());
     const processingFilesRef = useRef<Set<string>>(new Set());

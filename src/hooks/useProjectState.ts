@@ -36,6 +36,8 @@ interface UseProjectStateOptions {
     activeTerminalId: string;
     terminalHeight: number;
     chatPanelWidth: number;
+    initialState?: ProjectState | null;
+    initialStateProjectPath?: string | null;
     onStateLoaded?: (state: ProjectState) => void;
     beforeShutdown?: () => Promise<boolean>;
 }
@@ -71,10 +73,18 @@ export function useProjectState({
     activeTerminalId,
     terminalHeight,
     chatPanelWidth,
+    initialState,
+    initialStateProjectPath,
     onStateLoaded,
     beforeShutdown,
 }: UseProjectStateOptions): UseProjectStateReturn {
-    const [loaded, setLoaded] = useState(false);
+    const prehydratedForProject = Boolean(
+        projectPath && initialStateProjectPath && projectPath === initialStateProjectPath && initialState !== undefined,
+    );
+    const initialSignature = prehydratedForProject && initialState
+        ? serializeProjectState(initialState)
+        : null;
+    const [loaded, setLoaded] = useState(prehydratedForProject);
     const [isClosing, setIsClosing] = useState(false);
 
     // Refs for state tracking
@@ -82,8 +92,9 @@ export function useProjectState({
     const isDirtyRef = useRef(false);
     const isRestoringRef = useRef(false);
     const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const lastSavedSignatureRef = useRef<string | null>(null);
-    const lastObservedSignatureRef = useRef<string | null>(null);
+    const lastSavedSignatureRef = useRef<string | null>(initialSignature);
+    const lastObservedSignatureRef = useRef<string | null>(initialSignature);
+    const loadedProjectPathRef = useRef<string | null>(prehydratedForProject ? projectPath : null);
     const beforeShutdownRef = useRef(beforeShutdown);
     const projectStateInputsRef = useRef<ProjectStateInputs>({
         projectPath,
@@ -175,14 +186,18 @@ export function useProjectState({
         }
     }, [projectPath]);
 
-    // Initial Load Effect
+    // Initial Load Effect (runs when projectPath changes or was not pre-hydrated by bootstrap)
     useEffect(() => {
-        if (!projectPath || loaded) return;
+        if (!projectPath) return;
+        if (loaded && loadedProjectPathRef.current === projectPath) return;
 
+        let cancelled = false;
         const load = async () => {
             isRestoringRef.current = true;
+            setLoaded(false);
 
             const state = await loadState();
+            if (cancelled) return;
 
             if (state && onStateLoaded) {
                 const signature = serializeProjectState(state);
@@ -195,6 +210,7 @@ export function useProjectState({
                 lastObservedSignatureRef.current = null;
             }
 
+            loadedProjectPathRef.current = projectPath;
             setLoaded(true);
 
             setTimeout(() => {
@@ -202,7 +218,10 @@ export function useProjectState({
             }, 100);
         };
 
-        load();
+        void load();
+        return () => {
+            cancelled = true;
+        };
     }, [projectPath, loadState, onStateLoaded, loaded]);
 
     // Change Detection Effect

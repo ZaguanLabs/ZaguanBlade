@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useOptionalStartupBootstrap } from './StartupBootstrapContext';
 import { listenSafe } from '../services/tauriEvents';
 import type { RemoteAiConfig } from '../types/settings';
-import { applyThemeToDocument, availableThemes, defaultThemeId, getThemeById, normalizeThemeId } from '../themes';
+import { applyThemeToDocument, availableThemes, defaultThemeId, getThemeById, normalizeThemeId, readCachedThemeId } from '../themes';
 
 interface ThemeContextValue {
     availableThemes: typeof availableThemes;
@@ -15,10 +15,12 @@ interface ThemeContextValue {
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export const ThemeProvider: React.FC<React.PropsWithChildren> = ({ children }) => {
-    const [themeId, setThemeIdState] = useState(defaultThemeId);
     const bootstrapContext = useOptionalStartupBootstrap();
     const bootstrap = bootstrapContext?.bootstrap ?? null;
     const isBootstrapLoading = bootstrapContext?.isLoading ?? false;
+    const [themeId, setThemeIdState] = useState(() =>
+        bootstrap ? normalizeThemeId(bootstrap.remote_settings.theme) : readCachedThemeId()
+    );
 
     useEffect(() => {
         if (bootstrap) {
