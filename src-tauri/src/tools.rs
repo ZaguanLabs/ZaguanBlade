@@ -2285,6 +2285,21 @@ mod tests {
     }
 
     #[test]
+    fn apply_edit_miss_handles_multibyte_text_at_the_old_preview_boundary() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("example.txt");
+        std::fs::write(&file, "original").unwrap();
+        let args = serde_json::json!({
+            "path": "example.txt",
+            "old_text": format!("{}ñ", "a".repeat(99)),
+            "new_text": "replacement"
+        });
+        let result = execute_tool(workspace.path(), "apply_edit", &args.to_string());
+        assert!(!result.success);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "original");
+    }
+
+    #[test]
     fn apply_patch_replaces_single_exact_match() {
         let content = "A\nTARGET\nB\n";
         let updated = apply_patch_to_string(content, "TARGET", "REPLACED").unwrap();
@@ -9884,17 +9899,7 @@ fn apply_edit_tool<R: tauri::Runtime>(
                     Err(e) => ToolResult::err(e.to_string()),
                 }
             }
-            Err(e) => {
-                // Provide helpful debugging info
-                let _preview_len = 200.min(content.len());
-                let _old_preview = if old_text.len() > 100 {
-                    format!("{}... ({} chars)", &old_text[..100], old_text.len())
-                } else {
-                    old_text.clone()
-                };
-
-                ToolResult::err(e)
-            }
+            Err(e) => ToolResult::err(e),
         }
     }
 }
