@@ -102,14 +102,15 @@ export default defineConfig(async () => ({
                         ) {
                             return 'vendor-react';
                         }
-                        // CodeMirror language packages: no manual chunk — each
-                        // @codemirror/lang-* stays independently loadable via its
-                        // own dynamic import, avoiding the all-languages chunk.
-                        // CodeMirror core (state/view/language) is grouped together.
-                        if (id.includes('@codemirror/lang-')) {
-                            return undefined;
-                        }
-                        if (id.includes('@codemirror') || id.includes('codemirror') || id.includes('@lezer')) {
+                        // Keep language extensions AND their Lezer grammars behind
+                        // the editor's dynamic imports. Only share the parser runtime.
+                        if (
+                            (id.includes('@codemirror/') && !id.includes('@codemirror/lang-')) ||
+                            isNodeModulePackage(id, 'codemirror') ||
+                            isNodeModulePackage(id, '@lezer/common') ||
+                            isNodeModulePackage(id, '@lezer/highlight') ||
+                            isNodeModulePackage(id, '@lezer/lr')
+                        ) {
                             return 'vendor-codemirror';
                         }
                         // XTerm (Terminal)
