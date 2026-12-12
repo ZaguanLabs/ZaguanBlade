@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { MessageBlock } from '../../types/chat';
 import {
+    type PendingDeltaItem,
+    queueMessageDelta,
     appendReasoningDeltaToBlocks,
     appendTextDeltaToBlocks,
     insertCommandExecutionChronologically,
@@ -96,4 +98,18 @@ test('skips todo_write tool calls and places late tool_call before its command_e
         blocks.map((block) => `${block.type}:${block.id}`),
         ['tool_call:cmd-1', 'command_execution:cmd-1'],
     );
+});
+
+test('queues one update per consecutive run, preserving whitespace, timing and order', () => {
+    const queue: PendingDeltaItem[] = [];
+    queueMessageDelta(queue, 'content', '  ', 1, 100);
+    queueMessageDelta(queue, 'content', 'before', 2, 102);
+    queueMessageDelta(queue, 'reasoning', 'think', 3, 104);
+    queueMessageDelta(queue, 'reasoning', ' more', 4, 106);
+    queueMessageDelta(queue, 'content', 'after', 5, 108);
+    assert.deepEqual(queue, [
+        { kind: 'content', chunk: '  before', seq: 2, startedAt: 100, receivedAt: 102 },
+        { kind: 'reasoning', chunk: 'think more', seq: 4, startedAt: 104, receivedAt: 106 },
+        { kind: 'content', chunk: 'after', seq: 5, startedAt: 108, receivedAt: 108 },
+    ]);
 });

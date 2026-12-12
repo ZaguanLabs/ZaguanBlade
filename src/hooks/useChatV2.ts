@@ -9,6 +9,8 @@ import { useEditorActions } from '../contexts/EditorContext';
 import { MessageBuffer } from '../utils/eventBuffer';
 import { ensureMessagesHaveBlocks, insertAssistantMessageAfterLastUser, upsertSplitTextBlocks } from '../utils/messageBlocks';
 import {
+    type PendingDeltaItem,
+    queueMessageDelta,
     appendReasoningDeltaToBlocks,
     appendTextDeltaToBlocks,
     findLastBlockIdOfType,
@@ -90,13 +92,6 @@ export interface ChatRuntimeActions {
     setActiveTodos: (value: TodoItem[] | ((current: TodoItem[]) => TodoItem[])) => void;
     deleteQueuedRequest: (index: number) => void;
     editLastUserMessage: () => Promise<QueuedRequest | null>;
-}
-
-interface PendingDeltaItem {
-    kind: 'content' | 'reasoning';
-    chunk: string;
-    seq: number;
-    receivedAt: number;
 }
 
 interface PendingToolCompletion {
@@ -486,7 +481,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     const toolChunkCountsRef = useRef<Map<string, { chunkCount: number; startedAt: number; lastChunkAt: number }>>(new Map());
     const messageCompletionCleanupTimersRef = useRef<Map<string, number>>(new Map());
     const todoSummaryTimerRef = useRef<number | null>(null);
-    const pendingTimeoutsRef = useRef<number[]>([]);
+    const pendingTimeoutsRef = useRef(new Set<number>());
     const ignoredChatEventIdsRef = useRef<Set<string>>(new Set());
     const lastToolActivityDispatchAtRef = useRef(0);
     const tryDrainQueueRef = useRef<() => void>(() => undefined);
@@ -535,11 +530,17 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         }
     }, []);
 
+    const scheduleTimeout = useCallback((callback: () => void, delay: number) => {
+        const timerId = window.setTimeout(() => {
+            pendingTimeoutsRef.current.delete(timerId);
+            callback();
+        }, delay);
+        pendingTimeoutsRef.current.add(timerId);
+    }, []);
+
     const clearPendingTimers = useCallback(() => {
-        if (pendingTimeoutsRef.current.length > 0) {
-            pendingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
-            pendingTimeoutsRef.current = [];
-        }
+        pendingTimeoutsRef.current.forEach((timerId) => window.clearTimeout(timerId));
+        pendingTimeoutsRef.current.clear();
         if (messageCompletionCleanupTimersRef.current.size > 0) {
             messageCompletionCleanupTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
             messageCompletionCleanupTimersRef.current.clear();
@@ -558,12 +559,16 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
     const scheduleMessageCompletionCleanup = useCallback((id: string) => {
         cancelMessageCompletionCleanup(id);
+        const activityAtCompletion = chatStore.getState().toolActivity;
         const timerId = window.setTimeout(() => {
             messageCompletionCleanupTimersRef.current.delete(id);
             messageBufferRef.current?.clear(id);
             pendingWhitespaceRef.current.delete(id);
-            lastToolActivityDispatchAtRef.current = Date.now();
-            chatStore.setToolActivity(null);
+            // A queued turn can already be streaming a different tool.
+            if (activityAtCompletion && chatStore.getState().toolActivity === activityAtCompletion) {
+                lastToolActivityDispatchAtRef.current = Date.now();
+                chatStore.setToolActivity(null);
+            }
             chatStore.updateMessageById(id, (message) => (
                 message.streaming ? { ...message, streaming: undefined } : message
             ));
@@ -606,10 +611,10 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         const existing = chatStore.getMessageById(id);
         let content = existing?.content ?? '';
         let reasoning = existing?.reasoning ?? '';
-        let blocks: MessageBlock[] = existing?.blocks ? existing.blocks.slice() : [];
+        let blocks: MessageBlock[] = existing?.blocks ?? [];
         let pendingWs = pendingWhitespaceRef.current.get(id) ?? '';
         let seq = existing?.streaming?.seq ?? 0;
-        const startTime = existing?.streaming?.startTime ?? items[0].receivedAt;
+        const startTime = existing?.streaming?.startTime ?? items[0].startedAt;
         let lastSeqAt = existing?.streaming?.lastSeqAt ?? items[0].receivedAt;
         let activeKind: StreamingState['activeKind'] = existing?.streaming?.activeKind;
         let activeBlockId: string | undefined = existing?.streaming?.activeBlockId;
@@ -860,16 +865,13 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
         try {
             const cachedSnapshot = getEditorSnapshotRef.current();
-            const snapshotPromise = waitForBladeEvent((envelope) => {
+            const snapshotEnvelope = await waitForBladeEvent((envelope) => {
                 if (envelope.event.type !== 'Editor') {
                     return false;
                 }
                 const payload = envelope.event.payload as { type: string; payload: unknown };
                 return payload.type === 'StateSnapshot';
-            }, 300);
-
-            await EditorFacade.getState();
-            const snapshotEnvelope = await snapshotPromise;
+            }, 300, () => EditorFacade.getState());
             const snapshot = (snapshotEnvelope.event.payload as {
                 type: 'StateSnapshot';
                 payload: {
@@ -1179,7 +1181,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                         queue = [];
                         pendingDeltasRef.current.set(id, queue);
                     }
-                    queue.push({ kind: type, chunk, seq, receivedAt: now });
+                    queueMessageDelta(queue, type, chunk, seq, now);
 
                     const existing = chatStore.getMessageById(id);
                     if (!existing && !isWhitespaceOnly(chunk)) {
@@ -1221,8 +1223,12 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
             lastToolActivityDispatchAtRef.current = Date.now();
             chatStore.setToolActivity(null);
 
-            const settleTodosTimer = window.setTimeout(() => {
+            const todosAtCompletion = chatStore.getState().activeTodos;
+            scheduleTimeout(() => {
                 const currentTodos = chatStore.getState().activeTodos;
+                if (dispatchInFlightRef.current && currentTodos !== todosAtCompletion) {
+                    return;
+                }
                 if (currentTodos.length === 0 || currentTodos.every((todo) => todo.status === 'completed')) {
                     return;
                 }
@@ -1230,7 +1236,6 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 chatStore.setActiveTodos(completed);
                 scheduleCompletedPlanSummary(completed, 1500);
             }, 500);
-            pendingTimeoutsRef.current.push(settleTodosTimer);
 
             tryDrainQueueRef.current();
         });
@@ -1684,17 +1689,12 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
                 if (action !== 'streaming') {
                     toolChunkCountsRef.current.delete(key);
-                    const timer = window.setTimeout(() => {
-                        const current = chatStore.getState().toolActivity;
-                        if (!current) {
-                            return;
-                        }
-                        const currentKey = current.toolCallId || `${current.toolName}:${current.filePath}`;
-                        if (currentKey === key) {
+                    const finishedActivity = chatStore.getState().toolActivity;
+                    scheduleTimeout(() => {
+                        if (chatStore.getState().toolActivity === finishedActivity) {
                             setToolActivity(null);
                         }
                     }, 2000);
-                    pendingTimeoutsRef.current.push(timer);
                 }
             }
         });
@@ -1729,6 +1729,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         scheduleCompletedPlanSummary,
         scheduleFlush,
         scheduleMessageCompletionCleanup,
+        scheduleTimeout,
         setToolActivity,
         updateToolCallsStatusLocally,
     ]);

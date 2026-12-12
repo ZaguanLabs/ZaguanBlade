@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import type {
     ChatMessage,
     ChatMode,
@@ -90,7 +90,7 @@ export class ChatStore {
             messageQueue: initial?.messageQueue ?? [],
         };
         if (this.state.messages.length > 0) {
-            this.rebuildIndices(this.state.messages);
+            this.state.messageOrder = this.rebuildIndices(this.state.messages);
         }
     }
 
@@ -168,9 +168,9 @@ export class ChatStore {
             nextOrder[i] = key;
             nextById.set(key, msg);
             nextIndexById.set(key, i);
-            if (msg.tool_calls && msg.id) {
+            if (msg.tool_calls) {
                 for (let j = 0; j < msg.tool_calls.length; j += 1) {
-                    nextToolOwner.set(msg.tool_calls[j].id, msg.id);
+                    nextToolOwner.set(msg.tool_calls[j].id, key);
                 }
             }
         }
@@ -204,14 +204,21 @@ export class ChatStore {
 
         const nextMessages = this.state.messages.slice();
         nextMessages[index] = next;
-        this.state = {
-            ...this.state,
-            messages: nextMessages,
-        };
+        // A renamed row or removed tool needs the same reconciliation as a
+        // history replacement. Ordinary deltas keep both indices intact.
+        const toolsChanged = next.tool_calls !== current.tool_calls;
+        if (getMessageKey(next, index) !== id || (toolsChanged && current.tool_calls?.some(
+            (tool, i) => tool.id !== next.tool_calls?.[i]?.id,
+        ))) {
+            this.setMessages(nextMessages);
+            return true;
+        }
+
+        this.state = { ...this.state, messages: nextMessages };
         this.messagesById.set(id, next);
-        if (next.tool_calls && next.id) {
-            for (let i = 0; i < next.tool_calls.length; i += 1) {
-                this.toolCallOwnerById.set(next.tool_calls[i].id, next.id);
+        if (toolsChanged && next.tool_calls) {
+            for (let i = current.tool_calls?.length ?? 0; i < next.tool_calls.length; i += 1) {
+                this.toolCallOwnerById.set(next.tool_calls[i].id, id);
             }
         }
 
@@ -356,93 +363,30 @@ export class ChatStore {
 
 export const chatStore = new ChatStore();
 
-export function useChatMessageOrder(): string[] {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('messageOrder', cb),
-        () => chatStore.getState().messageOrder,
-    );
+// React resubscribes whenever the subscribe function changes identity.
+// Share the slice callbacks across renders and scope row callbacks to their ID.
+function createSliceHook<K extends ChatStoreSlice>(key: K) {
+    const subscribe = (notify: () => void) => chatStore.subscribeSlice(key, notify);
+    const getSnapshot = () => chatStore.getState()[key];
+    return function useChatSlice(): ChatStoreSnapshot[K] {
+        return useSyncExternalStore(subscribe, getSnapshot);
+    };
 }
 
 export function useChatMessage(id: string): ChatMessage | undefined {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeMessage(id, cb),
-        () => chatStore.getMessageById(id),
-    );
+    const subscribe = useCallback((notify: () => void) => chatStore.subscribeMessage(id, notify), [id]);
+    return useSyncExternalStore(subscribe, () => chatStore.getMessageById(id));
 }
 
-export function useChatMessages(): ChatMessage[] {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('messages', cb),
-        () => chatStore.getState().messages,
-    );
-}
-
-export function useChatLoading(): boolean {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('loading', cb),
-        () => chatStore.getState().loading,
-    );
-}
-
-export function useChatError(): string | null {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('error', cb),
-        () => chatStore.getState().error,
-    );
-}
-
-export function useChatModels(): ModelInfo[] {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('models', cb),
-        () => chatStore.getState().models,
-    );
-}
-
-export function useChatSelectedModelId(): string {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('selectedModelId', cb),
-        () => chatStore.getState().selectedModelId,
-    );
-}
-
-export function useChatMode(): ChatMode {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('chatMode', cb),
-        () => chatStore.getState().chatMode,
-    );
-}
-
-export function useChatPendingActions(): StructuredAction[] | null {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('pendingActions', cb),
-        () => chatStore.getState().pendingActions,
-    );
-}
-
-export function useChatPendingApprovalRequest(): HookApprovalRequest | null {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('pendingApprovalRequest', cb),
-        () => chatStore.getState().pendingApprovalRequest,
-    );
-}
-
-export function useChatToolActivity(): ToolActivityState | null {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('toolActivity', cb),
-        () => chatStore.getState().toolActivity,
-    );
-}
-
-export function useChatActiveTodos(): TodoItem[] {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('activeTodos', cb),
-        () => chatStore.getState().activeTodos,
-    );
-}
-
-export function useChatMessageQueue(): QueuedRequest[] {
-    return useSyncExternalStore(
-        (cb) => chatStore.subscribeSlice('messageQueue', cb),
-        () => chatStore.getState().messageQueue,
-    );
-}
+export const useChatMessageOrder = createSliceHook('messageOrder');
+export const useChatMessages = createSliceHook('messages');
+export const useChatLoading = createSliceHook('loading');
+export const useChatError = createSliceHook('error');
+export const useChatModels = createSliceHook('models');
+export const useChatSelectedModelId = createSliceHook('selectedModelId');
+export const useChatMode = createSliceHook('chatMode');
+export const useChatPendingActions = createSliceHook('pendingActions');
+export const useChatPendingApprovalRequest = createSliceHook('pendingApprovalRequest');
+export const useChatToolActivity = createSliceHook('toolActivity');
+export const useChatActiveTodos = createSliceHook('activeTodos');
+export const useChatMessageQueue = createSliceHook('messageQueue');

@@ -1,5 +1,32 @@
 import type { MessageBlock } from '../../types/chat';
 
+export interface PendingDeltaItem {
+    kind: 'content' | 'reasoning';
+    chunk: string;
+    seq: number;
+    startedAt: number;
+    receivedAt: number;
+}
+
+/** Combine adjacent deltas after sequencing, before copying display blocks.
+ * Each queue belongs to one message and is flushed at tool boundaries. */
+export function queueMessageDelta(
+    queue: PendingDeltaItem[],
+    kind: PendingDeltaItem['kind'],
+    chunk: string,
+    seq: number,
+    receivedAt: number,
+): void {
+    const tail = queue[queue.length - 1];
+    if (tail?.kind === kind) {
+        tail.chunk += chunk;
+        tail.seq = Math.max(tail.seq, seq);
+        tail.receivedAt = receivedAt;
+    } else {
+        queue.push({ kind, chunk, seq, startedAt: receivedAt, receivedAt });
+    }
+}
+
 export interface AppendTextResult {
     blocks: MessageBlock[];
     pendingWhitespace: string;

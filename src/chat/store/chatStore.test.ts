@@ -69,3 +69,39 @@ test('setMessages notifies messageOrder only when order changes and updates tool
     assert.equal(orderNotifications, 1);
     assert.equal(store.getMessageById('a1')?.content, 'Updated');
 });
+
+test('hydration initializes the display order and lookups together, including legacy rows', () => {
+    const store = new ChatStore({ messages: [
+        { role: 'User', content: 'hello' },
+        { id: 'a1', role: 'Assistant', content: 'reply' },
+    ] });
+    assert.deepEqual(store.getState().messageOrder, ['User-0', 'a1']);
+    assert.equal(store.getMessageById('User-0')?.content, 'hello');
+    assert.equal(store.getMessageIndexById('a1'), 1);
+});
+
+test('targeted updates drop obsolete tool owners and notify both sides of an ID change', () => {
+    const store = new ChatStore({ messages: [{
+        id: 'temp', role: 'Assistant', content: '',
+        tool_calls: [{ id: 'old', type: 'function', function: { name: 'read_file', arguments: '{}' } }],
+    }] });
+    const notifications: string[] = [];
+    store.subscribeMessage('temp', () => notifications.push('temp'));
+    store.subscribeMessage('saved', () => notifications.push('saved'));
+    store.subscribeSlice('messageOrder', () => notifications.push('order'));
+    store.updateMessageById('temp', (message) => ({
+        ...message,
+        tool_calls: [{ id: 'new', type: 'function', function: { name: 'read_file', arguments: '{}' } }],
+    }));
+    assert.equal(store.getToolCallOwnerMessageId('old'), undefined);
+    assert.equal(store.getToolCallOwnerMessageId('new'), 'temp');
+    assert.deepEqual(notifications, ['temp']);
+
+    notifications.length = 0;
+    store.updateMessageById('temp', (message) => ({ ...message, id: 'saved' }));
+    assert.deepEqual(notifications.sort(), ['order', 'saved', 'temp']);
+    assert.deepEqual(store.getState().messageOrder, ['saved']);
+    assert.equal(store.getMessageById('temp'), undefined);
+    assert.equal(store.getMessageIndexById('saved'), 0);
+    assert.equal(store.getToolCallOwnerMessageId('new'), 'saved');
+});

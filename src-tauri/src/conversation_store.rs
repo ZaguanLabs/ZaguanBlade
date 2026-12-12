@@ -681,7 +681,7 @@ impl ConversationStore {
         limit: usize,
     ) -> Result<(ConversationMetadata, ConversationPage), String> {
         let metadata = self.load_metadata(id)?;
-        let page = self.load_message_page_before(id, None, limit)?;
+        let page = self.read_page_before(id, metadata.message_count, None, limit)?;
         Ok((metadata, page))
     }
 
@@ -865,8 +865,17 @@ impl ConversationStore {
         before: Option<usize>,
         limit: usize,
     ) -> Result<ConversationPage, String> {
-        let metadata = self.load_metadata(id)?;
-        let total = metadata.message_count;
+        let total = self.load_metadata(id)?.message_count;
+        self.read_page_before(id, total, before, limit)
+    }
+
+    fn read_page_before(
+        &self,
+        id: &str,
+        total: usize,
+        before: Option<usize>,
+        limit: usize,
+    ) -> Result<ConversationPage, String> {
         let end = before.unwrap_or(total).min(total);
         let minimum = end.saturating_sub(limit.min(MAX_PAGE_MESSAGES));
         let mut reversed = Vec::with_capacity(end - minimum);
@@ -1029,21 +1038,19 @@ impl ConversationStore {
 pub fn generate_title(first_message: &str) -> String {
     let trimmed = first_message.trim();
 
-    // Handle slash commands
-    // Handle slash commands
     if let Some(without_slash) = trimmed.strip_prefix('/') {
-        if let Some(first_char) = without_slash.chars().next() {
-            return format!("{}{}", first_char.to_uppercase(), &without_slash[1..]);
+        let mut chars = without_slash.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
         }
         return String::new();
     }
 
-    // Take first 50 characters, truncate at word boundary
-    if trimmed.len() <= 50 {
+    // Limit by characters, then prefer a word boundary within the prefix.
+    let Some((end, _)) = trimmed.char_indices().nth(50) else {
         return trimmed.to_string();
-    }
-
-    let truncated = &trimmed[..50];
+    };
+    let truncated = &trimmed[..end];
     if let Some(last_space) = truncated.rfind(' ') {
         format!("{}...", &truncated[..last_space])
     } else {
@@ -1170,6 +1177,17 @@ mod tests {
     }
 
     #[test]
+    fn titles_handle_multibyte_commands_and_truncation() {
+        assert_eq!(generate_title("/árbol de archivos"), "Árbol de archivos");
+        assert_eq!(generate_title(&"ñ".repeat(50)), "ñ".repeat(50));
+        let prefix = format!("{}🚀", "a".repeat(49));
+        assert_eq!(
+            generate_title(&format!("{prefix}z")),
+            format!("{prefix}...")
+        );
+    }
+
+    #[test]
     fn round_trip_preserves_every_message_field() {
         let temp = TempDir::new().unwrap();
         let mut store = ConversationStore::new(temp.path().join("conversations")).unwrap();
@@ -1239,6 +1257,16 @@ mod tests {
         assert_eq!(page.offset, 5);
         assert_eq!(page.total, 10);
         assert_eq!(page.messages.len(), 3);
+        let (metadata, tail) = store.load_conversation_tail("paged", 3).unwrap();
+        assert_eq!(tail.total, metadata.message_count);
+        assert_eq!(tail.offset, 7);
+        assert_eq!(tail.messages[0].content, "message 7");
+        assert_eq!(tail.messages[2].content, "message 9");
+        let older = store
+            .load_message_page_before("paged", Some(tail.offset), 3)
+            .unwrap();
+        assert_eq!(older.offset, 4);
+        assert_eq!(older.messages[2].content, "message 6");
         assert!(store.load_conversation("paged").is_err());
     }
 

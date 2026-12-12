@@ -30,6 +30,7 @@ function mapHistoryMessage(msg: HistoryMessage | any): ChatMessage {
         role: mapHistoryRole(msg.role),
         content: msg.content,
         images: msg.images,
+        resources: msg.resources,
         mentions: msg.mentions,
         reasoning: msg.reasoning,
         tool_call_id: msg.tool_call_id,
@@ -162,16 +163,6 @@ export function useHistory() {
     }, []);
 
     const loadConversation = useCallback(async (sessionId: string): Promise<ChatMessage[]> => {
-        // We need projectId to check settings, but loadConversation doesn't take it as arg.
-        // However, we can assume if we are loading a conversation, we might need to check Global or try local first.
-        // Or better: try local load, if it fails then server?
-        // Actually, if we are in local mode, we should ONLY try local.
-        // Since we don't have projectId here easily (it's in the component), let's try to detect mode via
-        // 'get_current_workspace' or similar?
-        // For now, let's just try local load first if we can, or check global settings?
-        // A safer bet: The ID itself might tell us? No.
-        // Let's assume we can check the current workspace.
-
         let useLocal = false;
         try {
             const isLocalActive = await invoke<boolean>('is_local_model_active').catch(() => false);
@@ -190,83 +181,44 @@ export function useHistory() {
             console.warn('Failed to check usage mode in loadConversation', e);
         }
 
-        if (useLocal) {
-            console.debug('[useHistory] Loading conversation from LOCAL storage');
-            setLoading(true);
-            setError(null);
-            try {
-                await invoke('load_conversation', { id: sessionId });
-                const page = await invoke<LocalConversationPage>('load_conversation_page', {
-                    id: sessionId,
-                    before: null,
-                    limit: LOCAL_HISTORY_PAGE_SIZE,
-                });
-                const chatMessages = page.messages.map(mapHistoryMessage);
+        setLoading(true);
+        setError(null);
+        try {
+            if (useLocal) {
+                const page = await invoke<LocalConversationPage>('load_conversation', { id: sessionId });
                 setLocalPageCursor({
                     conversationId: sessionId,
                     offset: page.offset,
                     total: page.total,
                 });
-
-                setLoading(false);
-                return ensureMessagesHaveBlocks(chatMessages);
-            } catch (e) {
-                console.error('Failed local load:', e);
-                setError(formatUnknownBackendError(e));
-                setLoading(false);
-                throw e;
+                return ensureMessagesHaveBlocks(page.messages.map(mapHistoryMessage));
             }
-        } else {
+
             setLocalPageCursor(null);
-            return new Promise((resolve, reject) => {
-                setLoading(true);
-                setError(null);
+            const event = await waitForBladeEvent((envelope) => (
+                envelope.event.type === 'History'
+                && envelope.event.payload.type === 'ConversationLoaded'
+                && envelope.event.payload.payload.session_id === sessionId
+            ), 15000, () => BladeDispatcher.history({
+                type: 'LoadConversation',
+                payload: { session_id: sessionId },
+            }));
 
-                const loadFromServer = async () => {
-                    try {
-                        const eventPromise = waitForBladeEvent((envelope) => {
-                            if (envelope.event.type !== 'History') {
-                                return false;
-                            }
-
-                            const historyEvent = envelope.event.payload;
-                            return historyEvent.type === 'ConversationLoaded'
-                                && historyEvent.payload.session_id === sessionId;
-                        }, 15000);
-
-                        await BladeDispatcher.history({
-                            type: 'LoadConversation',
-                            payload: { session_id: sessionId }
-                        });
-
-                        const event = await eventPromise;
-                        const historyEvent = event.event.payload as {
-                            type: 'ConversationLoaded';
-                            payload: {
-                                session_id: string;
-                                messages: HistoryMessage[];
-                            };
-                        };
-                        const messages: ChatMessage[] = historyEvent.payload.messages.map((msg: HistoryMessage) => ({
-                            ...mapHistoryMessage(msg),
-                            tool_calls: msg.tool_calls?.map((tc) => ({
-                                ...tc,
-                                status: 'complete' as const
-                            })),
-                        }));
-
-                        setLoading(false);
-                        resolve(ensureMessagesHaveBlocks(messages));
-                    } catch (e) {
-                        console.error('Failed to load conversation:', e);
-                        setError(formatUnknownBackendError(e));
-                        setLoading(false);
-                        reject(e);
-                    }
-                };
-
-                void loadFromServer();
-            });
+            const historyEvent = event.event.payload as {
+                type: 'ConversationLoaded';
+                payload: { session_id: string; messages: HistoryMessage[] };
+            };
+            const messages = historyEvent.payload.messages.map((msg) => ({
+                ...mapHistoryMessage(msg),
+                tool_calls: msg.tool_calls?.map((tc) => ({ ...tc, status: 'complete' as const })),
+            }));
+            return ensureMessagesHaveBlocks(messages);
+        } catch (e) {
+            console.error('[useHistory] Failed to load conversation:', e);
+            setError(formatUnknownBackendError(e));
+            throw e;
+        } finally {
+            setLoading(false);
         }
     }, []);
 

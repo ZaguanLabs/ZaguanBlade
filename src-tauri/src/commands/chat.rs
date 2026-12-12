@@ -197,17 +197,16 @@ pub async fn load_conversation(
     id: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<(), String> {
+) -> Result<conversation_store::ConversationPage, String> {
     graceful_close_active_chat_session(state.inner()).await;
     crate::commands::acp::end_agent_session_unless(&app, Some(&id));
 
-    let blocking_id = id.clone();
     let app_for_task = app.clone();
     let (metadata, page) = tokio::task::spawn_blocking(move || {
         let state = app_for_task.state::<AppState>();
         state.with_conversation_store(|store| {
-            let loaded = store.load_conversation_tail(&blocking_id, 100)?;
-            store.set_active(&blocking_id)?;
+            let loaded = store.load_conversation_tail(&id, 100)?;
+            store.set_active(&id)?;
             Ok(loaded)
         })
     })
@@ -219,13 +218,17 @@ pub async fn load_conversation(
     let runtime_mode = metadata.runtime_mode.clone();
     let mode_source = metadata.mode_source.clone();
 
+    // Give the UI the same bounded page used to restore the model context.
+    // Copy outside the locks so opening history never needs a second disk read.
+    let history =
+        ConversationHistory::from_persisted_page(metadata, page.messages.clone(), page.offset);
+
     // Acquire chat_manager BEFORE conversation to match the global lock order
     // (chat_manager -> conversation) and prevent AB-BA deadlocks.
     let session_id = {
         let mut mgr = state.chat_manager.lock().unwrap();
         let mut conversation = state.conversation.lock().unwrap();
-        *conversation =
-            ConversationHistory::from_persisted_page(metadata, page.messages, page.offset);
+        *conversation = history;
 
         // Restore session ID to ChatManager so it can resume the session.
         // Pre-Blade-minting conversations may lack one — mint on the spot so the
@@ -253,7 +256,7 @@ pub async fn load_conversation(
     crate::blade_event_scheduler::reset_chat_stream();
     emit_session_id_changed(&app, &session_id);
 
-    Ok(())
+    Ok(page)
 }
 
 #[tauri::command]

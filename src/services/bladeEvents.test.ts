@@ -4,6 +4,7 @@ import {
     dispatchBladeEnvelope,
     subscribeBladeEventType,
     subscribeBladeEvents,
+    waitForBladeEvent,
 } from './bladeEvents';
 import type { BladeEventEnvelope } from '../types/blade';
 
@@ -72,4 +73,50 @@ test('bladeEvents routes events only to matching typed subscribers and global su
         unsubChat();
         unsubTerminal();
     }
+});
+
+test('waitForBladeEvent captures an immediate reply and unsubscribes on the first match', async () => {
+    const reply = makeEnvelope({
+        type: 'Terminal',
+        payload: { type: 'Output', payload: { id: 't1', seq: 1, data: 'ok' } },
+    });
+    let calls = 0;
+    const event = await waitForBladeEvent((envelope) => {
+        calls++;
+        return envelope.id === reply.id;
+    }, 100, async () => {
+        dispatchBladeEnvelope({ ...reply, id: 'unrelated' });
+        dispatchBladeEnvelope(reply);
+        dispatchBladeEnvelope(reply);
+    });
+    assert.equal(event, reply);
+    assert.equal(calls, 2);
+});
+
+test('failed requests release their event waiter without waiting for the timeout', async () => {
+    let calls = 0;
+    await assert.rejects(waitForBladeEvent(() => {
+        calls++;
+        return true;
+    }, 100, async () => {
+        throw new Error('request failed');
+    }), /request failed/);
+    dispatchBladeEnvelope(makeEnvelope({
+        type: 'Terminal',
+        payload: { type: 'Output', payload: { id: 't1', seq: 1, data: 'ok' } },
+    }));
+    assert.equal(calls, 0);
+});
+
+test('a stalled request times out and releases its listener', async () => {
+    let calls = 0;
+    await assert.rejects(waitForBladeEvent(() => {
+        calls++;
+        return true;
+    }, 5, () => new Promise(() => {})));
+    dispatchBladeEnvelope(makeEnvelope({
+        type: 'Terminal',
+        payload: { type: 'Output', payload: { id: 't1', seq: 1, data: 'late' } },
+    }));
+    assert.equal(calls, 0);
 });

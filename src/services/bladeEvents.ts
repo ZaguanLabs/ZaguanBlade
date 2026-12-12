@@ -80,6 +80,7 @@ async function ensureBladeEventListener(): Promise<void> {
         tauriUnlisten = unlisten;
     }).finally(() => {
         listenerSetupPromise = null;
+        teardownBladeEventListenerIfIdle();
     });
 
     return listenerSetupPromise;
@@ -87,16 +88,6 @@ async function ensureBladeEventListener(): Promise<void> {
 
 function teardownBladeEventListenerIfIdle(): void {
     if (totalSubscriberCount > 0) {
-        return;
-    }
-
-    if (listenerSetupPromise) {
-        void listenerSetupPromise.then(() => {
-            if (totalSubscriberCount === 0 && tauriUnlisten) {
-                tauriUnlisten();
-                tauriUnlisten = null;
-            }
-        });
         return;
     }
 
@@ -186,29 +177,48 @@ export function subscribeBladeNestedEventType<
     });
 }
 
+/** Install the listener before dispatching a request, even on first use. */
 export async function waitForBladeEvent(
     predicate: (envelope: BladeEventEnvelope) => boolean,
     timeoutMs = 1000,
+    request?: () => Promise<unknown>,
 ): Promise<BladeEventEnvelope> {
-    await ensureBladeEventListener();
+    let unsubscribe: Unsubscribe | undefined;
+    const response = new Promise<BladeEventEnvelope>((resolve, reject) => {
+        unsubscribe = subscribeBladeEvents((envelope) => {
+            try {
+                if (predicate(envelope)) {
+                    unsubscribe?.();
+                    resolve(envelope);
+                }
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
 
-    return new Promise<BladeEventEnvelope>((resolve, reject) => {
-        const timeoutId = window.setTimeout(() => {
-            unsubscribe();
+    let disposed = false;
+    const dispatch = async () => {
+        // The subscription starts native setup synchronously. A slow setup
+        // must never dispatch a request after its caller timed out.
+        await listenerSetupPromise;
+        if (!disposed) return request?.();
+    };
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
             reject(new Error(i18n.t('errors.bladeEventTimeout', {
                 defaultValue: 'Timed out waiting for blade-event after {{timeoutMs}}ms',
                 timeoutMs,
             })));
         }, timeoutMs);
-
-        const unsubscribe = subscribeBladeEvents((envelope) => {
-            if (!predicate(envelope)) {
-                return;
-            }
-
-            window.clearTimeout(timeoutId);
-            unsubscribe();
-            resolve(envelope);
-        });
     });
+    try {
+        const [event] = await Promise.race([Promise.all([response, dispatch()]), timeout]);
+        return event;
+    } finally {
+        disposed = true;
+        clearTimeout(timeoutId);
+        unsubscribe?.();
+    }
 }

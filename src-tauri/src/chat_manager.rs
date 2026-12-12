@@ -2935,129 +2935,21 @@ impl ChatManager {
             return DrainResult::None;
         }
 
-        let is_openai_text = self.stream_plain_text;
-        let use_reasoning_parser = self.stream_parse_reasoning;
-
         let mut batched_chunk = String::new();
         let mut done = false;
         let mut error_msg: Option<String> = None;
         let mut server_disconnected = false;
 
-        // Helper macro to flush current batch
-        macro_rules! flush_batch {
-            () => {
-                if !batched_chunk.is_empty() {
-                    let s = batched_chunk.clone();
-
-                    if let Some(assistant_msg) = conversation.last_assistant_mut() {
-                        if is_openai_text {
-                            assistant_msg.content.push_str(&s);
-                            assistant_msg.append_text_block(&s);
-                            if assistant_msg.tool_calls.is_some()
-                                && assistant_msg.content_before_tools.is_some()
-                            {
-                                let after = assistant_msg
-                                    .content_after_tools
-                                    .get_or_insert_with(String::new);
-                                after.push_str(&s);
-                            }
-                            let mid = assistant_msg.id.clone().unwrap_or_default();
-                            self.pending_results.push_back(DrainResult::Update(mid, s));
-                        } else {
-                            let segments = self.process_incoming_chunk(
-                                &s,
-                                assistant_msg,
-                                use_reasoning_parser,
-                            );
-                            for segment in segments {
-                                match segment {
-                                    crate::reasoning_parser::ReasoningSegment::Text(text) => {
-                                        if text.is_empty() {
-                                            continue;
-                                        }
-                                        if !xml_parser::is_xml_tool_output(&text) {
-                                            assistant_msg.append_text_block(&text);
-                                        }
-                                        if assistant_msg.tool_calls.is_some()
-                                            && assistant_msg.content_before_tools.is_some()
-                                            && !xml_parser::is_xml_tool_output(&text)
-                                        {
-                                            let after = assistant_msg
-                                                .content_after_tools
-                                                .get_or_insert_with(String::new);
-                                            after.push_str(&text);
-                                        }
-                                        let mid = assistant_msg.id.clone().unwrap_or_default();
-                                        self.pending_results
-                                            .push_back(DrainResult::Update(mid, text));
-                                    }
-                                    crate::reasoning_parser::ReasoningSegment::Reasoning(
-                                        reasoning,
-                                    ) => {
-                                        if reasoning.is_empty() {
-                                            continue;
-                                        }
-                                        // process_incoming_chunk already appended this reasoning
-                                        // segment to assistant_msg.reasoning; only emit the delta.
-                                        assistant_msg.append_reasoning_block(&reasoning);
-                                        let mid = assistant_msg.id.clone().unwrap_or_default();
-                                        self.pending_results
-                                            .push_back(DrainResult::Reasoning(mid, reasoning));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        conversation.push(ChatMessage::new(ChatRole::Assistant, String::new()));
-                        if let Some(new_last) = conversation.last_mut() {
-                            if is_openai_text {
-                                new_last.content.push_str(&s);
-                                new_last.append_text_block(&s);
-                                let mid = new_last.id.clone().unwrap_or_default();
-                                self.pending_results.push_back(DrainResult::Update(mid, s));
-                            } else {
-                                let segments =
-                                    self.process_incoming_chunk(&s, new_last, use_reasoning_parser);
-                                for segment in segments {
-                                    match segment {
-                                        crate::reasoning_parser::ReasoningSegment::Text(text) => {
-                                            if text.is_empty() {
-                                                continue;
-                                            }
-                                            if !xml_parser::is_xml_tool_output(&text) {
-                                                new_last.append_text_block(&text);
-                                            }
-                                            let mid = new_last.id.clone().unwrap_or_default();
-                                            self.pending_results
-                                                .push_back(DrainResult::Update(mid, text));
-                                        }
-                                        crate::reasoning_parser::ReasoningSegment::Reasoning(
-                                            reasoning,
-                                        ) => {
-                                            if reasoning.is_empty() {
-                                                continue;
-                                            }
-                                            // process_incoming_chunk already appended this reasoning
-                                            // segment to new_last.reasoning; only emit the delta.
-                                            new_last.append_reasoning_block(&reasoning);
-                                            let mid = new_last.id.clone().unwrap_or_default();
-                                            self.pending_results
-                                                .push_back(DrainResult::Reasoning(mid, reasoning));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    batched_chunk.clear();
-                }
-            };
-        }
-
         for provider_event in events {
             let is_done_event = matches!(&provider_event, ProviderEvent::Done { .. });
             if !is_done_event {
                 self.pending_done_without_tools = false;
+            }
+
+            // Only consecutive text events may share a batch. Keep every other
+            // event (including future variants) in FIFO order with the text.
+            if !batched_chunk.is_empty() && !matches!(&provider_event, ProviderEvent::Chunk(_)) {
+                self.flush_text_batch(conversation, std::mem::take(&mut batched_chunk));
             }
 
             match provider_event {
@@ -3078,10 +2970,13 @@ impl ChatManager {
                             });
                         }
                     }
-                    batched_chunk.push_str(&s);
+                    if batched_chunk.is_empty() {
+                        batched_chunk = s;
+                    } else {
+                        batched_chunk.push_str(&s);
+                    }
                 }
                 ProviderEvent::ToolActivity(payload) => {
-                    flush_batch!();
                     // Track tool_call_ids from tool_progress so we can detect dropped tool calls
                     if payload.action == "streaming" {
                         if let Some(ref id) = payload.tool_call_id {
@@ -3097,12 +2992,10 @@ impl ChatManager {
                     });
                 }
                 ProviderEvent::CognitiveInterrupt(payload) => {
-                    flush_batch!();
                     self.pending_results
                         .push_back(DrainResult::CognitiveInterrupt(payload));
                 }
                 ProviderEvent::ApprovalRequest(payload) => {
-                    flush_batch!();
                     self.pending_results
                         .push_back(DrainResult::ApprovalRequest(payload));
                 }
@@ -3121,8 +3014,6 @@ impl ChatManager {
                             });
                         }
                     }
-                    // Flush any pending text batch before emitting reasoning
-                    flush_batch!();
                     // Emit reasoning immediately for incremental display and proper separation from text
                     if let Some(assistant_msg) = conversation.last_assistant_mut() {
                         let r = assistant_msg.reasoning.get_or_insert_with(String::new);
@@ -3141,7 +3032,6 @@ impl ChatManager {
                     runtime_mode,
                     mode_source,
                 } => {
-                    flush_batch!();
                     // eprintln!("[CHAT MGR] Storing session_id: {}", session_id);
                     self.session_id = Some(session_id.clone());
                     self.planning_mode = planning_mode;
@@ -3157,7 +3047,6 @@ impl ChatManager {
                     content,
                     suggested_name,
                 } => {
-                    flush_batch!();
                     if let Some(last) = conversation.last_mut() {
                         if last.role == ChatRole::Assistant {
                             last.content = "✅ **Research complete!**\n\n📄 Results opened in new editor tab above.".to_string();
@@ -3170,7 +3059,6 @@ impl ChatManager {
                     });
                 }
                 ProviderEvent::ToolCalls(calls) => {
-                    flush_batch!();
                     // Clear matching tool_progress tracking - these tool calls arrived successfully
                     for call in &calls {
                         self.pending_tool_progress.remove(&call.id);
@@ -3217,7 +3105,6 @@ impl ChatManager {
                     stage,
                     percent,
                 } => {
-                    flush_batch!();
                     if let Some(last) = conversation.last_mut() {
                         if last.role == ChatRole::Assistant {
                             last.progress = Some(crate::protocol::ProgressInfo {
@@ -3234,13 +3121,11 @@ impl ChatManager {
                     });
                 }
                 ProviderEvent::TodoUpdated(todos) => {
-                    flush_batch!();
                     // eprintln!("[DRAIN] Todo updated: {} items", todos.len());
                     self.pending_results
                         .push_back(DrainResult::TodoUpdated(todos));
                 }
                 ProviderEvent::Done { finish_reason } => {
-                    flush_batch!();
                     // NOTE: Do NOT clear rx here.
                     // Done can mean either:
                     // - true end-of-turn (final assistant response)
@@ -3303,7 +3188,6 @@ impl ChatManager {
                     done = true;
                 }
                 ProviderEvent::Disconnected { message } => {
-                    flush_batch!();
                     server_disconnected = true;
                     self.last_finish_reason = Some("server_disconnected".to_string());
 
@@ -3361,7 +3245,6 @@ impl ChatManager {
                     done = true;
                 }
                 ProviderEvent::Error(e) => {
-                    flush_batch!();
                     // Ensure progress is cleared on error
                     if let Some(last) = conversation.last_assistant_mut() {
                         if last.progress.is_some() {
@@ -3381,7 +3264,6 @@ impl ChatManager {
                     recoverable,
                     recovery_hint,
                 } => {
-                    flush_batch!();
                     // RFC: Context Length Recovery - emit the event to frontend
                     // eprintln!("[DRAIN] Context length exceeded: {} (tokens: {:?}/{:?}, recoverable: {})",
                     //     message, token_count, max_tokens, recoverable);
@@ -3400,7 +3282,6 @@ impl ChatManager {
                     message,
                     recovery_hint,
                 } => {
-                    flush_batch!();
                     // Message size limit exceeded - emit the event to frontend
                     // eprintln!("[DRAIN] Message too large: {} (hint: {})", message, recovery_hint);
                     self.pending_results
@@ -3413,7 +3294,7 @@ impl ChatManager {
             }
         }
 
-        flush_batch!();
+        self.flush_text_batch(conversation, batched_chunk);
 
         if done {
             let tool_calls = if !self.accumulated_tool_calls.is_empty() {
@@ -3499,39 +3380,65 @@ impl ChatManager {
             .unwrap_or(DrainResult::None)
     }
 
-    fn process_incoming_chunk(
-        &mut self,
-        chunk: &str,
-        last_msg: &mut ChatMessage,
-        parse_reasoning: bool,
-    ) -> Vec<crate::reasoning_parser::ReasoningSegment> {
-        if !parse_reasoning {
-            self.append_content(chunk, last_msg);
-            return vec![crate::reasoning_parser::ReasoningSegment::Text(
-                chunk.to_string(),
-            )];
+    fn flush_text_batch(&mut self, conversation: &mut ConversationHistory, text: String) {
+        use crate::reasoning_parser::ReasoningSegment;
+
+        if text.is_empty() {
+            return;
+        }
+        let message = match conversation.last_assistant_mut() {
+            Some(message) => message,
+            None => {
+                conversation.push(ChatMessage::new(ChatRole::Assistant, String::new()));
+                conversation
+                    .last_mut()
+                    .expect("just pushed an assistant message")
+            }
+        };
+
+        if self.stream_plain_text || !self.stream_parse_reasoning {
+            self.emit_text_delta(message, text);
+            return;
         }
 
-        // v1.2: Use ReasoningParser for multi-format reasoning extraction
-        let segments = self.reasoning_parser.process_segments(chunk);
-
-        for segment in &segments {
+        for segment in self.reasoning_parser.process_segments(&text) {
             match segment {
-                crate::reasoning_parser::ReasoningSegment::Text(text) => {
-                    if !text.is_empty() {
-                        self.append_content(text, last_msg);
-                    }
+                ReasoningSegment::Text(text) if !text.is_empty() => {
+                    self.emit_text_delta(message, text);
                 }
-                crate::reasoning_parser::ReasoningSegment::Reasoning(reasoning) => {
-                    if !reasoning.is_empty() {
-                        let r = last_msg.reasoning.get_or_insert_with(String::new);
-                        r.push_str(reasoning);
-                    }
+                ReasoningSegment::Reasoning(reasoning) if !reasoning.is_empty() => {
+                    message
+                        .reasoning
+                        .get_or_insert_with(String::new)
+                        .push_str(&reasoning);
+                    message.append_reasoning_block(&reasoning);
+                    let id = message.id.clone().unwrap_or_default();
+                    self.pending_results
+                        .push_back(DrainResult::Reasoning(id, reasoning));
                 }
+                _ => {}
             }
         }
+    }
 
-        segments
+    fn emit_text_delta(&mut self, message: &mut ChatMessage, text: String) {
+        if self.stream_plain_text {
+            message.content.push_str(&text);
+        } else {
+            self.append_content(&text, message);
+        }
+        if self.stream_plain_text || !xml_parser::is_xml_tool_output(&text) {
+            message.append_text_block(&text);
+            if message.tool_calls.is_some() && message.content_before_tools.is_some() {
+                message
+                    .content_after_tools
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+            }
+        }
+        let id = message.id.clone().unwrap_or_default();
+        self.pending_results
+            .push_back(DrainResult::Update(id, text));
     }
 
     fn append_content(&mut self, text: &str, last_msg: &mut ChatMessage) {
@@ -3928,6 +3835,73 @@ mod tests {
         assert!(!chat_manager.stop_requested());
         chat_manager.request_stop();
         assert!(chat_manager.stop_requested());
+    }
+
+    #[test]
+    fn drain_batches_only_adjacent_text_and_keeps_reasoning_in_order() {
+        use crate::protocol::MessageBlock;
+
+        let mut manager = ChatManager::new(50);
+        manager.stream_plain_text = true;
+        let mut history = ConversationHistory::new();
+        let (tx, rx) = mpsc::channel();
+        manager.rx = Some(rx);
+        tx.send(ProviderEvent::Chunk("one".into())).unwrap();
+        tx.send(ProviderEvent::Chunk(" two".into())).unwrap();
+        tx.send(ProviderEvent::ReasoningChunk("think".into()))
+            .unwrap();
+        tx.send(ProviderEvent::Chunk("<path>".into())).unwrap();
+
+        let first = manager.drain_events(&mut history);
+        let id = history.last().unwrap().id.clone().unwrap();
+        assert!(matches!(first, DrainResult::Update(mid, text) if mid == id && text == "one two"));
+        assert!(matches!(manager.drain_events(&mut history),
+            DrainResult::Reasoning(mid, text) if mid == id && text == "think"));
+        assert!(matches!(manager.drain_events(&mut history),
+            DrainResult::Update(mid, text) if mid == id && text == "<path>"));
+        assert!(matches!(
+            manager.drain_events(&mut history),
+            DrainResult::None
+        ));
+        let message = history.last().unwrap();
+        assert_eq!(message.content, "one two<path>");
+        assert_eq!(message.reasoning.as_deref(), Some("think"));
+        assert!(matches!(
+            message.blocks.as_deref(),
+            Some([
+                MessageBlock::Text { .. },
+                MessageBlock::Reasoning { .. },
+                MessageBlock::Text { .. }
+            ])
+        ));
+    }
+
+    #[test]
+    fn drain_parses_split_reasoning_after_tools_without_duplicating_text() {
+        let mut manager = ChatManager::new(50);
+        manager.stream_parse_reasoning = true;
+        let mut history = ConversationHistory::new();
+        let mut message = ChatMessage::new(ChatRole::Assistant, "before".into());
+        message.tool_calls = Some(vec![]);
+        message.content_before_tools = Some(message.content.clone());
+        history.push(message);
+        manager.flush_text_batch(&mut history, "first<thi".into());
+        manager.flush_text_batch(&mut history, "nk>why</think>second".into());
+
+        let message = history.last().unwrap();
+        assert_eq!(message.content, "beforefirstsecond");
+        assert_eq!(message.content_after_tools.as_deref(), Some("firstsecond"));
+        assert_eq!(message.reasoning.as_deref(), Some("why"));
+        assert!(
+            matches!(manager.pending_results.pop_front(), Some(DrainResult::Update(_, s)) if s == "first")
+        );
+        assert!(
+            matches!(manager.pending_results.pop_front(), Some(DrainResult::Reasoning(_, s)) if s == "why")
+        );
+        assert!(
+            matches!(manager.pending_results.pop_front(), Some(DrainResult::Update(_, s)) if s == "second")
+        );
+        assert!(manager.pending_results.is_empty());
     }
 
     #[test]
