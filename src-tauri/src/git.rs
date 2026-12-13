@@ -632,14 +632,6 @@ async fn load_models(state: &State<'_, AppState>) -> Vec<registry::ModelInfo> {
     catalog::list_all_models(&config).await
 }
 
-fn resolve_model_id(models: &[registry::ModelInfo], requested_id: &str) -> String {
-    if let Some(idx) = catalog::resolve_model_index(models, requested_id) {
-        providers::resolve_model_selection(models, idx).model_id_for_request
-    } else {
-        requested_id.to_string()
-    }
-}
-
 async fn generate_commit_message_via_ollama(
     client: &reqwest::Client,
     api_config: &crate::config::ApiConfig,
@@ -1469,13 +1461,11 @@ Do NOT include analysis, reasoning, explanations, or multiple options."#,
     };
 
     let available_models = load_models(&state).await;
-    let resolved_model_id = resolve_model_id(&available_models, &model_id);
-    let resolved_provider = catalog::resolve_model_index(&available_models, &model_id)
-        .map(|idx| providers::resolve_model_selection(&available_models, idx).provider);
+    let model = catalog::resolve_model(&available_models, &model_id)?;
+    let selection = providers::ModelSelection::from_model(model);
+    let resolved_model_id = selection.model_id_for_request;
 
-    if matches!(resolved_provider, Some(providers::ProviderId::Ollama))
-        || resolved_model_id.starts_with("ollama/")
-    {
+    if selection.provider == providers::ProviderId::Ollama {
         let api_config = { state.config.lock().unwrap().clone() };
         return generate_commit_message_via_ollama(
             &state.http_client,
@@ -1486,9 +1476,7 @@ Do NOT include analysis, reasoning, explanations, or multiple options."#,
         .await;
     }
 
-    if matches!(resolved_provider, Some(providers::ProviderId::OpenAiCompat))
-        || resolved_model_id.starts_with("openai-compat/")
-    {
+    if selection.provider == providers::ProviderId::OpenAiCompat {
         let api_config = { state.config.lock().unwrap().clone() };
         return generate_commit_message_via_openai_compat(
             &state.http_client,

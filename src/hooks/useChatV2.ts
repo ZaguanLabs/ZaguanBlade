@@ -6,6 +6,8 @@ import { listenSafe } from '../services/tauriEvents';
 import { EditorFacade, isBackendAuthoritative } from '../services/editorFacade';
 import { ensureProblemCaptureStarted, getActiveDiagnostics } from '../services/problemStore';
 import { useEditorActions } from '../contexts/EditorContext';
+import { useOptionalStartupBootstrap } from '../contexts/StartupBootstrapContext';
+import { formatUnknownBackendError, isBladeError } from '../utils/backendErrors';
 import { MessageBuffer } from '../utils/eventBuffer';
 import { ensureMessagesHaveBlocks, insertAssistantMessageAfterLastUser, upsertSplitTextBlocks } from '../utils/messageBlocks';
 import {
@@ -54,7 +56,6 @@ import i18n from '../i18n';
 
 const TOOL_ACTIVITY_DISPATCH_INTERVAL_MS = 120;
 const MESSAGE_COMPLETION_GRACE_MS = 1200;
-const MODEL_CACHE_STORAGE_KEY = 'zblade.chat.models.v1';
 
 interface UseChatV2Options {
     autoApproveRunCommands?: boolean;
@@ -98,72 +99,6 @@ interface PendingToolCompletion {
     status: 'complete' | 'error' | 'skipped';
     skipped: boolean;
     toolName: string;
-}
-
-function pickDefaultModel(models: ModelInfo[]): ModelInfo | null {
-    if (models.length === 0) {
-        return null;
-    }
-
-    return models.find((model) => model.id === 'anthropic/claude-sonnet-5')
-        || models.find((model) => model.id === 'anthropic/claude-sonnet-4-5-20250929')
-        || models.find((model) => model.id === 'openai/gpt-5.2')
-        || models[0];
-}
-
-function readCachedModels(): ModelInfo[] {
-    if (typeof window === 'undefined') {
-        return [];
-    }
-
-    try {
-        const raw = window.localStorage.getItem(MODEL_CACHE_STORAGE_KEY);
-        if (!raw) {
-            return [];
-        }
-
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) {
-            return [];
-        }
-
-        return parsed.filter((model): model is ModelInfo => (
-            typeof model?.id === 'string'
-            && typeof model?.name === 'string'
-            && typeof model?.description === 'string'
-        ));
-    } catch {
-        return [];
-    }
-}
-
-function writeCachedModels(models: ModelInfo[]): void {
-    if (typeof window === 'undefined') {
-        return;
-    }
-
-    try {
-        window.localStorage.setItem(MODEL_CACHE_STORAGE_KEY, JSON.stringify(models));
-    } catch {
-        // Ignore storage failures; cache is an optimization only.
-    }
-}
-
-function filterVisibleModels(allModels: ModelInfo[], hiddenLocalModels: string[], selectedModelId: string): ModelInfo[] {
-    if (hiddenLocalModels.length === 0) {
-        return allModels;
-    }
-    const hidden = new Set(hiddenLocalModels);
-    return allModels.filter((model) => {
-        const isLocal = model.provider === 'ollama' || model.provider === 'openai-compat';
-        if (!isLocal) {
-            return true;
-        }
-        if (model.id === selectedModelId) {
-            return true;
-        }
-        return !hidden.has(model.id);
-    });
 }
 
 function isImageAttachment(image: ChatImage): image is ImageAttachment {
@@ -464,9 +399,8 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     const getActiveBufferContentRef = useRef(options.getActiveBufferContent);
     const autoApproveRunCommandsRef = useRef(options.autoApproveRunCommands === true);
     const firstDispatchRef = useRef(true);
-    const hasExplicitModelRef = useRef(false);
-    const allModelsRef = useRef<ModelInfo[]>([]);
-    const hiddenLocalModelsRef = useRef<string[]>([]);
+    const remoteSettings = useOptionalStartupBootstrap()?.bootstrap?.remote_settings;
+    const modelRefreshRef = useRef<symbol | null>(null);
     const dispatchInFlightRef = useRef(false);
     const blockedQueuedRequestRef = useRef<QueuedRequest | null>(null);
 
@@ -498,13 +432,6 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     useEffect(() => {
         autoApproveRunCommandsRef.current = options.autoApproveRunCommands === true;
     }, [options.autoApproveRunCommands]);
-
-    const publishVisibleModels = useCallback(() => {
-        const selectedModelId = chatStore.getState().selectedModelId;
-        chatStore.setModels(
-            filterVisibleModels(allModelsRef.current, hiddenLocalModelsRef.current, selectedModelId),
-        );
-    }, []);
 
     const toChatMentions = useCallback((mentions?: ComposerMention[]): ChatMention[] | undefined => {
         if (!mentions || mentions.length === 0) {
@@ -889,61 +816,31 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         }
     }, [buildEditorContext, mergeEditorSnapshots]);
 
-    const setLocalSelectedModel = useCallback((modelId: string, explicit: boolean) => {
-        if (chatStore.getState().selectedModelId === modelId && hasExplicitModelRef.current === explicit) {
-            return;
-        }
-        hasExplicitModelRef.current = explicit;
-        chatStore.setSelectedModelId(modelId);
-        publishVisibleModels();
-    }, [publishVisibleModels]);
-
-    const syncSelectedModel = useCallback(async (modelId: string, explicit: boolean) => {
-        if (chatStore.getState().selectedModelId === modelId && hasExplicitModelRef.current === explicit) {
-            return;
-        }
-        hasExplicitModelRef.current = explicit;
-        chatStore.setSelectedModelId(modelId);
-        publishVisibleModels();
+    const syncSelectedModel = useCallback(async (previousId: string) => {
+        const model = chatStore.getState().selectedModelId;
+        if (model === previousId) return;
+        if (!previousId) tryDrainQueueRef.current();
         try {
-            await BladeDispatcher.chat({
-                type: 'SetSelectedModel',
-                payload: { model: modelId },
-            });
+            await BladeDispatcher.chat({ type: 'SetSelectedModel', payload: { model } });
         } catch (error) {
             console.error('[useChatV2] Failed to sync model to backend:', error);
         }
-    }, [publishVisibleModels]);
+    }, []);
 
     const refreshModels = useCallback(async () => {
-        const models = await invoke<ModelInfo[]>('list_models');
-        allModelsRef.current = models;
-        writeCachedModels(models);
+        const request = Symbol();
+        modelRefreshRef.current = request;
+        const [models, config] = await Promise.all([
+            invoke<ModelInfo[]>('list_models'),
+            invoke<{ hidden_local_models?: string[] }>('get_local_ai_settings'),
+        ]);
+        if (request !== modelRefreshRef.current) return chatStore.getState().models;
 
-        const currentSelected = chatStore.getState().selectedModelId;
-        const hasSelectedModel = models.some((model) => (
-            model.id === currentSelected || model.api_id === currentSelected
-        ));
-        if (models.length > 0 && !hasSelectedModel) {
-            const defaultModel = pickDefaultModel(models);
-            if (defaultModel) {
-                setLocalSelectedModel(defaultModel.id, false);
-            }
-        }
-
-        publishVisibleModels();
+        const previousId = chatStore.getState().selectedModelId;
+        chatStore.setModels(models, config.hidden_local_models);
+        await syncSelectedModel(previousId);
         return models;
-    }, [publishVisibleModels, setLocalSelectedModel]);
-
-    const loadHiddenLocalModels = useCallback(async () => {
-        try {
-            const config = await invoke<{ hidden_local_models?: string[] }>('get_local_ai_settings');
-            hiddenLocalModelsRef.current = config.hidden_local_models ?? [];
-            publishVisibleModels();
-        } catch (error) {
-            console.error('[useChatV2] Failed to load hidden local models:', error);
-        }
-    }, [publishVisibleModels]);
+    }, [syncSelectedModel]);
 
     const updateToolCallsStatusLocally = useCallback((
         toolCallIds: string[],
@@ -1022,12 +919,13 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
             chatStore.setLoading(true);
             chatStore.setError(null);
 
+            const model = chatStore.getState().selectedModelId;
             const context = await requestFreshEditorContext();
             await BladeDispatcher.chat({
                 type: 'SendMessage',
                 payload: {
                     content: text,
-                    model: chatStore.getState().selectedModelId,
+                    model,
                     images: attachments?.map((attachment) => ({
                         data: attachment.data,
                         mime_type: attachment.mime_type,
@@ -1052,15 +950,18 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         } catch (error) {
             console.error('[useChatV2] Failed to send message:', error);
             dispatchInFlightRef.current = false;
-            chatStore.setError(error instanceof Error ? error.message : String(error));
+            if (isBladeError(error) && error.code === 'Internal' && error.details.message.startsWith('Model not found:')) {
+                void refreshModels().catch(err => console.error('[useChatV2] Failed to refresh models:', err));
+            }
+            chatStore.setError(formatUnknownBackendError(error));
             chatStore.setLoading(false);
             return false;
         }
-    }, [requestFreshEditorContext, toChatMentions]);
+    }, [refreshModels, requestFreshEditorContext, toChatMentions]);
 
     const tryDrainMessageQueue = useCallback(() => {
         const snapshot = chatStore.getState();
-        if (snapshot.loading || dispatchInFlightRef.current || snapshot.messageQueue.length === 0) {
+        if (!snapshot.selectedModelId || snapshot.loading || dispatchInFlightRef.current || snapshot.messageQueue.length === 0) {
             return;
         }
         const nextMessage = snapshot.messageQueue[0];
@@ -1118,12 +1019,6 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
                 ensureProblemCaptureStarted();
 
-                const cachedModels = readCachedModels();
-                if (cachedModels.length > 0) {
-                    allModelsRef.current = cachedModels;
-                    publishVisibleModels();
-                }
-
                 const [history, isStreaming] = await Promise.all([
                     invoke<ChatMessage[]>('get_conversation_tail', { limit: 100 }),
                     invoke<boolean>('get_chat_status'),
@@ -1138,28 +1033,25 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
             } catch (error) {
                 console.error('[useChatV2] Failed to initialize chat:', error);
             }
-
-            void loadHiddenLocalModels();
-            void refreshModels().catch((error) => {
-                console.error('[useChatV2] Failed to refresh models in background:', error);
-            });
         }
 
         void init();
-    }, [loadHiddenLocalModels, publishVisibleModels, refreshModels, replaceMessagesPreservingImagePreviews]);
+    }, [replaceMessagesPreservingImagePreviews]);
 
     useEffect(() => {
-        if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
-            return;
-        }
-
-        return listenSafe('local-ai-settings-changed', () => {
-            void loadHiddenLocalModels();
-            void refreshModels().catch((error) => {
-                console.error('[useChatV2] Failed to refresh models after local AI settings changed:', error);
+        if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+        const refresh = () => {
+            void refreshModels().catch(error => {
+                console.error('[useChatV2] Failed to refresh models:', error);
             });
-        });
-    }, [refreshModels, loadHiddenLocalModels]);
+        };
+        refresh();
+        const unlisten = listenSafe('local-ai-settings-changed', refresh);
+        return () => {
+            modelRefreshRef.current = null;
+            unlisten();
+        };
+    }, [refreshModels, remoteSettings?.api_key, remoteSettings?.user_id, remoteSettings?.tier]);
 
     // Main Tauri & Blade event bridge
     useEffect(() => {
@@ -1742,6 +1634,10 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         resources?: ResourceAttachment[],
     ) => {
         const snapshot = chatStore.getState();
+        if (!snapshot.selectedModelId) {
+            chatStore.setError(i18n.t('chat.modelPicker.empty'));
+            return;
+        }
         const requestMode = mode ?? snapshot.chatMode;
         const request: QueuedRequest = { text, attachments, resources, mentions, mode: requestMode };
 
@@ -1765,7 +1661,9 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     }, [dispatchToBackend, tryDrainMessageQueue]);
 
     const setSelectedModelId = useCallback(async (modelId: string) => {
-        await syncSelectedModel(modelId, true);
+        const previousId = chatStore.getState().selectedModelId;
+        chatStore.setSelectedModelId(modelId);
+        await syncSelectedModel(previousId);
     }, [syncSelectedModel]);
 
     const setChatMode = useCallback((mode: ChatMode) => {

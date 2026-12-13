@@ -16,6 +16,7 @@ export type ChatStoreSlice =
     | 'error'
     | 'models'
     | 'selectedModelId'
+    | 'preferredModelId'
     | 'chatMode'
     | 'pendingActions'
     | 'pendingApprovalRequest'
@@ -31,6 +32,7 @@ export interface ChatStoreSnapshot {
     error: string | null;
     models: ModelInfo[];
     selectedModelId: string;
+    preferredModelId: string;
     chatMode: ChatMode;
     pendingActions: StructuredAction[] | null;
     pendingApprovalRequest: HookApprovalRequest | null;
@@ -65,7 +67,18 @@ function sameStringArray(a: string[], b: string[]): boolean {
     return true;
 }
 
+function findModel(models: ModelInfo[], id: string): ModelInfo | undefined {
+    if (!id) return undefined;
+    const lower = id.toLowerCase();
+    return models.find(model => model.id === id)
+        ?? models.find(model => model.api_id === id)
+        ?? models.find(model => model.id.toLowerCase() === lower)
+        ?? models.find(model => model.api_id?.toLowerCase() === lower);
+}
+
 export class ChatStore {
+    private allModels: ModelInfo[] = [];
+    private hiddenLocalModels = new Set<string>();
     private state: ChatStoreSnapshot;
     private messagesById = new Map<string, ChatMessage>();
     private messageIndexById = new Map<string, number>();
@@ -79,8 +92,9 @@ export class ChatStore {
             messageOrder: initial?.messageOrder ?? [],
             loading: initial?.loading ?? false,
             error: initial?.error ?? null,
-            models: initial?.models ?? [],
-            selectedModelId: initial?.selectedModelId ?? 'anthropic/claude-sonnet-4-5-20250929',
+            models: [],
+            selectedModelId: '',
+            preferredModelId: initial?.preferredModelId ?? initial?.selectedModelId ?? '',
             chatMode: initial?.chatMode ?? 'code',
             pendingActions: initial?.pendingActions ?? null,
             pendingApprovalRequest: initial?.pendingApprovalRequest ?? null,
@@ -89,6 +103,7 @@ export class ChatStore {
             activeTodos: initial?.activeTodos ?? [],
             messageQueue: initial?.messageQueue ?? [],
         };
+        if (initial?.models) this.setModels(initial.models);
         if (this.state.messages.length > 0) {
             this.state.messageOrder = this.rebuildIndices(this.state.messages);
         }
@@ -286,16 +301,29 @@ export class ChatStore {
         this.notifySlice('error');
     }
 
-    setModels(models: ModelInfo[]): void {
-        if (this.state.models === models) return;
-        this.state = { ...this.state, models };
-        this.notifySlice('models');
+    setModels(models: ModelInfo[], hiddenLocalModels: string[] = []): void {
+        this.allModels = models;
+        this.hiddenLocalModels = new Set(hiddenLocalModels);
+        this.setSelectedModelId(this.state.preferredModelId);
     }
 
-    setSelectedModelId(selectedModelId: string): void {
-        if (this.state.selectedModelId === selectedModelId) return;
-        this.state = { ...this.state, selectedModelId };
-        this.notifySlice('selectedModelId');
+    setSelectedModelId(preferredId: string): void {
+        const previous = this.state;
+        const preferred = findModel(this.allModels, preferredId);
+        const models = this.hiddenLocalModels.size === 0 ? this.allModels : this.allModels.filter(model =>
+            model === preferred
+            || (model.provider !== 'ollama' && model.provider !== 'openai-compat')
+            || !this.hiddenLocalModels.has(model.id),
+        );
+        // A saved choice can arrive before discovery. Keep it for autosave, but
+        // never warm up or send a request with an unverified ID.
+        const preferredModelId = preferred?.id ?? (models.length ? '' : preferredId);
+        const current = preferredId ? undefined : models.find(model => model.id === previous.selectedModelId);
+        const selectedModelId = preferred?.id ?? current?.id ?? models[0]?.id ?? '';
+        this.state = { ...previous, models, selectedModelId, preferredModelId };
+        if (previous.models !== models) this.notifySlice('models');
+        if (previous.selectedModelId !== selectedModelId) this.notifySlice('selectedModelId');
+        if (previous.preferredModelId !== preferredModelId) this.notifySlice('preferredModelId');
     }
 
     setChatMode(chatMode: ChatMode): void {
@@ -384,6 +412,7 @@ export const useChatLoading = createSliceHook('loading');
 export const useChatError = createSliceHook('error');
 export const useChatModels = createSliceHook('models');
 export const useChatSelectedModelId = createSliceHook('selectedModelId');
+export const useChatPreferredModelId = createSliceHook('preferredModelId');
 export const useChatMode = createSliceHook('chatMode');
 export const useChatPendingActions = createSliceHook('pendingActions');
 export const useChatPendingApprovalRequest = createSliceHook('pendingApprovalRequest');

@@ -1,9 +1,8 @@
+use super::cache::ModelCache;
 use crate::models::registry::ModelInfo;
 use serde::Deserialize;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
-const CACHE_TTL: Duration = Duration::from_secs(300);
+use std::sync::LazyLock;
+use std::time::Duration;
 
 #[derive(Deserialize)]
 struct OllamaTagsResponse {
@@ -15,14 +14,7 @@ struct OllamaModelTag {
     name: String,
 }
 
-struct ModelCache {
-    models: Vec<ModelInfo>,
-    last_fetch: Instant,
-}
-
-static MODEL_CACHE: LazyLock<Arc<Mutex<Option<ModelCache>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
-static FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+static MODEL_CACHE: LazyLock<ModelCache> = LazyLock::new(ModelCache::default);
 
 async fn fetch_models_from_server(
     ollama_url: &str,
@@ -77,71 +69,18 @@ pub async fn get_models(
     cloud_enabled: bool,
     cloud_api_key: &str,
 ) -> Vec<ModelInfo> {
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            if cached.last_fetch.elapsed() < CACHE_TTL {
-                return cached.models.clone();
-            }
-        }
-    }
-
-    let _lock = FETCH_LOCK.lock().await;
-
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            if cached.last_fetch.elapsed() < CACHE_TTL {
-                return cached.models.clone();
-            }
-        }
-    }
-
-    let mut retry_count = 0;
-    let max_retries = 2;
-
-    loop {
-        match fetch_models_from_server(ollama_url, cloud_enabled, cloud_api_key).await {
-            Ok(models) => {
-                if let Ok(mut cache) = MODEL_CACHE.lock() {
-                    *cache = Some(ModelCache {
-                        models: models.clone(),
-                        last_fetch: Instant::now(),
-                    });
-                    eprintln!(
-                        "[OLLAMA MODELS] Successfully fetched {} models from {}",
-                        models.len(),
-                        ollama_url
-                    );
-                }
-                return models;
-            }
-            Err(e) => {
-                retry_count += 1;
-                if retry_count > max_retries {
-                    eprintln!(
-                        "[OLLAMA MODELS] Failed to fetch models from {} after {} retries: {}",
-                        ollama_url, max_retries, e
-                    );
-                    break;
-                }
-
-                let delay = Duration::from_millis(500 * (1 << (retry_count - 1)));
-                eprintln!(
-                    "[OLLAMA MODELS] Fetch failed ({}): {}. Retrying in {:?}...",
-                    retry_count, e, delay
-                );
-                tokio::time::sleep(delay).await;
-            }
-        }
-    }
-
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            eprintln!("[OLLAMA MODELS] Using EXPIRED cache as fallback");
-            return cached.models.clone();
-        }
-    }
-
-    Vec::new()
+    MODEL_CACHE
+        .get(
+            "Ollama",
+            &[
+                ollama_url,
+                if cloud_enabled { "cloud" } else { "local" },
+                cloud_api_key,
+            ],
+            2,
+            || fetch_models_from_server(ollama_url, cloud_enabled, cloud_api_key),
+        )
+        .await
 }
 
 pub async fn test_connection(ollama_url: &str) -> Result<(), String> {
@@ -167,7 +106,5 @@ pub async fn test_connection(ollama_url: &str) -> Result<(), String> {
 }
 
 pub fn clear_cache() {
-    if let Ok(mut cache) = MODEL_CACHE.lock() {
-        *cache = None;
-    }
+    MODEL_CACHE.clear();
 }

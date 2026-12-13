@@ -1,8 +1,7 @@
+use super::cache::ModelCache;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
-const CACHE_TTL: Duration = Duration::from_secs(300); // 5 minutes
+use std::sync::LazyLock;
+use std::time::Duration;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ModelInfo {
@@ -45,14 +44,7 @@ struct BladeModel {
     prompt_template: Option<String>,
 }
 
-struct ModelCache {
-    models: Vec<ModelInfo>,
-    last_fetch: Instant,
-}
-
-static MODEL_CACHE: LazyLock<Arc<Mutex<Option<ModelCache>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
-static FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+static MODEL_CACHE: LazyLock<ModelCache> = LazyLock::new(ModelCache::default);
 
 async fn fetch_models_from_server(
     blade_url: &str,
@@ -179,81 +171,12 @@ async fn fetch_models_from_endpoint(
 pub async fn get_models(blade_url: &str, api_key: &str) -> Vec<ModelInfo> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
-        if let Ok(mut cache) = MODEL_CACHE.lock() {
-            *cache = None;
-        }
+        MODEL_CACHE.clear();
         return Vec::new();
     }
-
-    // 1. Fast path: Check cache first
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            if cached.last_fetch.elapsed() < CACHE_TTL {
-                return cached.models.clone();
-            }
-        }
-    }
-
-    // 2. Cache expired or missing - Acquire lock to coordinate fetching
-    let _lock = FETCH_LOCK.lock().await;
-
-    // 3. Double-check cache after acquiring lock (in case another thread just finished fetching)
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            if cached.last_fetch.elapsed() < CACHE_TTL {
-                return cached.models.clone();
-            }
-        }
-    }
-
-    // 4. Truly need to fetch
-    let mut retry_count = 0;
-    let max_retries = 3;
-
-    loop {
-        match fetch_models_from_server(blade_url, api_key).await {
-            Ok(models) => {
-                if let Ok(mut cache) = MODEL_CACHE.lock() {
-                    *cache = Some(ModelCache {
-                        models: models.clone(),
-                        last_fetch: Instant::now(),
-                    });
-                    eprintln!(
-                        "[MODEL REGISTRY] Successfully fetched {} models from {}",
-                        models.len(),
-                        blade_url
-                    );
-                }
-                return models;
-            }
-            Err(e) => {
-                retry_count += 1;
-                if retry_count > max_retries {
-                    eprintln!(
-                        "[MODEL REGISTRY] Failed to fetch models from {} after {} retries: {}",
-                        blade_url, max_retries, e
-                    );
-                    break;
-                }
-
-                let delay = Duration::from_millis(500 * (1 << (retry_count - 1)));
-                eprintln!(
-                    "[MODEL REGISTRY] Fetch failed ({}): {}. Retrying in {:?}...",
-                    retry_count, e, delay
-                );
-                tokio::time::sleep(delay).await;
-            }
-        }
-    }
-
-    // 5. Fallback: If fetch failed but we have expired cache, use it anyway
-    if let Ok(cache) = MODEL_CACHE.lock() {
-        if let Some(ref cached) = *cache {
-            eprintln!("[MODEL REGISTRY] Using EXPIRED cache as fallback");
-            return cached.models.clone();
-        }
-    }
-
-    // 6. Final fallback: empty list
-    Vec::new()
+    MODEL_CACHE
+        .get("Zaguan", &[blade_url, api_key], 3, || {
+            fetch_models_from_server(blade_url, api_key)
+        })
+        .await
 }

@@ -1,3 +1,4 @@
+mod cache;
 pub mod catalog;
 pub mod ollama;
 pub mod openai_compat;

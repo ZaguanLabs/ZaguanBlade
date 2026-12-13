@@ -8,13 +8,12 @@ use crate::ai_workflow::{AiWorkflow, PendingToolBatch};
 use crate::blade_ws_client::BladeWsClient;
 use crate::config::{normalize_openai_compat_url, ApiConfig};
 use crate::conversation::ConversationHistory;
-use crate::models::registry::ModelInfo;
 use crate::protocol::ToolFunction;
 use crate::protocol::{
     ChatEvent, ChatMessage, ChatRole, ToolActivityPayload, ToolCall, ToolCallDelta,
 };
 use crate::providers::{
-    resolve_model_selection, AiProviderRuntime, OllamaRuntime, OpenAiCompatRuntime, ProviderEvent,
+    AiProviderRuntime, ModelSelection, OllamaRuntime, OpenAiCompatRuntime, ProviderEvent,
     ProviderId, ZaguanRuntime,
 };
 use crate::reasoning_parser::ReasoningParser;
@@ -803,7 +802,7 @@ impl ChatManager {
     fn update_stream_profile(&mut self, provider: ProviderId, model_id_for_request: &str) {
         let model_id = model_id_for_request.to_lowercase();
         self.active_provider = provider;
-        self.active_model_id = model_id.clone();
+        model_id_for_request.clone_into(&mut self.active_model_id);
 
         // Local runtimes already emit clean Chunk / ReasoningChunk segments.
         // Zaguan and known OpenAI text models should bypass XML tool fallback parsing.
@@ -826,8 +825,7 @@ impl ChatManager {
         _prompt: String,
         conversation: &mut ConversationHistory,
         api_config: &ApiConfig,
-        models: &[ModelInfo],
-        selected_model: usize,
+        selected: &ModelSelection,
         workspace: Option<&PathBuf>,
         active_file: Option<String>,
         open_files: Option<Vec<String>>,
@@ -850,7 +848,6 @@ impl ChatManager {
         self.composite_tools_enabled = composite_tools_enabled;
         self.active_request_id = None;
 
-        let selected = resolve_model_selection(models, selected_model);
         self.update_stream_profile(selected.provider, &selected.model_id_for_request);
 
         match selected.provider {
@@ -2686,8 +2683,7 @@ impl ChatManager {
         batch: PendingToolBatch,
         conversation: &mut ConversationHistory,
         api_config: &ApiConfig,
-        models: &[ModelInfo],
-        selected_model: usize,
+        selected: &ModelSelection,
         workspace: Option<&PathBuf>,
         is_local_mode: bool,
         http: reqwest::Client,
@@ -2729,13 +2725,9 @@ impl ChatManager {
         }
 
         self.record_tool_results(&batch.file_results, conversation, is_local_mode);
-        let selected = resolve_model_selection(models, selected_model);
-        if self
-            .native_mcp
-            .as_ref()
-            .is_some_and(|turn| turn.has_tools())
-            && (selected.provider != self.active_provider
-                || selected.model_id_for_request.to_lowercase() != self.active_model_id)
+        // A newly discovered default must never receive another model's tool results.
+        if selected.provider != self.active_provider
+            || selected.model_id_for_request != self.active_model_id
         {
             if let Some(turn) = &self.native_mcp {
                 turn.block("model_changed");
@@ -3829,6 +3821,38 @@ mod tests {
     }
 
     #[test]
+    fn tool_results_do_not_follow_a_changed_default_model() {
+        let mut manager = ChatManager::new(50);
+        manager.update_stream_profile(ProviderId::Ollama, "ollama/previous");
+        let selected = ModelSelection {
+            registry_id: "fixture/new".into(),
+            provider: ProviderId::Zaguan,
+            model_id_for_request: "fixture/new".into(),
+        };
+        let batch = PendingToolBatch {
+            calls: Vec::new(),
+            file_results: Vec::new(),
+            commands: Vec::new(),
+            changes: Vec::new(),
+            confirms: Vec::new(),
+            loop_detected: false,
+        };
+        manager
+            .continue_tool_batch(
+                batch,
+                &mut ConversationHistory::new(),
+                &ApiConfig::default(),
+                &selected,
+                None,
+                true,
+                reqwest::Client::new(),
+            )
+            .unwrap();
+        assert!(manager.stop_requested());
+        assert_eq!(manager.active_provider, ProviderId::Ollama);
+    }
+
+    #[test]
     fn request_stop_sets_explicit_stop_flag() {
         let mut chat_manager = ChatManager::new(50);
 
@@ -3917,7 +3941,11 @@ mod tests {
             api_key: "test_key".to_string(),
             ..Default::default()
         };
-        let models = vec![];
+        let selected = ModelSelection {
+            registry_id: "fixture/model".into(),
+            provider: ProviderId::Zaguan,
+            model_id_for_request: "fixture/model".into(),
+        };
         let http = reqwest::Client::new();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3929,8 +3957,7 @@ mod tests {
                 "prompt".to_string(),
                 &mut conversation,
                 &api_config,
-                &models,
-                0,
+                &selected,
                 None, // workspace
                 None, // active_file
                 None, // open_files

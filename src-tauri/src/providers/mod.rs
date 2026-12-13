@@ -18,6 +18,7 @@ pub enum ProviderId {
 
 #[derive(Debug, Clone)]
 pub struct ModelSelection {
+    pub registry_id: String,
     pub provider: ProviderId,
     pub model_id_for_request: String,
 }
@@ -424,24 +425,26 @@ impl AiProviderRuntime for ZaguanRuntime {
     }
 }
 
-pub fn resolve_model_selection(models: &[ModelInfo], selected_model: usize) -> ModelSelection {
-    let selected = models.get(selected_model);
+impl ModelSelection {
+    pub fn from_model(model: &ModelInfo) -> Self {
+        let provider = model
+            .provider
+            .as_deref()
+            .map(ProviderId::from_provider_str)
+            .unwrap_or(ProviderId::Zaguan);
+        let model_id_for_request = match provider {
+            ProviderId::Ollama | ProviderId::OpenAiCompat => &model.id,
+            ProviderId::Zaguan => model.api_id.as_ref().unwrap_or(&model.id),
+        };
+        Self {
+            registry_id: model.id.clone(),
+            provider,
+            model_id_for_request: model_id_for_request.clone(),
+        }
+    }
 
-    let provider = selected
-        .and_then(|m| m.provider.as_deref())
-        .map(ProviderId::from_provider_str)
-        .unwrap_or(ProviderId::Zaguan);
-
-    let model_id_for_request = selected
-        .map(|m| match provider {
-            ProviderId::Ollama | ProviderId::OpenAiCompat => m.id.clone(),
-            ProviderId::Zaguan => m.api_id.as_ref().unwrap_or(&m.id).clone(),
-        })
-        .unwrap_or_else(|| "anthropic/claude-sonnet-4-5-20250929".to_string());
-
-    ModelSelection {
-        provider,
-        model_id_for_request,
+    pub fn is_local(&self) -> bool {
+        matches!(self.provider, ProviderId::Ollama | ProviderId::OpenAiCompat)
     }
 }
 

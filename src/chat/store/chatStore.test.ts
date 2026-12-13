@@ -105,3 +105,58 @@ test('targeted updates drop obsolete tool owners and notify both sides of an ID 
     assert.equal(store.getMessageIndexById('saved'), 0);
     assert.equal(store.getToolCallOwnerMessageId('new'), 'saved');
 });
+
+const model = (id: string, provider = 'zaguan') => ({ id, name: id, description: '', provider });
+
+test('chat waits for discovery and uses the first visible model in catalog order', () => {
+    const store = new ChatStore();
+    assert.equal(store.getState().selectedModelId, '');
+    store.setModels([model('hidden', 'ollama'), model('second', 'openai-compat'), model('third')], ['hidden']);
+    assert.equal(store.getState().selectedModelId, 'second');
+    assert.deepEqual(store.getState().models.map(m => m.id), ['second', 'third']);
+    store.setModels([model('third'), model('second', 'openai-compat')]);
+    assert.equal(store.getState().selectedModelId, 'second');
+    store.setModels([model('second', 'openai-compat'), model('third')], ['second']);
+    assert.equal(store.getState().selectedModelId, 'third');
+    store.setModels([model('second', 'openai-compat')], ['second']);
+    assert.equal(store.getState().selectedModelId, '');
+    assert.deepEqual(store.getState().models, []);
+});
+
+test('a saved model is validated regardless of whether the project or catalog loads first', () => {
+    const store = new ChatStore();
+    store.setSelectedModelId('saved');
+    assert.equal(store.getState().selectedModelId, '');
+    assert.equal(store.getState().preferredModelId, 'saved');
+    store.setModels([model('default'), model('saved')]);
+    assert.equal(store.getState().selectedModelId, 'saved');
+    store.setModels([]);
+    assert.equal(store.getState().selectedModelId, '');
+    store.setModels([model('new'), model('saved')]);
+    assert.equal(store.getState().selectedModelId, 'saved');
+    store.setModels([model('other'), model('new')]);
+    assert.equal(store.getState().selectedModelId, 'other');
+    store.setSelectedModelId('removed');
+    assert.equal(store.getState().selectedModelId, 'other');
+    assert.equal(store.getState().preferredModelId, '');
+});
+
+test('model IDs take precedence over API aliases and variants use canonical picker IDs', () => {
+    const variant = { ...model('example-high'), api_id: 'example' };
+    const store = new ChatStore({ models: [variant, model('example')], selectedModelId: 'example' });
+    assert.equal(store.getState().selectedModelId, 'example');
+    store.setModels([model('other'), variant]);
+    assert.equal(store.getState().selectedModelId, 'example-high');
+    store.setSelectedModelId('EXAMPLE');
+    assert.equal(store.getState().selectedModelId, 'example-high');
+});
+
+test('restoring an explicitly selected hidden local model keeps it visible until switching', () => {
+    const store = new ChatStore();
+    store.setModels([model('private', 'ollama'), model('other')], ['private']);
+    store.setSelectedModelId('private');
+    assert.equal(store.getState().selectedModelId, 'private');
+    assert.equal(store.getState().models.length, 2);
+    store.setSelectedModelId('other');
+    assert.deepEqual(store.getState().models.map(m => m.id), ['other']);
+});

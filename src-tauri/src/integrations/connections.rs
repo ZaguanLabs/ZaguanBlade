@@ -2707,14 +2707,14 @@ for line in sys.stdin:
                 openai_compat_url: url,
                 ..Default::default()
             };
-            let models = vec![ModelInfo {
+            let selected = crate::providers::ModelSelection::from_model(&ModelInfo {
                 id: format!("{provider}/mcp-fixture"),
                 name: "Fixture".into(),
                 description: String::new(),
                 provider: Some(provider.into()),
                 reasoning_effort: None,
                 api_id: None,
-            }];
+            });
             let workspace = fixture.root.path().to_path_buf();
             let mut manager = ChatManager::new(50);
             manager.native_mcp = Some(turn.clone());
@@ -2727,8 +2727,7 @@ for line in sys.stdin:
                     "Use the connected tool".into(),
                     &mut history,
                     &config,
-                    &models,
-                    0,
+                    &selected,
                     Some(&workspace),
                     None,
                     None,
@@ -2778,8 +2777,7 @@ for line in sys.stdin:
                     batch,
                     &mut history,
                     &config,
-                    &models,
-                    0,
+                    &selected,
                     Some(&workspace),
                     true,
                     reqwest::Client::new(),

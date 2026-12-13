@@ -251,15 +251,32 @@ fn infer_context_files_from_query(
     files
 }
 
-async fn load_available_models(
+async fn select_turn_model(
     state: &State<'_, AppState>,
-) -> Result<Vec<crate::models::registry::ModelInfo>, String> {
+    requested: Option<&str>,
+) -> Result<crate::providers::ModelSelection, String> {
     let config = state
         .config
         .lock()
-        .map_err(|e| format!("Failed to lock config: {}", e))?
+        .map_err(|e| format!("Failed to lock config: {e}"))?
         .clone();
-    Ok(crate::models::catalog::list_all_models(&config).await)
+    let models = crate::models::catalog::list_all_models(&config).await;
+    let selected = state
+        .selected_model
+        .lock()
+        .map_err(|e| format!("Failed to lock selected model: {e}"))?;
+    // Never redirect a prompt to a different provider if the picker is stale.
+    let model = if let Some(id) = requested.filter(|id| !id.is_empty()) {
+        crate::models::catalog::resolve_model(&models, id)?
+    } else {
+        crate::models::catalog::select_model(
+            &models,
+            selected.as_ref().map(|m| m.registry_id.as_str()),
+            &config.hidden_local_models,
+        )
+        .ok_or("No model selected")?
+    };
+    Ok(crate::providers::ModelSelection::from_model(model))
 }
 
 pub async fn handle_send_message<R: Runtime>(
@@ -534,6 +551,9 @@ pub async fn handle_send_message<R: Runtime>(
             None => None,
         };
 
+    let selection = select_turn_model(&state, model_id.as_deref()).await?;
+    let is_local_model = selection.is_local();
+
     // 1. Add User Message
     {
         let mut conversation = state
@@ -588,9 +608,7 @@ pub async fn handle_send_message<R: Runtime>(
     }
 
     // 2. Start Stream
-    let models = load_available_models(&state).await?;
     let mcp_remote_blocked = state.remote_control.is_configured().await;
-    let is_local_model = state.is_local_model_active().await;
     let workspace_path = {
         let workspace = state
             .workspace
@@ -670,39 +688,11 @@ pub async fn handle_send_message<R: Runtime>(
             .lock()
             .map_err(|e| format!("Failed to lock config: {}", e))?;
 
-        // Default to the currently selected model index from state, rather than 0
-        let mut selected_model = *state
-            .selected_model_index
-            .lock()
-            .map_err(|e| format!("Failed to lock selected_model_index: {}", e))?;
-
-        if let Some(ref id) = model_id {
-            let matched_idx = crate::models::catalog::resolve_model_index(&models, id);
-
-            if let Some(idx) = matched_idx {
-                selected_model = idx;
-            } else {
-                eprintln!(
-                    "[MODEL WARNING] Requested model '{}' not found in registry ({} available). Fallback to state index {}.",
-                    id, models.len(), selected_model
-                );
-            }
-        }
-
-        // Ensure index is valid (models list might have changed)
-        if !models.is_empty() && selected_model >= models.len() {
-            eprintln!(
-                "[MODEL WARNING] Selected index {} out of bounds, resetting to 0",
-                selected_model
-            );
-            selected_model = 0;
-        }
-
-        // Store active model index for use in continue_tool_batch
+        // A catalog refresh can reorder entries between a request and its tool results.
         *state
-            .selected_model_index
+            .selected_model
             .lock()
-            .map_err(|e| format!("Failed to lock selected_model_index: {}", e))? = selected_model;
+            .map_err(|e| format!("Failed to lock selected model: {e}"))? = Some(selection.clone());
 
         let http = state.http_client.clone();
 
@@ -718,7 +708,6 @@ pub async fn handle_send_message<R: Runtime>(
         if let Some(previous) = mgr.native_mcp.take() {
             previous.cancel.cancel();
         }
-        let selection = crate::providers::resolve_model_selection(&models, selected_model);
         if window.label() == "main"
             && matches!(
                 selection.provider,
@@ -748,8 +737,7 @@ pub async fn handle_send_message<R: Runtime>(
             actual_message,
             &mut conversation,
             &config,
-            &models,
-            selected_model,
+            &selection,
             ws,
             effective_active_file.clone(),
             Some(effective_open_files.clone()),
@@ -1732,14 +1720,6 @@ async fn resume_after_tool_batch(
     orchestration_generation: uuid::Uuid,
     stop_loop: bool,
 ) -> bool {
-    let models = match load_available_models(state).await {
-        Ok(models) => models,
-        Err(e) => {
-            eprintln!("[ORCHESTRATOR] Failed to load models: {}", e);
-            Vec::new()
-        }
-    };
-
     let workspace_path = state.workspace_root();
     let is_local_mode = tokio::task::spawn_blocking({
         let workspace_path = workspace_path.clone();
@@ -1770,19 +1750,22 @@ async fn resume_after_tool_batch(
         }
         let mut conversation = state.conversation.lock().unwrap();
         let config = state.config.lock().unwrap();
-        let selected_model_idx = *state.selected_model_index.lock().unwrap();
-
-        mgr.continue_tool_batch(
-            batch,
-            &mut conversation,
-            &config,
-            &models,
-            selected_model_idx,
-            workspace_path.as_ref(),
-            is_local_mode,
-            http,
-        )
-        .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
+        let selection = state.selected_model.lock().unwrap().clone();
+        if let Some(selected) = selection {
+            mgr.continue_tool_batch(
+                batch,
+                &mut conversation,
+                &config,
+                &selected,
+                workspace_path.as_ref(),
+                is_local_mode,
+                http,
+            )
+            .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
+        } else {
+            // Discovery lost every model. Let the event loop finish the turn normally.
+            mgr.request_stop();
+        }
     }
 
     // Clear approved command roots so each command batch requires fresh approval

@@ -194,7 +194,7 @@ mod tests {
                 tab_type: "file".to_string(),
                 path: Some("src/main.rs".to_string()),
             }],
-            selected_model_id: Some("anthropic/claude-sonnet-4-5-20250929".to_string()),
+            selected_model_id: Some("fixture/project-model".to_string()),
             terminals: vec![TerminalState {
                 id: "term-1".to_string(),
                 title: "zsh".to_string(),

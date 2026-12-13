@@ -16,7 +16,7 @@ import { useStartupBootstrap } from '../contexts/StartupBootstrapContext';
 import { EditorProvider, useEditorActions } from '../contexts/EditorContext';
 import { useUncommittedChanges } from '../hooks/useUncommittedChanges';
 import { useChatV2, type ChatRuntimeActions } from '../hooks/useChatV2';
-import { chatStore, useChatSelectedModelId } from '../chat/store/chatStore';
+import { chatStore, useChatPreferredModelId, useChatSelectedModelId } from '../chat/store/chatStore';
 import { useProjectState, type ProjectState } from '../hooks/useProjectState';
 import { useWarmup, type EditorWarmupSnapshot } from '../hooks/useWarmup';
 import { useGitStatus } from '../hooks/useGitStatus';
@@ -498,6 +498,7 @@ const AppLayoutInner: React.FC = () => {
     );
     const chat = useChatForLayout({ autoApproveRunCommands, getActiveBufferContent: getActiveBufferContentForChat });
     const selectedModelId = useChatSelectedModelId();
+    const preferredModelId = useChatPreferredModelId();
     const wasStoppedByUserRef = useRef(false);
     const {
         changes: uncommittedChanges,
@@ -1167,7 +1168,7 @@ const AppLayoutInner: React.FC = () => {
         projectPath: workspacePath,
         tabs,
         activeTabId,
-        selectedModelId,
+        selectedModelId: preferredModelId || selectedModelId,
         terminals: terminalState.terminals,
         activeTerminalId: terminalState.activeId,
         terminalHeight,

@@ -451,21 +451,16 @@ pub async fn set_selected_model(
     model_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    // Update the selected model index (in-memory only)
-    let config = { state.config.lock().unwrap().clone() };
-    let models = crate::models::catalog::list_all_models(&config).await;
-    let matched_idx = crate::models::catalog::resolve_model_index(&models, &model_id);
-
-    if let Some(idx) = matched_idx {
-        *state.selected_model_index.lock().unwrap() = idx;
-        eprintln!(
-            "[MODEL] Set selected model index to {} for {} (Registry ID: {})",
-            idx, model_id, models[idx].id
-        );
-        Ok(())
-    } else {
-        Err(format!("Model not found: {}", model_id))
+    if model_id.is_empty() {
+        *state.selected_model.lock().unwrap() = None;
+        return Ok(());
     }
+    let config = state.config.lock().unwrap().clone();
+    let models = crate::models::catalog::list_all_models(&config).await;
+    let model = crate::models::catalog::resolve_model(&models, &model_id)?;
+    *state.selected_model.lock().unwrap() =
+        Some(crate::providers::ModelSelection::from_model(model));
+    Ok(())
 }
 
 /// Returns whether the backend is currently streaming a response.

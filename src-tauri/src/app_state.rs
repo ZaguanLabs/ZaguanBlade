@@ -66,7 +66,7 @@ pub struct AppState {
     pub pending_approval: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     pub sso_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub pending_batch: Mutex<Option<crate::ai_workflow::PendingToolBatch>>,
-    pub selected_model_index: Mutex<usize>,
+    pub selected_model: Mutex<Option<crate::providers::ModelSelection>>,
     pub ephemeral_docs: ephemeral_documents::EphemeralDocumentStore,
     pub active_file: Mutex<Option<String>>,
     pub open_files: Mutex<Vec<String>>,
@@ -120,11 +120,6 @@ impl AppState {
         let (keyring_hydrated_tx, keyring_hydrated_rx) =
             tokio::sync::watch::channel(already_has_key);
 
-        // Initialize selected model index from config
-        // We can't fetch models synchronously here, so we default to 0
-        // The actual index will be corrected when models are fetched or when set_selected_model is called
-        let initial_model_index = 0;
-
         let mut workspace_manager = WorkspaceManager::new();
         // Override workspace if provided via CLI
         if let Some(path_str) = &initial_path {
@@ -161,7 +156,7 @@ impl AppState {
             pending_approval: Mutex::new(None),
             sso_cancel: Mutex::new(None),
             pending_batch: Mutex::new(None),
-            selected_model_index: Mutex::new(initial_model_index),
+            selected_model: Mutex::new(None),
             ephemeral_docs: ephemeral_documents::EphemeralDocumentStore::new(),
             active_file: Mutex::new(None),
             open_files: Mutex::new(Vec::new()),
@@ -403,22 +398,13 @@ impl AppState {
     }
 
     pub async fn is_local_model_active(&self) -> bool {
-        let config = { self.config.lock().unwrap().clone() };
-        let models = crate::models::catalog::list_all_models(&config).await;
-        let selected_model = *self.selected_model_index.lock().unwrap();
-        if !models.is_empty() && selected_model < models.len() {
-            if let Some(m) = models.get(selected_model) {
-                if let Some(ref provider) = m.provider {
-                    let provider_id = crate::providers::ProviderId::from_provider_str(provider);
-                    return matches!(
-                        provider_id,
-                        crate::providers::ProviderId::Ollama
-                            | crate::providers::ProviderId::OpenAiCompat
-                    );
-                }
-            }
+        if let Some(selected) = self.selected_model.lock().unwrap().as_ref() {
+            return selected.is_local();
         }
-        false
+        let config = self.config.lock().unwrap().clone();
+        let models = crate::models::catalog::list_all_models(&config).await;
+        crate::models::catalog::select_model(&models, None, &config.hidden_local_models)
+            .is_some_and(|model| crate::providers::ModelSelection::from_model(model).is_local())
     }
 }
 
