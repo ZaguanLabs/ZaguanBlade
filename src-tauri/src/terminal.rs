@@ -453,8 +453,47 @@ fn strip_hidden_input_echoes(input: &str, hidden_input_echoes: &Arc<Mutex<Vec<St
 }
 
 fn terminate_pty_state(mut pty: PtyState) {
+    #[cfg(unix)]
+    if let Some(pid) = pty.child.process_id() {
+        // PTY children start their own session/process group via setsid().
+        // Signaling the process group before reaping ensures background
+        // helpers that inherited the slave fd are also terminated so the
+        // master reader thread unblocks and cannot leak.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
     let _ = pty.child.kill();
     let _ = pty.child.wait();
+}
+
+/// Removes and terminates a login PTY, dropping its master/writer handles and
+/// killing the child process group so the reader thread unblocks cleanly.
+pub(crate) fn close_login_terminal(manager: &TerminalManager, id: &str) {
+    if let Some(pty) = take_terminal_state(id, &manager.ptys) {
+        terminate_pty_state(pty);
+    }
+}
+
+/// Returns the byte length of the prefix of `bytes` excluding any incomplete
+/// trailing multi-byte UTF-8 sequence.
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=len.min(3) {
+        let byte = bytes[len - back];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let width = match byte {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if width > back { len - back } else { len };
+    }
+    len
 }
 
 fn workspace_default_cwd(state: &tauri::State<'_, crate::AppState>) -> Option<String> {
@@ -1572,7 +1611,17 @@ pub fn spawn_login_terminal<R: Runtime>(
     for (key, value) in env {
         cmd.env(key, value);
     }
-    if !env.iter().any(|(key, _)| key == "TERM") {
+    let has_term = env.iter().any(|(key, _)| {
+        #[cfg(windows)]
+        {
+            key.to_str().is_some_and(|k| k.eq_ignore_ascii_case("TERM"))
+        }
+        #[cfg(not(windows))]
+        {
+            key == "TERM"
+        }
+    });
+    if !has_term {
         cmd.env("TERM", "xterm-256color");
     }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -1598,13 +1647,19 @@ pub fn spawn_login_terminal<R: Runtime>(
     let app = app.clone();
     let ptys = manager.ptys.clone();
     thread::spawn(move || {
+        let mut pending = Vec::new();
         let mut buffer = [0u8; 4096];
         while let Ok(read @ 1..) = reader.read(&mut buffer) {
-            emit_terminal_output(
-                &app,
-                &id,
-                String::from_utf8_lossy(&buffer[..read]).into_owned(),
-            );
+            pending.extend_from_slice(&buffer[..read]);
+            let complete = utf8_complete_prefix_len(&pending);
+            if complete > 0 {
+                let chunk = String::from_utf8_lossy(&pending[..complete]).into_owned();
+                pending.drain(..complete);
+                emit_terminal_output(&app, &id, chunk);
+            }
+        }
+        if !pending.is_empty() {
+            emit_terminal_output(&app, &id, String::from_utf8_lossy(&pending).into_owned());
         }
         let code = take_terminal_state(&id, &ptys)
             .and_then(|mut pty| pty.child.wait().ok())
@@ -2142,5 +2197,31 @@ mod bg_eviction_tests {
         );
         jobs.insert("oldest".to_string(), job("oldest", BgStatus::Running, t0));
         assert_eq!(select_eviction_victim(&jobs, 2).as_deref(), Some("oldest"));
+    }
+
+    #[test]
+    fn utf8_complete_prefix_carries_split_multibyte_sequences() {
+        use super::utf8_complete_prefix_len;
+
+        // 3-byte euro sign split across two reads: [0xE2, 0x82] + [0xAC]
+        let full = "hi €!".as_bytes();
+        let split_at = 5; // "hi " (3) + first 2 bytes of '€'
+        let mut pending = Vec::new();
+        pending.extend_from_slice(&full[..split_at]);
+        let complete = utf8_complete_prefix_len(&pending);
+        assert_eq!(&pending[..complete], b"hi ");
+        pending.drain(..complete);
+        pending.extend_from_slice(&full[split_at..]);
+        let complete = utf8_complete_prefix_len(&pending);
+        assert_eq!(std::str::from_utf8(&pending[..complete]).unwrap(), "€!");
+
+        // 4-byte emoji split 1+3
+        let emoji = "ok 🚀".as_bytes();
+        let mut pending = emoji[..4].to_vec(); // "ok " + 1st byte of rocket
+        assert_eq!(utf8_complete_prefix_len(&pending), 3);
+        pending.drain(..3);
+        pending.extend_from_slice(&emoji[4..]);
+        assert_eq!(utf8_complete_prefix_len(&pending), 4);
+        assert_eq!(std::str::from_utf8(&pending).unwrap(), "🚀");
     }
 }

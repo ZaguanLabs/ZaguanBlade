@@ -74,6 +74,10 @@ pub async fn open_workspace_logic(
     state: &AppState,
     app_handle: &tauri::AppHandle,
 ) -> Result<(), String> {
+    // End any active ACP session and flush its interrupted turn into the OLD
+    // workspace store BEFORE switching workspace roots or resetting services.
+    crate::commands::acp::end_agent_session_unless(app_handle, None).await;
+
     let blocking_app_handle = app_handle.clone();
     let blocking_path = path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {

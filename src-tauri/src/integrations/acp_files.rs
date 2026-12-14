@@ -6,9 +6,13 @@
 //! resolved.
 use crate::document_service::DocumentService;
 use std::{
+    collections::HashMap,
     io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 /// Larger files are refused rather than read into memory.
@@ -107,6 +111,9 @@ impl WriteJournal for NoJournal {
 pub struct WorkspaceFiles {
     documents: Arc<DocumentService>,
     journal: Arc<dyn WriteJournal>,
+    /// Per-target-path locks so concurrent writes to the same file never
+    /// interleave diffs, history snapshots, or atomic renames.
+    write_locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
 }
 
 fn has_parent_or_current(path: &Path) -> bool {
@@ -155,7 +162,22 @@ fn protected(relative: &Path) -> bool {
 
 impl WorkspaceFiles {
     pub fn new(documents: Arc<DocumentService>, journal: Arc<dyn WriteJournal>) -> Self {
-        Self { documents, journal }
+        Self {
+            documents,
+            journal,
+            write_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock_path(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+        lock
     }
 
     fn root(&self) -> &Path {
@@ -182,7 +204,8 @@ impl WorkspaceFiles {
         if protected(relative) {
             return Err(FileError::Protected);
         }
-        if !real.is_file() {
+        let meta = std::fs::metadata(&real).map_err(|error| FileError::from_io(&error))?;
+        if !meta.file_type().is_file() {
             return Err(FileError::NotFound);
         }
         Ok(real)
@@ -222,8 +245,16 @@ impl WorkspaceFiles {
         let relative = target
             .strip_prefix(self.root())
             .map_err(|_| FileError::OutsideWorkspace)?;
-        if relative.as_os_str().is_empty() || target.is_dir() {
+        if relative.as_os_str().is_empty() {
             return Err(FileError::NotFound);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(FileError::OutsideWorkspace);
+            }
+            if !meta.file_type().is_file() {
+                return Err(FileError::NotFound);
+            }
         }
         if protected(relative) {
             return Err(FileError::Protected);
@@ -273,7 +304,16 @@ impl WorkspaceFiles {
             return Err(FileError::TooLarge);
         }
         let target = self.target(path)?;
-        let before = match std::fs::metadata(&target) {
+        let path_lock = self.lock_path(&target);
+        let _path_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_open()?;
+        let before = match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(FileError::OutsideWorkspace);
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(FileError::NotFound);
+            }
             Ok(metadata) if metadata.len() > MAX_FILE_BYTES => return Err(FileError::TooLarge),
             Ok(_) => {
                 Some(std::fs::read_to_string(&target).map_err(|error| FileError::from_io(&error))?)
@@ -295,69 +335,103 @@ impl WorkspaceFiles {
         if before.as_deref() == Some(content) {
             return Ok(None);
         }
-        self.journal
-            .record(&target, before.as_deref(), &mut || {
-                let parent = target.parent().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent")
-                })?;
-                std::fs::create_dir_all(parent)?;
-                // Re-verify parent containment and reject symlinks at target to close TOCTOU.
-                let canonical_parent = std::fs::canonicalize(parent)?;
-                let rel_parent = canonical_parent
-                    .strip_prefix(self.root())
-                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "outside workspace"))?;
-                if protected(rel_parent) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected path"));
-                }
-                if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                    if meta.file_type().is_symlink() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "refusing to write through symlink",
-                        ));
-                    }
-                }
-                let file_name = target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                let tmp_path = canonical_parent.join(format!(
-                    ".{}.{}.acp.tmp",
-                    file_name,
-                    uuid::Uuid::new_v4().simple()
+        let unsaved_race = AtomicBool::new(false);
+        let workspace_closed_race = AtomicBool::new(false);
+        let write_result = self.journal.record(&target, before.as_deref(), &mut || {
+            let parent = target.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent")
+            })?;
+            std::fs::create_dir_all(parent)?;
+            // Re-verify parent containment and reject symlinks/non-regular entries at target.
+            let canonical_parent = std::fs::canonicalize(parent)?;
+            let rel_parent = canonical_parent
+                .strip_prefix(self.root())
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "outside workspace"))?;
+            if protected(rel_parent) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "protected path",
                 ));
-                let write_res = (|| -> io::Result<()> {
-                    use std::io::Write;
-                    let mut tmp = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp_path)?;
-                    tmp.write_all(content.as_bytes())?;
-                    tmp.sync_all()?;
-                    drop(tmp);
-                    #[cfg(windows)]
-                    {
-                        if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                            if target.exists() {
-                                let _ = std::fs::remove_file(&target);
-                                std::fs::rename(&tmp_path, &target)?;
-                            } else {
-                                return Err(err);
-                            }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to write through symlink",
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "refusing to write non-regular file",
+                    ));
+                }
+            }
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            let tmp_path = canonical_parent.join(format!(
+                ".{}.{}.acp.tmp",
+                file_name,
+                uuid::Uuid::new_v4().simple()
+            ));
+            let write_res = (|| -> io::Result<()> {
+                use std::io::Write;
+                let mut tmp = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                tmp.write_all(content.as_bytes())?;
+                tmp.sync_all()?;
+                drop(tmp);
+                // Re-verify workspace liveness and editor unsaved state immediately before rename.
+                if self.documents.cancellation().is_cancelled() {
+                    workspace_closed_race.store(true, Ordering::Release);
+                    return Err(io::Error::other("workspace closed"));
+                }
+                let latest_live = self
+                    .documents
+                    .live_snapshot(&key)
+                    .map_err(|_| io::Error::other("failed to inspect editor state"))?;
+                if latest_live
+                    .as_ref()
+                    .is_some_and(|snapshot| Some(snapshot.content()) != before.as_deref())
+                {
+                    unsaved_race.store(true, Ordering::Release);
+                    return Err(io::Error::other("unsaved editor changes"));
+                }
+                #[cfg(windows)]
+                {
+                    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+                        if target.exists() {
+                            let _ = std::fs::remove_file(&target);
+                            std::fs::rename(&tmp_path, &target)?;
+                        } else {
+                            return Err(err);
                         }
                     }
-                    #[cfg(not(windows))]
-                    {
-                        std::fs::rename(&tmp_path, &target)?;
-                    }
-                    Ok(())
-                })();
-                if write_res.is_err() {
-                    let _ = std::fs::remove_file(&tmp_path);
                 }
-                write_res
-            })
-            .map_err(|error| FileError::from_io(&error))?;
+                #[cfg(not(windows))]
+                {
+                    std::fs::rename(&tmp_path, &target)?;
+                }
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            write_res
+        });
+        if let Err(error) = write_result {
+            if workspace_closed_race.load(Ordering::Acquire) {
+                return Err(FileError::WorkspaceChanged);
+            }
+            if unsaved_race.load(Ordering::Acquire) {
+                return Err(FileError::UnsavedChanges);
+            }
+            return Err(FileError::from_io(&error));
+        }
         // The editor's copy matched the old text; it reloads the new one.
         if let Some(before) = &before {
             let _ = self.documents.saved(&key, before);
@@ -607,5 +681,117 @@ mod tests {
         );
 
         assert_eq!(journal.0.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_rejected_without_blocking_on_read_or_write() {
+        use std::ffi::CString;
+        let (_dir, documents, _journal, files) = workspace();
+        let fifo = documents.workspace_root().join("named.pipe");
+        let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert_eq!(files.read(&fifo, None, None), Err(FileError::NotFound));
+        assert_eq!(files.write(&fifo, "data"), Err(FileError::NotFound));
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_path_serialize_journal_and_content() {
+        use std::sync::Barrier;
+        struct SlowJournal {
+            active: std::sync::atomic::AtomicUsize,
+            max_active: std::sync::atomic::AtomicUsize,
+            records: Mutex<Vec<Option<String>>>,
+        }
+        impl WriteJournal for SlowJournal {
+            fn record(
+                &self,
+                _path: &Path,
+                before: Option<&str>,
+                write: &mut dyn FnMut() -> io::Result<()>,
+            ) -> io::Result<()> {
+                let now = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_active.fetch_max(now, Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                self.records
+                    .lock()
+                    .unwrap()
+                    .push(before.map(str::to_owned));
+                let res = write();
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                res
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Arc::new(DocumentService::new(dir.path().to_path_buf()));
+        let journal = Arc::new(SlowJournal {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+            records: Mutex::new(Vec::new()),
+        });
+        let files = Arc::new(WorkspaceFiles::new(documents.clone(), journal.clone()));
+        let path = documents.workspace_root().join("shared.txt");
+        std::fs::write(&path, "v0").unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for text in ["version-A\n", "version-B\n"] {
+            let files = files.clone();
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                files.write(&path, text).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            journal.max_active.load(Ordering::Acquire),
+            1,
+            "writes to the same file must never overlap"
+        );
+        let final_content = std::fs::read_to_string(&path).unwrap();
+        assert!(final_content == "version-A\n" || final_content == "version-B\n");
+        let records = journal.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].as_deref(), Some("v0"));
+        assert!(records[1].as_deref() == Some("version-A\n") || records[1].as_deref() == Some("version-B\n"));
+        assert_ne!(records[1].as_deref(), Some(final_content.as_str()));
+    }
+
+    #[test]
+    fn unsaved_editor_change_mid_write_aborts_before_rename() {
+        struct RaceJournal {
+            documents: Arc<DocumentService>,
+        }
+        impl WriteJournal for RaceJournal {
+            fn record(
+                &self,
+                _path: &Path,
+                _before: Option<&str>,
+                write: &mut dyn FnMut() -> io::Result<()>,
+            ) -> io::Result<()> {
+                // Simulate the user typing an unsaved edit right before rename commits.
+                self.documents.sync("race.rs", Some(2), "user edit\n").unwrap();
+                write()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Arc::new(DocumentService::new(dir.path().to_path_buf()));
+        let target = documents.workspace_root().join("race.rs");
+        std::fs::write(&target, "disk\n").unwrap();
+        let files = WorkspaceFiles::new(
+            documents.clone(),
+            Arc::new(RaceJournal {
+                documents: documents.clone(),
+            }),
+        );
+        assert_eq!(
+            files.write(&target, "agent overwrite\n"),
+            Err(FileError::UnsavedChanges)
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk\n");
     }
 }

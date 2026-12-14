@@ -331,16 +331,24 @@ fn form(schema: &ElicitationSchema) -> Result<Vec<Field>, ()> {
         .collect()
 }
 
-/// HTTPS, or plain HTTP to this machine.
-fn openable(url: &str) -> Option<String> {
+/// HTTPS, or plain HTTP to this machine. Returns `(host, normalized_url)`.
+fn openable(url: &str) -> Option<(String, String)> {
+    if url.len() > MAX_URL_BYTES || url.chars().any(char::is_control) {
+        return None;
+    }
     let parsed = reqwest::Url::parse(url).ok()?;
     let protected =
         parsed.scheme() == "https" || (parsed.scheme() == "http" && super::http::loopback(&parsed));
-    (url.len() <= MAX_URL_BYTES
+    let normalized = parsed.as_str();
+    (normalized.len() <= MAX_URL_BYTES
         && protected
         && parsed.username().is_empty()
         && parsed.password().is_none())
-    .then(|| parsed.host_str().map(str::to_owned))
+    .then(|| {
+        parsed
+            .host_str()
+            .map(|host| (host.to_owned(), normalized.to_owned()))
+    })
     .flatten()
 }
 
@@ -356,11 +364,12 @@ fn form_request(message: &str, schema: &ElicitationSchema) -> Option<(String, Re
 
 /// A URL request as Blade will show it.
 pub fn url_request(message: &str, url: &str) -> Option<(String, Request)> {
+    let (host, normalized) = openable(url)?;
     Some((
         clip(message, MAX_MESSAGE_CHARS),
         Request::Url {
-            host: openable(url)?,
-            url: url.to_owned(),
+            host,
+            url: normalized,
         },
     ))
 }
@@ -720,12 +729,17 @@ mod tests {
         };
         assert!(project(&url("http://example.com/consent")).is_none());
         assert!(project(&url("https://user:pass@example.com/")).is_none());
-        let Some((_, Request::Url { host, .. })) =
-            project(&url("https://auth.example.com/consent?x=1"))
+        // Control characters that WHATWG URL parsers strip must be rejected to avoid parser differentials.
+        assert!(project(&url("https://example.com/\nconsent")).is_none());
+        assert!(project(&url("https://example.com/\tconsent")).is_none());
+        assert!(project(&url("\0https://example.com/consent")).is_none());
+        let Some((_, Request::Url { host, url: normalized })) =
+            project(&url("https://AUTH.Example.COM/consent?x=1"))
         else {
             panic!()
         };
         assert_eq!(host, "auth.example.com");
+        assert_eq!(normalized, "https://auth.example.com/consent?x=1");
     }
 
     #[tokio::test]

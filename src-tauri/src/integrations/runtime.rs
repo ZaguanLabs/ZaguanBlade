@@ -689,7 +689,7 @@ impl IntegrationRuntime {
                     .iter()
                     .any(|server| server.id == integration)
             {
-                live.close();
+                live.close_with_error(RuntimeError::ConfigChanged);
             }
         }
     }
@@ -698,8 +698,8 @@ impl IntegrationRuntime {
         self.policy_notify.notify_waiters();
         self.connections.reconcile(&self.directory);
         if let Some(live) = self.agents.current() {
-            if self.check_agent_policy(&live).is_err() {
-                live.close();
+            if let Err(error) = self.check_agent_policy(&live) {
+                live.close_with_error(error);
             }
         }
         // Tests, pending approvals and OAuth flows are also revoked when their
@@ -810,8 +810,8 @@ impl IntegrationRuntime {
                 connections::policy_files_stamp(&runtime.directory, &workspace_root);
             // Perform one initial verification when the watcher starts so changes
             // saved between launch and watcher attach are caught immediately.
-            if runtime.verify_agent_policy(live.clone()).await.is_err() {
-                live.close();
+            if let Err(error) = runtime.verify_agent_policy(live.clone()).await {
+                live.close_with_error(error);
                 return;
             }
             let mut last_full_check = Instant::now();
@@ -832,8 +832,8 @@ impl IntegrationRuntime {
                 }
                 last_stamp = current_stamp;
                 last_full_check = Instant::now();
-                if runtime.verify_agent_policy(live.clone()).await.is_err() {
-                    live.close();
+                if let Err(error) = runtime.verify_agent_policy(live.clone()).await {
+                    live.close_with_error(error);
                     break;
                 }
             }
@@ -1342,7 +1342,7 @@ mod tests {
     async fn active_agent_policy_tracks_only_its_approved_launch_and_workspace() {
         use crate::integrations::{
             acp_session::tests::ready,
-            agent_sessions::{AgentLaunch, LiveAgent},
+            agent_sessions::{AgentLaunch, LiveAgent, TranscriptQueue},
         };
         let fixture = Fixture::new();
         let store = IntegrationStore::new(fixture.runtime.directory.clone());
@@ -1366,6 +1366,7 @@ mod tests {
             session,
             Some("s1".into()),
             Arc::default(),
+            TranscriptQueue::new(),
             launched.forwarding.view,
             Some(AgentLaunch {
                 documents: fixture.documents.clone(),
@@ -1628,5 +1629,69 @@ mod tests {
                 .unwrap_err(),
             RuntimeError::ConfigChanged
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_shutdown_waits_for_and_terminates_installed_acp_agent_process() {
+        use crate::integrations::{
+            acp_session::tests::ready,
+            agent_sessions::{AgentLaunch, LiveAgent, TranscriptQueue},
+        };
+        use tokio::io::AsyncReadExt;
+
+        let fixture = Fixture::new();
+        let store = IntegrationStore::new(fixture.runtime.directory.clone());
+        let mut saved = store.load().unwrap();
+        saved.config.entries[0].enabled = true;
+        if let ConnectionConfig::Acp { process, .. } = &mut saved.config.entries[0].connection {
+            process.command = "/bin/sh".into();
+            process.args = vec!["-c".into(), "sleep 60 & printf ready; wait".into()];
+        }
+        let saved = store.save(&saved.revision, saved.config).unwrap();
+        let review = fixture
+            .runtime
+            .prepare_agent(fixture.id, saved.revision, &fixture.documents)
+            .unwrap();
+        let mut launched = fixture
+            .runtime
+            .launch_agent(review.ticket_id, fixture.documents.clone())
+            .await
+            .unwrap();
+        let mut ready_buf = [0u8; 5];
+        launched.read.read_exact(&mut ready_buf).await.unwrap();
+        let mut stdout = launched.read;
+
+        let (_wire, session, _events) = ready().await;
+        let live = LiveAgent::new(
+            "c-shutdown".into(),
+            fixture.id,
+            "Agent".into(),
+            session,
+            Some("s1".into()),
+            Arc::default(),
+            TranscriptQueue::new(),
+            launched.forwarding.view,
+            Some(AgentLaunch {
+                documents: fixture.documents.clone(),
+                command: launched.command,
+                environment: launched.environment,
+                approval: launched.approval,
+            }),
+        );
+        fixture
+            .runtime
+            .agents
+            .install(live.clone(), launched.process, launched.workspace_cancel);
+        drop(launched._startup);
+
+        fixture.runtime.shutdown().await;
+        assert!(fixture.runtime.agents.is_quiet());
+        assert!(live.session.is_finished());
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut tail))
+            .await
+            .expect("agent process stdout must close during runtime shutdown")
+            .unwrap();
     }
 }

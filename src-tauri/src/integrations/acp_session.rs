@@ -54,7 +54,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Semaphore},
 };
 use tokio_util::{
     compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt},
@@ -69,6 +69,7 @@ const COMMAND_QUEUE: usize = 16;
 const MAX_PENDING_PERMISSIONS: usize = 8;
 const MAX_PERMISSION_OPTIONS: usize = 16;
 const MAX_PENDING_ELICITATIONS: usize = 4;
+const MAX_CONCURRENT_FS: usize = 8;
 /// Arguments or variables a terminal sign-in may add, and their size.
 const MAX_LOGIN_ITEMS: usize = 32;
 const MAX_LOGIN_TEXT: usize = 8 * 1024;
@@ -237,10 +238,10 @@ pub enum PromptPart {
     },
 }
 
-fn prompt_blocks(
-    parts: Vec<PromptPart>,
+pub fn validate_prompt(
+    parts: &[PromptPart],
     snapshot: &AgentSnapshot,
-) -> Result<Vec<ContentBlock>, RuntimeError> {
+) -> Result<(), RuntimeError> {
     let size: usize = parts
         .iter()
         .map(|part| match part {
@@ -256,6 +257,22 @@ fn prompt_blocks(
     if parts.is_empty() || parts.len() > 64 || size > MAX_PROMPT_BYTES {
         return Err(RuntimeError::InvalidArguments);
     }
+    for part in parts {
+        match part {
+            PromptPart::Text(_) => {}
+            PromptPart::Image { .. } if snapshot.prompt_image => {}
+            PromptPart::Resource { .. } if snapshot.prompt_embedded_context => {}
+            _ => return Err(RuntimeError::UnsupportedResult),
+        }
+    }
+    Ok(())
+}
+
+fn prompt_blocks(
+    parts: Vec<PromptPart>,
+    snapshot: &AgentSnapshot,
+) -> Result<Vec<ContentBlock>, RuntimeError> {
+    validate_prompt(&parts, snapshot)?;
     parts
         .into_iter()
         .map(|part| match part {
@@ -791,6 +808,7 @@ impl TerminalCall {
                     responder,
                     terminals
                         .create(request, on_change)
+                        .await
                         .map(CreateTerminalResponse::new),
                 );
             }
@@ -820,6 +838,11 @@ impl TerminalCall {
     }
 }
 
+enum ClaimedElicitation {
+    Done,
+    OpenUrl { url: String, asked: Asked },
+}
+
 enum Command {
     Prompt {
         parts: Vec<PromptPart>,
@@ -841,18 +864,22 @@ enum Command {
         change: ConfigChange,
         reply: oneshot::Sender<Result<SessionConfig, RuntimeError>>,
     },
-    Elicitation {
+    ClaimElicitation {
         request_id: Uuid,
         answer: ElicitationAnswer,
         content: Option<serde_json::Value>,
-        open: Opener,
+        reply: oneshot::Sender<Result<ClaimedElicitation, RuntimeError>>,
+    },
+    FinishElicitation {
+        request_id: Uuid,
+        asked: Asked,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
-    Close,
+    RestoreElicitation {
+        request_id: Uuid,
+        asked: Asked,
+    },
 }
-
-/// Opens an accepted URL request's address for the user.
-pub type Opener = Box<dyn FnOnce(&str) -> Result<(), RuntimeError> + Send>;
 
 type Pending = Pin<Box<dyn Future<Output = Finished> + Send>>;
 
@@ -943,6 +970,9 @@ pub fn supports(snapshot: &AgentSnapshot, server: &McpServer) -> bool {
 #[derive(Clone)]
 pub struct AcpSession {
     commands: mpsc::Sender<Command>,
+    close: CancellationToken,
+    close_reason: Arc<std::sync::Mutex<Option<RuntimeError>>>,
+    prompting: Arc<AtomicBool>,
     finished: CancellationToken,
     pub snapshot: Arc<AgentSnapshot>,
     config: Arc<std::sync::Mutex<SessionConfig>>,
@@ -953,6 +983,12 @@ pub struct Started {
     pub session: AcpSession,
     /// `None` when the agent needs a sign-in before it creates a session.
     pub session_id: Option<String>,
+}
+
+#[derive(Default)]
+struct ReplayMetadata {
+    title: Option<(SessionId, Option<String>)>,
+    usage: Option<(SessionId, u64, u64)>,
 }
 
 impl AcpSession {
@@ -966,30 +1002,41 @@ impl AcpSession {
     ) -> Result<Started, RuntimeError> {
         let setup = setup.into();
         let eof = CancellationToken::new();
-        let read = FrameGuard::new(read, eof.clone());
+        let frame_error = Arc::new(AtomicBool::new(false));
+        let read = FrameGuard::new(read, eof.clone(), frame_error.clone());
         let (incoming_tx, incoming) = mpsc::channel(INCOMING_QUEUE);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE);
         let (started_tx, started_rx) = oneshot::channel();
         let overflow = Arc::new(AtomicBool::new(false));
+        let close = CancellationToken::new();
+        let close_reason: Arc<std::sync::Mutex<Option<RuntimeError>>> = Arc::default();
+        let prompting = Arc::new(AtomicBool::new(false));
         let finished = CancellationToken::new();
         let config: Arc<std::sync::Mutex<SessionConfig>> = Arc::default();
         let reopened: Arc<std::sync::Mutex<Option<Reopened>>> = Arc::default();
         let replaying = Arc::new(AtomicBool::new(false));
+        let replay_meta: Arc<std::sync::Mutex<ReplayMetadata>> = Arc::default();
         let actor = Actor {
             sink: sink.clone(),
             config: config.clone(),
             reopened: reopened.clone(),
             replaying: replaying.clone(),
+            replay_meta: replay_meta.clone(),
             files: setup.files.clone(),
             terminals: setup.terminals.clone(),
+            fs_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_FS)),
             incoming,
             commands: command_rx,
+            close: close.clone(),
+            close_reason: close_reason.clone(),
             overflow: overflow.clone(),
+            frame_error,
             eof,
             snapshot: None,
             session: None,
             turn: 0,
             prompting: None,
+            prompting_flag: prompting.clone(),
             cancel_deadline: None,
             permissions: HashMap::new(),
             elicitations: HashMap::new(),
@@ -1008,6 +1055,7 @@ impl AcpSession {
         let update_tx = incoming_tx.clone();
         let update_overflow = overflow.clone();
         let update_replaying = replaying.clone();
+        let update_replay_meta = replay_meta.clone();
         let read_tx = incoming_tx.clone();
         let read_overflow = overflow.clone();
         let write_tx = incoming_tx.clone();
@@ -1045,9 +1093,32 @@ impl AcpSession {
             let result = builder
                 .on_receive_notification(
                     async move |notification: SessionNotification, _connection| {
-                        if update_replaying.load(Ordering::Acquire)
-                            && replayed(&notification.update)
-                        {
+                        if update_replaying.load(Ordering::Acquire) {
+                            // During `session/load` replay, drop history/config/unused
+                            // notifications and coalesce title/usage to their latest value
+                            // so long histories never overflow `INCOMING_QUEUE`.
+                            match notification.update {
+                                SessionUpdate::SessionInfoUpdate(update) => {
+                                    use agent_client_protocol::schema::MaybeUndefined;
+                                    let title = match update.title {
+                                        MaybeUndefined::Undefined => None,
+                                        MaybeUndefined::Null => Some(None),
+                                        MaybeUndefined::Value(t) => Some(Some(clip(&t, MAX_LABEL))),
+                                    };
+                                    if let Some(title) = title {
+                                        if let Ok(mut meta) = update_replay_meta.lock() {
+                                            meta.title = Some((notification.session_id, title));
+                                        }
+                                    }
+                                }
+                                SessionUpdate::UsageUpdate(usage) => {
+                                    if let Ok(mut meta) = update_replay_meta.lock() {
+                                        meta.usage =
+                                            Some((notification.session_id, usage.used, usage.size));
+                                    }
+                                }
+                                _ => {}
+                            }
                             return Ok(());
                         }
                         if update_tx.try_send(Incoming::Update(notification)).is_err() {
@@ -1162,6 +1233,9 @@ impl AcpSession {
             Ok(Ok((snapshot, session_id))) => Ok(Started {
                 session: AcpSession {
                     commands,
+                    close,
+                    close_reason,
+                    prompting,
                     finished,
                     snapshot,
                     config,
@@ -1219,7 +1293,7 @@ impl AcpSession {
     }
 
     /// Answers the agent's request for input. Accepted content must fit the
-    /// form; an accepted URL request is opened with `open` first.
+    /// form; an accepted URL request is opened with `open` first off the actor loop.
     pub async fn answer_elicitation(
         &self,
         request_id: Uuid,
@@ -1227,14 +1301,61 @@ impl AcpSession {
         content: Option<serde_json::Value>,
         open: impl FnOnce(&str) -> Result<(), RuntimeError> + Send + 'static,
     ) -> Result<(), RuntimeError> {
-        self.request(|reply| Command::Elicitation {
-            request_id,
-            answer,
-            content,
-            open: Box::new(open),
-            reply,
-        })
-        .await?
+        let claimed = self
+            .request(|reply| Command::ClaimElicitation {
+                request_id,
+                answer,
+                content,
+                reply,
+            })
+            .await??;
+        match claimed {
+            ClaimedElicitation::Done => Ok(()),
+            ClaimedElicitation::OpenUrl { url, asked } => {
+                let opened = tokio::task::spawn_blocking(move || open(&url))
+                    .await
+                    .map_err(|_| RuntimeError::LaunchFailed)
+                    .and_then(|result| result);
+                match opened {
+                    Ok(()) => {
+                        let (reply, response) = oneshot::channel();
+                        if let Err(err) = self
+                            .commands
+                            .send(Command::FinishElicitation {
+                                request_id,
+                                asked,
+                                reply,
+                            })
+                            .await
+                        {
+                            if let Command::FinishElicitation { asked, .. } = err.0 {
+                                let _ = asked.responder.respond(CreateElicitationResponse::new(
+                                    ElicitationAction::Cancel,
+                                ));
+                            }
+                            return Err(RuntimeError::ConnectionNotReady);
+                        }
+                        response
+                            .await
+                            .map_err(|_| RuntimeError::ConnectionNotReady)?
+                    }
+                    Err(error) => {
+                        if let Err(send_err) = self
+                            .commands
+                            .send(Command::RestoreElicitation { request_id, asked })
+                            .await
+                        {
+                            if let Command::RestoreElicitation { asked, .. } = send_err.0 {
+                                let _ = asked.responder.respond(CreateElicitationResponse::new(
+                                    ElicitationAction::Cancel,
+                                ));
+                            }
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     /// Applies one of the session settings the agent offered and returns the
@@ -1257,10 +1378,28 @@ impl AcpSession {
             .unwrap_or_default()
     }
 
-    /// Ends the session. Pending permission requests are answered as
-    /// cancelled and a running turn is asked to stop.
+    /// Whether a turn is currently active on this session.
+    pub fn is_prompting(&self) -> bool {
+        self.prompting.load(Ordering::Acquire)
+    }
+
+    /// Ends the session cleanly (user-initiated). Pending permission requests
+    /// are answered as cancelled and a running turn is asked to stop.
     pub fn close(&self) {
-        let _ = self.commands.try_send(Command::Close);
+        self.close.cancel();
+    }
+
+    /// Ends the session due to an involuntary error (policy revocation,
+    /// credential change, workspace switch). Emits `TurnFailed` for any active
+    /// turn and `Exited { error: Some(error) }` so partial turns are persisted
+    /// and the UI leaves streaming state.
+    pub fn close_with_error(&self, error: RuntimeError) {
+        if let Ok(mut reason) = self.close_reason.lock() {
+            if reason.is_none() {
+                *reason = Some(error);
+            }
+        }
+        self.close.cancel();
     }
 
     /// Resolves once the connection has ended for any reason.
@@ -1289,16 +1428,22 @@ struct Actor {
     reopened: Arc<std::sync::Mutex<Option<Reopened>>>,
     /// Set while `session/load` replays history Blade already keeps.
     replaying: Arc<AtomicBool>,
+    replay_meta: Arc<std::sync::Mutex<ReplayMetadata>>,
     files: Option<Arc<WorkspaceFiles>>,
     terminals: Option<Arc<Terminals>>,
+    fs_permits: Arc<Semaphore>,
     incoming: mpsc::Receiver<Incoming>,
     commands: mpsc::Receiver<Command>,
+    close: CancellationToken,
+    close_reason: Arc<std::sync::Mutex<Option<RuntimeError>>>,
     overflow: Arc<AtomicBool>,
+    frame_error: Arc<AtomicBool>,
     eof: CancellationToken,
     snapshot: Option<Arc<AgentSnapshot>>,
     session: Option<SessionId>,
     turn: u64,
     prompting: Option<u64>,
+    prompting_flag: Arc<AtomicBool>,
     cancel_deadline: Option<tokio::time::Instant>,
     permissions: HashMap<Uuid, Parked>,
     elicitations: HashMap<Uuid, Asked>,
@@ -1308,10 +1453,85 @@ struct Actor {
     text_truncated: bool,
 }
 
-/// `None`: the user closed the session. `Some(error)`: it ended on its own.
+/// `None`: the user closed the session. `Some(error)`: it ended on its own or involuntarily.
 type Exit = Option<Option<RuntimeError>>;
 
 impl Actor {
+    fn set_prompting(&mut self, turn: Option<u64>) {
+        self.prompting = turn;
+        self.prompting_flag.store(turn.is_some(), Ordering::Release);
+    }
+
+    fn take_prompting(&mut self) -> Option<u64> {
+        let turn = self.prompting.take();
+        if turn.is_some() {
+            self.prompting_flag.store(false, Ordering::Release);
+        }
+        turn
+    }
+
+    fn close_exit(&self) -> Exit {
+        self.close_reason
+            .lock()
+            .ok()
+            .and_then(|reason| *reason)
+            .map(Some)
+    }
+
+    async fn drain_on_eof(&mut self, pending: &mut Option<Pending>) -> Exit {
+        while let Ok(incoming) = self.incoming.try_recv() {
+            self.receive(incoming);
+        }
+        if pending.is_some() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                if self.frame_error.load(Ordering::Acquire) || self.overflow.load(Ordering::Acquire)
+                {
+                    return Some(Some(RuntimeError::OutputLimit));
+                }
+                tokio::select! {
+                    biased;
+                    Some(incoming) = self.incoming.recv() => self.receive(incoming),
+                    finished = poll_pending(pending) => {
+                        while let Ok(incoming) = self.incoming.try_recv() {
+                            self.receive(incoming);
+                        }
+                        *pending = None;
+                        if self.frame_error.load(Ordering::Acquire)
+                            || self.overflow.load(Ordering::Acquire)
+                        {
+                            return Some(Some(RuntimeError::OutputLimit));
+                        }
+                        match finished {
+                            Finished::Prompt(_, Err(error))
+                                if !matches!(
+                                    error.code,
+                                    ErrorCode::AUTH_REQUIRED | ErrorCode::REQUEST_CANCELLED
+                                ) =>
+                            {
+                                // Connection closed without a PromptResponse; leave
+                                // `self.prompting` set so teardown emits `AgentExited`.
+                            }
+                            other => self.finish(other),
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        } else {
+            tokio::task::yield_now().await;
+            while let Ok(incoming) = self.incoming.try_recv() {
+                self.receive(incoming);
+            }
+        }
+        if self.frame_error.load(Ordering::Acquire) || self.overflow.load(Ordering::Acquire) {
+            Some(Some(RuntimeError::OutputLimit))
+        } else {
+            Some(None)
+        }
+    }
+
     async fn run(
         mut self,
         connection: ConnectionTo<Agent>,
@@ -1321,7 +1541,17 @@ impl Actor {
     ) -> Exit {
         let opened = tokio::select! {
             biased;
-            _ = self.eof.cancelled() => Err(RuntimeError::ProtocolFailed),
+            _ = self.close.cancelled() => Err(self
+                .close_reason
+                .lock()
+                .ok()
+                .and_then(|r| *r)
+                .unwrap_or(RuntimeError::Cancelled)),
+            _ = self.eof.cancelled() => Err(if self.frame_error.load(Ordering::Acquire) {
+                RuntimeError::OutputLimit
+            } else {
+                RuntimeError::ProtocolFailed
+            }),
             opened = open(&connection, setup, &self.replaying) => opened,
         };
         let (snapshot, session, setup) = match opened {
@@ -1344,30 +1574,42 @@ impl Actor {
         }
         let mut pending: Option<Pending> = None;
         let exit = loop {
-            if self.overflow.load(Ordering::Acquire) {
+            if self.frame_error.load(Ordering::Acquire) || self.overflow.load(Ordering::Acquire) {
                 break Some(Some(RuntimeError::OutputLimit));
+            }
+            if self.close.is_cancelled() {
+                break self.close_exit();
             }
             let deadline = self.cancel_deadline;
             tokio::select! {
                 biased;
-                _ = self.eof.cancelled() => break Some(None),
+                _ = self.close.cancelled() => break self.close_exit(),
                 _ = sleep_until(deadline) => {
-                    if let Some(turn) = self.prompting.take() {
+                    if let Some(turn) = self.take_prompting() {
                         (self.sink)(AcpEvent::TurnFailed { turn, error: RuntimeError::TimedOut });
                     }
                     break Some(Some(RuntimeError::TimedOut));
                 }
-                Some(incoming) = self.incoming.recv() => self.receive(incoming),
-                finished = poll_pending(&mut pending) => {
-                    pending = None;
-                    self.finish(finished);
-                }
                 command = self.commands.recv() => match command {
-                    None | Some(Command::Close) => break None,
+                    None => break self.close_exit(),
                     Some(command) => if let Some(next) = self.command(&connection, &setup, command, pending.is_some()) {
                         pending = Some(next);
                     },
                 },
+                finished = poll_pending(&mut pending) => {
+                    while let Ok(incoming) = self.incoming.try_recv() {
+                        self.receive(incoming);
+                    }
+                    pending = None;
+                    self.finish(finished);
+                }
+                Some(incoming) = self.incoming.recv() => self.receive(incoming),
+                _ = self.eof.cancelled() => {
+                    if self.frame_error.load(Ordering::Acquire) || self.overflow.load(Ordering::Acquire) {
+                        break Some(Some(RuntimeError::OutputLimit));
+                    }
+                    break self.drain_on_eof(&mut pending).await;
+                }
             }
         };
         self.cancel_permissions();
@@ -1375,18 +1617,15 @@ impl Actor {
         if let Some(terminals) = &self.terminals {
             terminals.close_all();
         }
-        if let Some(turn) = self.prompting.take() {
-            match exit {
-                None => {
-                    if let Some(session) = &self.session {
-                        let _ =
-                            connection.send_notification(CancelNotification::new(session.clone()));
-                    }
-                }
-                Some(error) => (self.sink)(AcpEvent::TurnFailed {
+        if let Some(turn) = self.take_prompting() {
+            if let Some(session) = &self.session {
+                let _ = connection.send_notification(CancelNotification::new(session.clone()));
+            }
+            if let Some(error) = exit {
+                (self.sink)(AcpEvent::TurnFailed {
                     turn,
                     error: error.unwrap_or(RuntimeError::AgentExited),
-                }),
+                });
             }
         }
         exit
@@ -1419,7 +1658,7 @@ impl Actor {
                 };
                 self.turn += 1;
                 let turn = self.turn;
-                self.prompting = Some(turn);
+                self.set_prompting(Some(turn));
                 self.turn_text = 0;
                 self.text_truncated = false;
                 let _ = reply.send(Ok(turn));
@@ -1523,11 +1762,10 @@ impl Actor {
                 let _ = reply.send(sent);
                 None
             }
-            Command::Elicitation {
+            Command::ClaimElicitation {
                 request_id,
                 answer,
                 content,
-                open,
                 reply,
             } => {
                 let Some(asked) = self.elicitations.remove(&request_id) else {
@@ -1557,12 +1795,9 @@ impl Actor {
                         }
                     }
                     (ElicitationAnswer::Accept, elicitation::Request::Url { url, .. }) => {
-                        if let Err(error) = open(url) {
-                            self.elicitations.insert(request_id, asked);
-                            let _ = reply.send(Err(error));
-                            return None;
-                        }
-                        ElicitationAction::Accept(ElicitationAcceptAction::new())
+                        let url = url.clone();
+                        let _ = reply.send(Ok(ClaimedElicitation::OpenUrl { url, asked }));
+                        return None;
                     }
                     (ElicitationAnswer::Decline, _) => ElicitationAction::Decline,
                     (ElicitationAnswer::Cancel, _) => ElicitationAction::Cancel,
@@ -1572,7 +1807,50 @@ impl Actor {
                     .respond(CreateElicitationResponse::new(action))
                     .map_err(|_| RuntimeError::ConnectionNotReady);
                 (self.sink)(AcpEvent::ElicitationResolved { request_id, answer });
+                let _ = reply.send(sent.map(|()| ClaimedElicitation::Done));
+                None
+            }
+            Command::FinishElicitation {
+                request_id,
+                asked,
+                reply,
+            } => {
+                if self.cancel_deadline.is_some() || self.close.is_cancelled() {
+                    let _ = asked
+                        .responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                    (self.sink)(AcpEvent::ElicitationResolved {
+                        request_id,
+                        answer: ElicitationAnswer::Cancel,
+                    });
+                    let _ = reply.send(Err(RuntimeError::ApprovalExpired));
+                    return None;
+                }
+                let sent = asked
+                    .responder
+                    .respond(CreateElicitationResponse::new(ElicitationAction::Accept(
+                        ElicitationAcceptAction::new(),
+                    )))
+                    .map_err(|_| RuntimeError::ConnectionNotReady);
+                (self.sink)(AcpEvent::ElicitationResolved {
+                    request_id,
+                    answer: ElicitationAnswer::Accept,
+                });
                 let _ = reply.send(sent);
+                None
+            }
+            Command::RestoreElicitation { request_id, asked } => {
+                if self.cancel_deadline.is_some() || self.close.is_cancelled() {
+                    let _ = asked
+                        .responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                    (self.sink)(AcpEvent::ElicitationResolved {
+                        request_id,
+                        answer: ElicitationAnswer::Cancel,
+                    });
+                } else {
+                    self.elicitations.insert(request_id, asked);
+                }
                 None
             }
             Command::Configure { change, reply } => {
@@ -1602,7 +1880,6 @@ impl Actor {
                     Finished::Configured(result, reply)
                 }))
             }
-            Command::Close => None,
         }
     }
 
@@ -1630,11 +1907,27 @@ impl Actor {
         after
     }
 
-    /// Takes the settings the session declared and returns its id.
+    /// Takes the settings the session declared, flushes any coalesced replay
+    /// metadata belonging to it, and returns its id.
     fn adopt(&self, opened: Opened) -> SessionId {
         self.change_config(|config| *config = opened.config);
         if let Ok(mut reopened) = self.reopened.lock() {
             *reopened = Some(opened.how);
+        }
+        let (title, usage) = self
+            .replay_meta
+            .lock()
+            .map(|mut meta| (meta.title.take(), meta.usage.take()))
+            .unwrap_or((None, None));
+        if let Some((session_id, title)) = title {
+            if session_id == opened.session_id {
+                (self.sink)(AcpEvent::TitleChanged { title });
+            }
+        }
+        if let Some((session_id, used, size)) = usage {
+            if session_id == opened.session_id {
+                (self.sink)(AcpEvent::Usage { used, size });
+            }
         }
         opened.session_id
     }
@@ -1643,7 +1936,7 @@ impl Actor {
         match finished {
             Finished::Prompt(turn, result) => {
                 if self.prompting == Some(turn) {
-                    self.prompting = None;
+                    self.set_prompting(None);
                 }
                 self.cancel_deadline = None;
                 match result {
@@ -1700,13 +1993,22 @@ impl Actor {
                         return;
                     }
                 };
-                tokio::task::spawn_blocking(move || {
-                    let _ = match files.read(&request.path, request.line, request.limit) {
-                        Ok(content) => responder.respond(ReadTextFileResponse::new(content)),
-                        Err(error) => {
-                            responder.respond_with_error(error.to_protocol(&request.path))
-                        }
+                let permits = self.fs_permits.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        let _ = responder
+                            .respond_with_error(agent_client_protocol::Error::internal_error());
+                        return;
                     };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = match files.read(&request.path, request.line, request.limit) {
+                            Ok(content) => responder.respond(ReadTextFileResponse::new(content)),
+                            Err(error) => {
+                                responder.respond_with_error(error.to_protocol(&request.path))
+                            }
+                        };
+                    })
+                    .await;
                 });
             }
             Incoming::Terminal(call) => {
@@ -1726,33 +2028,42 @@ impl Actor {
                 };
                 let sink = self.sink.clone();
                 let turn = self.prompting;
-                tokio::task::spawn_blocking(move || {
-                    let _ = match files.write(&request.path, &request.content) {
-                        Ok(written) => {
-                            if let Some(path) = written {
-                                sink(AcpEvent::FileWritten {
-                                    turn,
-                                    path: clip(&path.to_string_lossy(), MAX_DESCRIPTION),
-                                });
-                            }
-                            responder.respond(WriteTextFileResponse::new())
-                        }
-                        Err(error) => {
-                            if matches!(
-                                error,
-                                FileError::UnsavedChanges
-                                    | FileError::Protected
-                                    | FileError::OutsideWorkspace
-                            ) {
-                                sink(AcpEvent::FileRefused {
-                                    turn,
-                                    path: clip(&request.path.to_string_lossy(), MAX_DESCRIPTION),
-                                    reason: error,
-                                });
-                            }
-                            responder.respond_with_error(error.to_protocol(&request.path))
-                        }
+                let permits = self.fs_permits.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        let _ = responder
+                            .respond_with_error(agent_client_protocol::Error::internal_error());
+                        return;
                     };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = match files.write(&request.path, &request.content) {
+                            Ok(written) => {
+                                if let Some(path) = written {
+                                    sink(AcpEvent::FileWritten {
+                                        turn,
+                                        path: clip(&path.to_string_lossy(), MAX_DESCRIPTION),
+                                    });
+                                }
+                                responder.respond(WriteTextFileResponse::new())
+                            }
+                            Err(error) => {
+                                if matches!(
+                                    error,
+                                    FileError::UnsavedChanges
+                                        | FileError::Protected
+                                        | FileError::OutsideWorkspace
+                                ) {
+                                    sink(AcpEvent::FileRefused {
+                                        turn,
+                                        path: clip(&request.path.to_string_lossy(), MAX_DESCRIPTION),
+                                        reason: error,
+                                    });
+                                }
+                                responder.respond_with_error(error.to_protocol(&request.path))
+                            }
+                        };
+                    })
+                    .await;
                 });
             }
         }
@@ -1929,25 +2240,33 @@ impl Actor {
         if self.text_truncated {
             return;
         }
-        let (view, _) = content_view(content, MAX_TURN_TEXT - self.turn_text);
-        if let ContentView::Text { text } = &view {
-            self.turn_text += text.len();
-            if self.turn_text >= MAX_TURN_TEXT {
-                self.text_truncated = true;
-            }
+        let remaining = MAX_TURN_TEXT.saturating_sub(self.turn_text);
+        let (view, truncated) = content_view(content, remaining);
+        let added = match &view {
+            ContentView::Text { text }
+            | ContentView::Resource {
+                text: Some(text), ..
+            } => text.len(),
+            _ => 0,
+        };
+        self.turn_text = self.turn_text.saturating_add(added);
+        if truncated || self.turn_text >= MAX_TURN_TEXT {
+            self.text_truncated = true;
         }
         let turn = self.prompting;
-        (self.sink)(if thought {
-            AcpEvent::ThoughtChunk {
-                turn,
-                content: view,
-            }
-        } else {
-            AcpEvent::MessageChunk {
-                turn,
-                content: view,
-            }
-        });
+        if !(truncated && added == 0) {
+            (self.sink)(if thought {
+                AcpEvent::ThoughtChunk {
+                    turn,
+                    content: view,
+                }
+            } else {
+                AcpEvent::MessageChunk {
+                    turn,
+                    content: view,
+                }
+            });
+        }
         if self.text_truncated {
             (self.sink)(AcpEvent::TextTruncated { turn });
         }
@@ -2119,24 +2438,6 @@ async fn open(
         Err(RuntimeError::AuthenticationRequired) => Ok((snapshot, None, setup)),
         Err(error) => Err(error),
     }
-}
-
-/// What `session/load` replays from the earlier conversation and Blade
-/// already keeps. Setting changes go too: the load answer carries the current
-/// settings, and replayed ones would undo them. Titles, command lists and
-/// usage still apply.
-fn replayed(update: &SessionUpdate) -> bool {
-    matches!(
-        update,
-        SessionUpdate::UserMessageChunk(_)
-            | SessionUpdate::AgentMessageChunk(_)
-            | SessionUpdate::AgentThoughtChunk(_)
-            | SessionUpdate::ToolCall(_)
-            | SessionUpdate::ToolCallUpdate(_)
-            | SessionUpdate::Plan(_)
-            | SessionUpdate::ConfigOptionUpdate(_)
-            | SessionUpdate::CurrentModeUpdate(_)
-    )
 }
 
 /// Continues the conversation's earlier session when the agent can (resume
@@ -2319,15 +2620,17 @@ struct FrameGuard<R> {
     since_newline: usize,
     limit: usize,
     eof: CancellationToken,
+    frame_error: Arc<AtomicBool>,
 }
 
 impl<R> FrameGuard<R> {
-    fn new(inner: R, eof: CancellationToken) -> Self {
+    fn new(inner: R, eof: CancellationToken, frame_error: Arc<AtomicBool>) -> Self {
         Self {
             inner,
             since_newline: 0,
             limit: MAX_FRAME_BYTES,
             eof,
+            frame_error,
         }
     }
 }
@@ -2347,11 +2650,26 @@ impl<R: AsyncRead + Unpin> AsyncRead for FrameGuard<R> {
                     this.eof.cancel();
                     return Poll::Ready(Ok(()));
                 }
-                match read.iter().rposition(|byte| *byte == b'\n') {
-                    Some(last) => this.since_newline = read.len() - last - 1,
-                    None => this.since_newline += read.len(),
+                let mut segment_start = 0;
+                for (idx, byte) in read.iter().enumerate() {
+                    if *byte == b'\n' {
+                        let segment_len = idx - segment_start;
+                        if this.since_newline.saturating_add(segment_len) > this.limit {
+                            this.frame_error.store(true, Ordering::Release);
+                            this.eof.cancel();
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "ACP frame too large",
+                            )));
+                        }
+                        this.since_newline = 0;
+                        segment_start = idx + 1;
+                    }
                 }
+                let tail = read.len() - segment_start;
+                this.since_newline = this.since_newline.saturating_add(tail);
                 if this.since_newline > this.limit {
+                    this.frame_error.store(true, Ordering::Release);
                     this.eof.cancel();
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -3814,7 +4132,8 @@ pub(crate) mod tests {
     async fn an_over_long_frame_ends_the_stream() {
         let (mut agent, client) = tokio::io::duplex(1024);
         let eof = CancellationToken::new();
-        let mut guard = FrameGuard::new(client, eof.clone());
+        let frame_error = Arc::new(AtomicBool::new(false));
+        let mut guard = FrameGuard::new(client, eof.clone(), frame_error.clone());
         guard.limit = 16;
         let mut buffer = vec![0; 64];
         agent.write_all(b"{\"short\":1}\n0123").await.unwrap();
@@ -3828,6 +4147,196 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(eof.is_cancelled());
+        assert!(frame_error.load(Ordering::Acquire));
+
+        // Single chunk larger than limit that ends in `\n` must also be rejected.
+        let (mut agent2, client2) = tokio::io::duplex(1024);
+        let eof2 = CancellationToken::new();
+        let frame_error2 = Arc::new(AtomicBool::new(false));
+        let mut guard2 = FrameGuard::new(client2, eof2.clone(), frame_error2.clone());
+        guard2.limit = 16;
+        agent2.write_all(b"0123456789abcdef!\n").await.unwrap();
+        let err2 = tokio::io::AsyncReadExt::read(&mut guard2, &mut buffer)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+        assert!(eof2.is_cancelled());
+        assert!(frame_error2.load(Ordering::Acquire));
+
+        // Multi-chunk frame exceeding limit where the second chunk ends in `\n`.
+        let (mut agent3, client3) = tokio::io::duplex(1024);
+        let eof3 = CancellationToken::new();
+        let frame_error3 = Arc::new(AtomicBool::new(false));
+        let mut guard3 = FrameGuard::new(client3, eof3.clone(), frame_error3.clone());
+        guard3.limit = 16;
+        agent3.write_all(b"0123456789abcdef").await.unwrap();
+        let n = tokio::io::AsyncReadExt::read(&mut guard3, &mut buffer)
+            .await
+            .unwrap();
+        assert_eq!(n, 16);
+        agent3.write_all(b"!\n").await.unwrap();
+        let err3 = tokio::io::AsyncReadExt::read(&mut guard3, &mut buffer)
+            .await
+            .unwrap_err();
+        assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+        assert!(frame_error3.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn eof_after_buffered_prompt_response_delivers_final_reply_and_turn_ended() {
+        let (mut wire, session, fixture) = ready().await;
+        let turn = session
+            .prompt(vec![PromptPart::Text("Quick".into())])
+            .await
+            .unwrap();
+        assert_eq!(turn, 1);
+        let prompt = wire.expect("session/prompt").await;
+        wire.send(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"final answer"}}}}))
+            .await;
+        wire.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+        drop(wire);
+
+        tokio::time::timeout(Duration::from_secs(5), session.finished())
+            .await
+            .unwrap();
+        let events = fixture.events();
+        assert!(
+            events.contains(&AcpEvent::MessageChunk {
+                turn: Some(1),
+                content: ContentView::Text {
+                    text: "final answer".into()
+                }
+            }),
+            "buffered chunk before EOF must not be dropped: {events:?}"
+        );
+        assert!(
+            events.contains(&AcpEvent::TurnEnded {
+                turn: 1,
+                stop_reason: StopReason::EndTurn
+            }),
+            "buffered PromptResponse before EOF must complete TurnEnded: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AcpEvent::TurnFailed { .. })),
+            "must not fail a turn that completed before EOF: {events:?}"
+        );
+        assert!(matches!(events.last(), Some(AcpEvent::Exited { error: None })));
+    }
+
+    #[tokio::test]
+    async fn close_with_error_emits_turn_failed_and_exited_with_error() {
+        let (mut wire, session, fixture) = ready().await;
+        let turn = session
+            .prompt(vec![PromptPart::Text("Stream".into())])
+            .await
+            .unwrap();
+        assert_eq!(turn, 1);
+        let _prompt = wire.expect("session/prompt").await;
+        wire.send(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"partial"}}}}))
+            .await;
+        fixture
+            .wait_for(|e| matches!(e, AcpEvent::MessageChunk { .. }))
+            .await;
+        session.close_with_error(RuntimeError::IntegrationDisabled);
+        tokio::time::timeout(Duration::from_secs(5), session.finished())
+            .await
+            .unwrap();
+        let events = fixture.events();
+        assert!(
+            events.contains(&AcpEvent::TurnFailed {
+                turn: 1,
+                error: RuntimeError::IntegrationDisabled
+            }),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AcpEvent::Exited {
+                    error: Some(RuntimeError::IntegrationDisabled)
+                })
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_chunks_and_utf8_boundary_enforce_max_turn_text() {
+        let (mut wire, session, fixture) = ready().await;
+        session
+            .prompt(vec![PromptPart::Text("Big".into())])
+            .await
+            .unwrap();
+        let prompt = wire.expect("session/prompt").await;
+        let big = "a".repeat(MAX_TURN_TEXT - 1);
+        wire.send(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"resource","resource":{"uri":"file:///big.txt","text":big}}}}}))
+            .await;
+        wire.send(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"中"}}}}))
+            .await;
+        wire.send(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"dropped"}}}}))
+            .await;
+        wire.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+        fixture
+            .wait_for(|e| matches!(e, AcpEvent::TurnEnded { turn: 1, .. }))
+            .await;
+        let events = fixture.events();
+        assert!(
+            events.contains(&AcpEvent::TextTruncated { turn: Some(1) }),
+            "TextTruncated must fire at UTF-8 boundary: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AcpEvent::MessageChunk {
+                    content: ContentView::Text { text },
+                    ..
+                } if text.is_empty() || text == "dropped"
+            )),
+            "must not emit empty UTF-8 chunks or post-truncation chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_load_coalesces_many_replay_metadata_updates_without_overflow() {
+        let (_wire, started, fixture) = reopen(json!({"loadSession":true}), async |wire| {
+            let load = wire.expect("session/load").await;
+            let replay = |update: Value| {
+                json!({"jsonrpc":"2.0","method":"session/update",
+                    "params":{"sessionId":"earlier","update":update}})
+            };
+            for i in 0..1200u64 {
+                wire.send(replay(json!({"sessionUpdate":"usage_update","used":i,"size":10000})))
+                    .await;
+            }
+            wire.send(replay(
+                json!({"sessionUpdate":"session_info_update","title":"Final Title"}),
+            ))
+            .await;
+            wire.reply(&load, json!({})).await;
+        })
+        .await;
+        assert_eq!(started.session.reopened(), Some(Reopened::Loaded));
+        let events = fixture.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::TitleChanged { title } if title.as_deref() == Some("Final Title")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AcpEvent::Usage { used: 1199, size: 10000 }
+        )));
     }
 }
 

@@ -289,6 +289,7 @@ pub async fn dispatch(
                 }
                 blade_protocol::ChatIntent::ClearHistory {} => {
                     chat::graceful_close_active_chat_session(state.inner()).await;
+                    crate::commands::acp::end_agent_session_unless(&app_handle, None).await;
                     let fresh_session = crate::chat_manager::fresh_session_id();
                     let cleared_conversation_id = {
                         let mut manager = state.chat_manager.lock().map_err(|_| {
@@ -305,6 +306,9 @@ pub async fn dispatch(
                         })?;
                         let conv_id = conversation.metadata.id.clone();
                         conversation.clear();
+                        if let Some(execution) = conversation.metadata.execution.as_mut() {
+                            execution.external_session_id = None;
+                        }
                         conversation.metadata.session_id = Some(fresh_session.clone());
                         manager.session_id = Some(fresh_session.clone());
                         manager.planning_mode = None;
@@ -1145,12 +1149,17 @@ pub async fn dispatch(
             blade_protocol::HistoryIntent::LoadConversation { session_id } => {
                 println!("[History] LoadConversation: session={}", session_id);
 
+                let is_local = state.is_local_model_active().await;
                 chat::graceful_close_active_chat_session(state.inner()).await;
+                crate::commands::acp::end_agent_session_unless(
+                    &app_handle,
+                    if is_local { Some(&session_id) } else { None },
+                )
+                .await;
                 if let Err(err) = chat::save_active_conversation_delta(&app_handle).await {
                     eprintln!("[History] Failed to save active conversation before load: {}", err);
                 }
 
-                let is_local = state.is_local_model_active().await;
                 let loaded = if is_local {
                     let blocking_app_handle = app_handle.clone();
                     let session_id_for_load = session_id.clone();

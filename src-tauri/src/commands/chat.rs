@@ -165,8 +165,9 @@ pub async fn truncate_conversation(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    // Stop any active turn before mutating conversation history.
+    // Stop any active native turn or ACP agent session before mutating conversation history.
     graceful_close_active_chat_session(state.inner()).await;
+    crate::commands::acp::end_agent_session_unless(&app, None).await;
 
     let fresh_session = {
         let mut conversation = state
@@ -283,7 +284,7 @@ pub async fn load_conversation(
     if let Err(err) = save_active_conversation_delta(&app).await {
         eprintln!("[CHAT] Failed to persist active conversation before switching: {}", err);
     }
-    crate::commands::acp::end_agent_session_unless(&app, Some(&id));
+    crate::commands::acp::end_agent_session_unless(&app, Some(&id)).await;
 
     let app_for_task = app.clone();
     let (metadata, page) = tokio::task::spawn_blocking(move || {
@@ -350,7 +351,7 @@ pub async fn new_conversation(
     app: AppHandle,
 ) -> Result<String, String> {
     graceful_close_active_chat_session(state.inner()).await;
-    crate::commands::acp::end_agent_session_unless(&app, None);
+    crate::commands::acp::end_agent_session_unless(&app, None).await;
 
     let blocking_model_id = model_id.clone();
     let app_for_task = app.clone();

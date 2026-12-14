@@ -22,6 +22,43 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Executes transcript persistence jobs for one live ACP session in strict
+/// FIFO order on Tokio's blocking thread pool so user prompts, rollbacks,
+/// finished turns, and abandoned turns never reorder or block async workers.
+pub struct TranscriptQueue {
+    tx: tokio::sync::mpsc::UnboundedSender<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl TranscriptQueue {
+    pub fn new() -> Arc<Self> {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<Box<dyn FnOnce() + Send + 'static>>();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                let _ = tokio::task::spawn_blocking(job).await;
+            }
+        });
+        Arc::new(Self { tx })
+    }
+
+    pub fn enqueue(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Box::new(job));
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(Box::new(move || {
+                let _ = reply_tx.send(job());
+            }))
+            .map_err(|_| RuntimeError::ConnectionNotReady)?;
+        reply_rx.await.map_err(|_| RuntimeError::ConnectionNotReady)
+    }
+}
+
 pub struct LiveAgent {
     pub id: Uuid,
     pub conversation_id: String,
@@ -30,6 +67,8 @@ pub struct LiveAgent {
     pub session: AcpSession,
     pub session_id: Mutex<Option<String>>,
     pub recorder: Arc<Mutex<TurnRecorder>>,
+    pub transcript_queue: Arc<TranscriptQueue>,
+    pub prompt_lock: tokio::sync::Mutex<()>,
     /// The MCP servers the agent was given, and those it was not.
     pub forwarding: ForwardingView,
     /// How the program was started, to run it for a terminal sign-in and
@@ -77,6 +116,7 @@ impl LiveAgent {
         session: AcpSession,
         session_id: Option<String>,
         recorder: Arc<Mutex<TurnRecorder>>,
+        transcript_queue: Arc<TranscriptQueue>,
         forwarding: ForwardingView,
         launch: Option<AgentLaunch>,
     ) -> Arc<Self> {
@@ -88,6 +128,8 @@ impl LiveAgent {
             session,
             session_id: Mutex::new(session_id),
             recorder,
+            transcript_queue,
+            prompt_lock: tokio::sync::Mutex::new(()),
             forwarding,
             launch,
             signing_in: AtomicBool::new(false),
@@ -124,12 +166,18 @@ impl LiveAgent {
         self.closed.cancel();
         self.session.close();
     }
+
+    pub fn close_with_error(&self, error: RuntimeError) {
+        self.closed.cancel();
+        self.session.close_with_error(error);
+    }
 }
 
 #[derive(Default)]
 pub struct AgentSessions {
     live: Mutex<Option<Arc<LiveAgent>>>,
     supervisors: Mutex<HashMap<Uuid, (Arc<LiveAgent>, tokio::task::AbortHandle)>>,
+    connect_lock: tokio::sync::Mutex<()>,
 }
 
 struct SupervisorGuard {
@@ -145,8 +193,15 @@ impl Drop for SupervisorGuard {
 }
 
 impl AgentSessions {
+    /// Serializes overlapping ACP `connect()` attempts so two concurrent
+    /// launches cannot race past session teardown and overwrite each other.
+    pub async fn lock_connect(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.connect_lock.lock().await
+    }
+
     /// Makes `live` the current session and supervises its program until the
-    /// session ends, the workspace changes or it is closed.
+    /// session ends, the workspace changes or it is closed. Any previously
+    /// installed live session is automatically closed so it can never leak.
     pub fn install(
         self: &Arc<Self>,
         live: Arc<LiveAgent>,
@@ -158,6 +213,9 @@ impl AgentSessions {
             .lock()
             .ok()
             .and_then(|mut slot| slot.replace(live.clone()));
+        if let Some(prev) = &previous {
+            prev.close();
+        }
         let sessions = self.clone();
         let tracked_live = live.clone();
         let tracked_id = live.id;
@@ -168,7 +226,9 @@ impl AgentSessions {
             };
             tokio::select! {
                 _ = live.session.finished() => {}
-                _ = workspace_cancel.cancelled() => live.close(),
+                _ = workspace_cancel.cancelled() => {
+                    live.close_with_error(RuntimeError::WorkspaceChanged);
+                }
                 _ = live.closed.cancelled() => {}
             }
             // Let the actor answer pending requests and notify the agent.
@@ -312,6 +372,7 @@ mod tests {
             session,
             Some("s1".into()),
             Arc::default(),
+            TranscriptQueue::new(),
             ForwardingView::default(),
             None,
         )
@@ -359,5 +420,35 @@ mod tests {
         stopped(stdout).await;
         cleared(&sessions).await;
         assert!(second.session.is_finished());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_live_session_closes_and_shuts_down_the_previous_process() {
+        let sessions = Arc::new(AgentSessions::default());
+        let (_wire1, session1, _events1) = ready().await;
+        let (process1, stdout1) = program().await;
+        let first = live("c1", session1);
+        sessions.install(first.clone(), process1, CancellationToken::new());
+
+        let (_wire2, session2, _events2) = ready().await;
+        let (process2, stdout2) = program().await;
+        let second = live("c2", session2);
+        let replaced = sessions.install(second.clone(), process2, CancellationToken::new());
+        assert_eq!(replaced.as_ref().map(|a| a.id), Some(first.id));
+        // The replaced session must be closed and its process stopped automatically,
+        // even if the caller discards the return value.
+        stopped(stdout1).await;
+        assert!(first.session.is_finished());
+        assert_eq!(sessions.current().map(|a| a.id), Some(second.id));
+
+        sessions.close_all();
+        stopped(stdout2).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sessions.is_quiet() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all supervisors should finish after close_all");
     }
 }

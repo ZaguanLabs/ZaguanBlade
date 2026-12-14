@@ -8195,6 +8195,7 @@ dependencies = [
  "ignore",
  "image",
  "keyring",
+ "libc",
  "marked-yaml",
  "mimalloc",
  "notify",

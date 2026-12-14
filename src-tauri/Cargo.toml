@@ -94,6 +94,9 @@ base64 = "0.23.1"
 xcap = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = []
 devtools = ["tauri/devtools"]
