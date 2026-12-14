@@ -837,10 +837,6 @@ pub async fn handle_send_message<R: Runtime>(
                     let mut workflow = state.workflow.lock().unwrap();
                     workflow.clear_history();
                 }
-                {
-                    let mut cache = state.approved_command_roots.lock().unwrap();
-                    cache.clear();
-                }
                 last_session_id = session_id.clone();
             }
 
@@ -1986,12 +1982,6 @@ async fn resume_after_tool_batch(
             // Discovery lost every model. Let the event loop finish the turn normally.
             mgr.request_stop();
         }
-    }
-
-    // Clear approved command roots so each command batch requires fresh approval
-    {
-        let mut cache = state.approved_command_roots.lock().unwrap();
-        cache.clear();
     }
 
     Ok(true)

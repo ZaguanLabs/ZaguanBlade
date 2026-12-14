@@ -179,40 +179,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn command_cwd_accepts_discovered_linked_skill_directory() {
+    fn command_cwd_rejects_external_workspace_symlink_skill_and_accepts_local_skill() {
         use std::fs;
         use std::os::unix::fs::symlink;
 
         let workspace = tempdir().unwrap();
         let external = tempdir().unwrap();
-        let skill_dir = external.path().join("sample");
-        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        let external_skill_dir = external.path().join("sample");
+        fs::create_dir_all(external_skill_dir.join("scripts")).unwrap();
         fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: sample\ndescription: Test workflow\n---\nUse it.",
+            external_skill_dir.join("SKILL.md"),
+            "---\nname: sample\ndescription: External linked skill\n---\nUse it.",
         )
         .unwrap();
         let skills_root = workspace.path().join(".agents/skills");
         fs::create_dir_all(&skills_root).unwrap();
-        symlink(&skill_dir, skills_root.join("sample")).unwrap();
+        symlink(&external_skill_dir, skills_root.join("sample")).unwrap();
 
-        let (_, resolved) = resolve_authorized_command_directory(
-            workspace.path(),
-            skill_dir.join("scripts").to_str(),
+        // T5-01 security contract: a repository-controlled symlink in
+        // `.agents/skills/` must NOT authorize command cwd outside the workspace.
+        assert!(
+            resolve_authorized_command_directory(
+                workspace.path(),
+                external_skill_dir.join("scripts").to_str(),
+            )
+            .is_err()
+        );
+
+        // An in-workspace skill directory remains authorized normally.
+        let local_skill_scripts = skills_root.join("local-skill/scripts");
+        fs::create_dir_all(&local_skill_scripts).unwrap();
+        fs::write(
+            skills_root.join("local-skill/SKILL.md"),
+            "---\nname: local-skill\ndescription: Local workspace skill\n---\nUse it.",
         )
         .unwrap();
-        assert_eq!(resolved, fs::canonicalize(skill_dir.join("scripts")).unwrap());
+        let (_, resolved) = resolve_authorized_command_directory(
+            workspace.path(),
+            local_skill_scripts.to_str(),
+        )
+        .unwrap();
+        assert_eq!(resolved, fs::canonicalize(&local_skill_scripts).unwrap());
     }
 
     #[cfg(unix)]
     #[test]
     fn skill_script_command_remains_pending_for_normal_approval() {
         use std::fs;
-        use std::os::unix::fs::symlink;
 
         let workspace = tempdir().unwrap();
-        let external = tempdir().unwrap();
-        let skill_dir = external.path().join("sample");
+        let skill_dir = workspace.path().join(".agents/skills/sample");
         let scripts_dir = skill_dir.join("scripts");
         fs::create_dir_all(&scripts_dir).unwrap();
         fs::write(
@@ -221,9 +237,6 @@ mod tests {
         )
         .unwrap();
         fs::write(scripts_dir.join("check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-        let skills_root = workspace.path().join(".agents/skills");
-        fs::create_dir_all(&skills_root).unwrap();
-        symlink(&skill_dir, skills_root.join("sample")).unwrap();
 
         let context = ToolExecutionContext::<tauri::Wry>::new(
             Some(workspace.path().to_string_lossy().to_string()),
@@ -322,6 +335,167 @@ mod tests {
         assert!(read_after.file_results[0].1.content.contains("after"));
         assert!(!read_after.file_results[0].1.content.contains("before\n"));
     }
+
+    #[test]
+    fn mixed_read_then_edit_and_delete_preserve_tool_order() {
+        let workspace = tempdir().expect("tempdir");
+        let file_a = workspace.path().join("a.rs");
+        let file_b = workspace.path().join("b.rs");
+        std::fs::write(&file_a, "const BEFORE: i32 = 1;\n").expect("seed a.rs");
+        std::fs::write(&file_b, "const DELETE_ME: i32 = 2;\n").expect("seed b.rs");
+
+        let context = ToolExecutionContext::<tauri::Wry>::new(
+            Some(workspace.path().to_string_lossy().to_string()),
+            None,
+            Vec::new(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let mut workflow = crate::ai_workflow::AiWorkflow::new();
+        let batch = workflow
+            .handle_tool_calls(
+                workspace.path(),
+                vec![
+                    tool_call("read-a", "read_file", r#"{"path":"a.rs"}"#),
+                    tool_call(
+                        "edit-a",
+                        "edit_file",
+                        r#"{"path":"a.rs","old_text":"BEFORE","new_text":"AFTER"}"#,
+                    ),
+                    tool_call("read-b", "read_file", r#"{"path":"b.rs"}"#),
+                    tool_call("delete-b", "delete_file", r#"{"path":"b.rs"}"#),
+                ],
+                Some("read then mutate".to_string()),
+                &context,
+            )
+            .expect("batch");
+
+        let read_a = batch
+            .file_results
+            .iter()
+            .find(|(c, _)| c.id == "read-a")
+            .expect("read-a result");
+        assert!(read_a.1.success);
+        assert!(
+            read_a.1.content.contains("BEFORE") && !read_a.1.content.contains("AFTER"),
+            "read-a must observe pre-edit content, got: {}",
+            read_a.1.content
+        );
+
+        let edit_a = batch
+            .file_results
+            .iter()
+            .find(|(c, _)| c.id == "edit-a")
+            .expect("edit-a result");
+        assert!(edit_a.1.success);
+        assert_eq!(
+            std::fs::read_to_string(&file_a).expect("read a.rs"),
+            "const AFTER: i32 = 1;\n"
+        );
+
+        let read_b = batch
+            .file_results
+            .iter()
+            .find(|(c, _)| c.id == "read-b")
+            .expect("read-b result");
+        assert!(
+            read_b.1.success && read_b.1.content.contains("DELETE_ME"),
+            "read-b must observe pre-delete content, got: {:?} {:?}",
+            read_b.1.content,
+            read_b.1.error
+        );
+        assert!(!file_b.exists(), "b.rs must be deleted after read-b");
+    }
+
+    #[test]
+    fn delete_file_honors_recursive_flag_for_directories() {
+        let workspace = tempdir().expect("tempdir");
+        let dir_path = workspace.path().join("nested_dir");
+        std::fs::create_dir_all(&dir_path).expect("create dir");
+        std::fs::write(dir_path.join("child.txt"), "hi").expect("seed child");
+
+        let context = ToolExecutionContext::<tauri::Wry>::new(
+            Some(workspace.path().to_string_lossy().to_string()),
+            None,
+            Vec::new(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let mut workflow = crate::ai_workflow::AiWorkflow::new();
+        let non_recursive = workflow
+            .handle_tool_calls(
+                workspace.path(),
+                vec![tool_call("del-1", "delete_file", r#"{"path":"nested_dir"}"#)],
+                None,
+                &context,
+            )
+            .expect("batch");
+        assert!(!non_recursive.file_results[0].1.success);
+        assert!(dir_path.exists());
+
+        let recursive = workflow
+            .handle_tool_calls(
+                workspace.path(),
+                vec![tool_call(
+                    "del-2",
+                    "delete_file",
+                    r#"{"path":"nested_dir","recursive":true}"#,
+                )],
+                None,
+                &context,
+            )
+            .expect("batch");
+        assert!(recursive.file_results[0].1.success);
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn apply_patch_routes_semantic_patch_payload_instead_of_missing_path_error() {
+        let workspace = tempdir().expect("tempdir");
+        let context = ToolExecutionContext::<tauri::Wry>::new(
+            Some(workspace.path().to_string_lossy().to_string()),
+            None,
+            Vec::new(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut workflow = crate::ai_workflow::AiWorkflow::new();
+        let batch = workflow
+            .handle_tool_calls(
+                workspace.path(),
+                vec![tool_call(
+                    "sem-1",
+                    "apply_patch",
+                    r#"{"semantic_patch":{"id":"p1","description":"d","file_path":"a.ts","operation":"replace","target":{"type":"file"},"content":"x","confidence":1.0}}"#,
+                )],
+                None,
+                &context,
+            )
+            .expect("batch");
+        let err = batch.file_results[0]
+            .1
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            !err.contains("missing required arg: path"),
+            "semantic_patch must be routed to apply_edit_tool, got error: {err}"
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +544,7 @@ pub enum ChangeType {
     },
     DeleteFile {
         old_content: Option<String>,
+        recursive: bool,
     },
 }
 
@@ -401,6 +576,27 @@ pub struct PendingToolBatch {
     pub loop_detected: bool,
 }
 
+struct PendingParallelTool<R: tauri::Runtime> {
+    call: ToolCall,
+    context: crate::tool_execution::ToolExecutionContext<R>,
+}
+
+fn has_semantic_patch_payload(raw_args: &str) -> bool {
+    let sanitized = if raw_args.starts_with("{}") && raw_args.len() > 2 {
+        &raw_args[2..]
+    } else {
+        raw_args
+    };
+    serde_json::from_str::<Value>(sanitized)
+        .ok()
+        .and_then(|v| {
+            v.as_object()
+                .and_then(|obj| obj.get("semantic_patch"))
+                .map(|val| !val.is_null())
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct AiWorkflow {
     pending: Option<PendingToolBatch>,
@@ -418,6 +614,73 @@ impl AiWorkflow {
             recent_file_tool_cache: VecDeque::new(),
             last_assistant_content_fingerprint: None,
             stagnant_tool_turns: 0,
+        }
+    }
+
+    fn flush_pending_parallel_tasks<R: tauri::Runtime>(
+        &mut self,
+        pending_parallel_tasks: &mut Vec<PendingParallelTool<R>>,
+        file_results: &mut Vec<(ToolCall, tools::ToolResult)>,
+    ) {
+        if pending_parallel_tasks.is_empty() {
+            return;
+        }
+        let tasks = std::mem::take(pending_parallel_tasks);
+        let mut handles = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            handles.push(std::thread::spawn(move || {
+                let started_at = Instant::now();
+                let call = task.call;
+                eprintln!(
+                    "[AI TOOL LATENCY] start parallel tool={} call_id={}",
+                    call.function.name, call.id
+                );
+                let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::tool_execution::execute_tool_with_default_timeout(
+                        &task.context,
+                        &call.function.name,
+                        &call.function.arguments,
+                    )
+                })) {
+                    Ok(res) => res,
+                    Err(_) => tools::ToolResult::err(format!(
+                        "tool '{}' execution panicked before returning a result",
+                        call.function.name
+                    )),
+                };
+                eprintln!(
+                    "[AI TOOL LATENCY] finish parallel tool={} call_id={} duration_ms={} success={}",
+                    call.function.name,
+                    call.id,
+                    started_at.elapsed().as_millis(),
+                    res.success
+                );
+                (call, res)
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok((call, res)) => {
+                    file_results.push((call.clone(), res.clone()));
+                    if res.success
+                        && matches!(call.function.name.as_str(), "read_file" | "read_file_range")
+                    {
+                        self.recent_file_tool_cache.push_back((
+                            (
+                                call.function.name.clone(),
+                                normalize_json_string(&call.function.arguments),
+                            ),
+                            res,
+                        ));
+                        if self.recent_file_tool_cache.len() > 10 {
+                            self.recent_file_tool_cache.pop_front();
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Thread panicked outside catch_unwind; keep going safely.
+                }
+            }
         }
     }
 
@@ -532,10 +795,6 @@ impl AiWorkflow {
         let mut loop_detected = false;
         let mut seen_in_batch: HashMap<(String, String), usize> = HashMap::new();
 
-        struct PendingParallelTool<R: tauri::Runtime> {
-            call: ToolCall,
-            context: crate::tool_execution::ToolExecutionContext<R>,
-        }
         let mut pending_parallel_tasks: Vec<PendingParallelTool<R>> = Vec::new();
 
         for call in &calls {
@@ -650,61 +909,34 @@ impl AiWorkflow {
                     | "create_file"
                     | "write_to_file"
             ) {
+                // Flush queued read-only tasks BEFORE mutating disk so reads ordered
+                // prior to edits observe pre-mutation file state.
+                self.flush_pending_parallel_tasks(&mut pending_parallel_tasks, &mut file_results);
+
+                if has_semantic_patch_payload(&call.function.arguments) {
+                    let res = crate::tool_execution::execute_tool_with_default_timeout(
+                        context,
+                        "apply_edit",
+                        &call.function.arguments,
+                    );
+                    if res.success {
+                        self.clear_recent_file_tool_cache();
+                    }
+                    file_results.push((call.clone(), res));
+                    continue;
+                }
+
                 match parse_change_args(
                     &call.function.arguments,
                     workspace_root,
                     &call.function.name,
                 ) {
                     Ok(change) => {
-                        // NEW LOGIC: Apply the change IMMEDIATELY to disk
-                        // This makes it act like an "Undo/Redo" buffer - change is live, can be undone.
-
                         let full_path = change.resolved_path.clone();
 
-                        // Read original content before any changes (for diff generation)
-                        let original_content = fs::read_to_string(&full_path).unwrap_or_default();
-
-                        // History Snapshot - capture the snapshot ID for uncommitted tracking
-                        let mut snapshot_id: Option<String> = None;
-                        if let Some(app) = &context.app_handle {
-                            use tauri::Manager;
-                            let state = app.state::<crate::app_state::AppState>();
-                            let history_service = state.history_service().ok();
-                            if let Some(history_service) = history_service.as_ref() {
-                                let snapshot = if full_path.exists() {
-                                    history_service
-                                        .create_snapshot(&full_path, Some(call.id.clone()))
-                                } else {
-                                    history_service.create_missing_file_snapshot(
-                                        &full_path,
-                                        Some(call.id.clone()),
-                                    )
-                                };
-                                match snapshot {
-                                    Ok(entry) => {
-                                        println!("[HISTORY] Snapshot created for {}", change.path);
-                                        snapshot_id = Some(entry.id.clone());
-                                        let _ = app.emit(
-                                            crate::events::event_names::HISTORY_ENTRY_ADDED,
-                                            crate::events::HistoryEntryAddedPayload { entry },
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[HISTORY] Failed to create snapshot for {}: {}",
-                                            change.path, e
-                                        );
-                                    }
-                                }
-                            } else {
-                                eprintln!(
-                                    "[HISTORY] Failed to initialize history service for {}",
-                                    change.path
-                                );
-                            }
-                        }
-
-                        let apply_result = (|| -> Result<(), String> {
+                        // Validate and compute target file content BEFORE creating any
+                        // history snapshot so failing patches never pollute history.
+                        let prepared = (|| -> Result<(String, String), String> {
                             match &change.change_type {
                                 ChangeType::Patch {
                                     old_content,
@@ -722,13 +954,12 @@ impl AiWorkflow {
                                             *start_line,
                                             *end_line,
                                         )?;
-                                    fs::write(&full_path, new_file_content)
-                                        .map_err(|e| format!("Failed to write file: {}", e))?;
-                                    Ok(())
+                                    Ok((current_content, new_file_content))
                                 }
                                 ChangeType::MultiPatch { patches } => {
-                                    let mut content = fs::read_to_string(&full_path)
+                                    let original_content = fs::read_to_string(&full_path)
                                         .map_err(|e| format!("Failed to read file: {}", e))?;
+                                    let mut content = original_content.clone();
                                     for (idx, patch) in patches.iter().enumerate() {
                                         content = tools::apply_patch_to_string_with_line_hint(
                                             &content,
@@ -745,112 +976,49 @@ impl AiWorkflow {
                                             )
                                         })?;
                                     }
-                                    fs::write(&full_path, content)
-                                        .map_err(|e| format!("Failed to write file: {}", e))?;
-                                    Ok(())
+                                    Ok((original_content, content))
                                 }
                                 ChangeType::NewFile { content } => {
+                                    let original_content =
+                                        fs::read_to_string(&full_path).unwrap_or_default();
                                     if let Some(parent) = full_path.parent() {
-                                        let _ = fs::create_dir_all(parent);
+                                        fs::create_dir_all(parent).map_err(|e| {
+                                            format!("Failed to create parent directory: {}", e)
+                                        })?;
                                     }
-                                    fs::write(&full_path, content)
-                                        .map_err(|e| format!("Failed to create file: {}", e))?;
-                                    Ok(())
+                                    Ok((original_content, content.clone()))
                                 }
-                                ChangeType::DeleteFile { .. } => {
-                                    // Can't "apply" delete safely in a way that is easily undoable without manual backup?
-                                    // Or we just do it. But logic for undo needs content.
-                                    // For now, let's DELAY delete or apply it?
-                                    // User said "AI-applied changes are immediately written".
-                                    // So we delete it.
-                                    fs::remove_file(&full_path)
-                                        .map_err(|e| format!("Failed to delete file: {}", e))?;
-                                    Ok(())
-                                }
+                                ChangeType::DeleteFile { .. } => Err(
+                                    "Unexpected DeleteFile change in write/edit handler"
+                                        .to_string(),
+                                ),
                             }
                         })();
 
-                        match apply_result {
-                            Ok(_) => {
-                                self.clear_recent_file_tool_cache();
-                                if let Some(app) = &context.app_handle {
-                                    use tauri::Manager;
-                                    let state = app.state::<crate::app_state::AppState>();
+                        let apply_result = prepared.and_then(|(original_content, new_content)| {
+                            let tracking = tools::prepare_tool_write_tracking(
+                                context.app_handle.as_ref(),
+                                &call.id,
+                                &full_path,
+                                &original_content,
+                            );
+                            fs::write(&full_path, new_content)
+                                .map_err(|e| format!("Failed to write file: {}", e))?;
+                            Ok(tracking)
+                        });
 
+                        match apply_result {
+                            Ok(tracking) => {
+                                self.clear_recent_file_tool_cache();
+                                tools::track_tool_write(
+                                    context.app_handle.as_ref(),
+                                    &full_path,
+                                    tracking,
+                                );
+                                if let Some(app) = &context.app_handle {
                                     crate::file_state_sync::sync_from_disk_after_write(
                                         app, &full_path,
                                     );
-
-                                    // Track as uncommitted change if we have a snapshot
-                                    if let Some(snap_id) = &snapshot_id {
-                                        let existing =
-                                            state.uncommitted_changes.get_by_path(&full_path);
-
-                                        // Preserve the earliest snapshot baseline for a file so
-                                        // repeated edits to the same file are represented as one
-                                        // cumulative diff (instead of only the most recent edit).
-                                        let (change_id, base_snapshot_id, base_content) =
-                                            if let Some(existing_change) = existing {
-                                                let baseline = state
-                                                    .history_service()
-                                                    .ok()
-                                                    .and_then(|history_service| {
-                                                        history_service
-                                                            .get_snapshot_content(
-                                                                &existing_change.snapshot_id,
-                                                            )
-                                                            .ok()
-                                                    })
-                                                    .unwrap_or_else(|| original_content.clone());
-                                                (
-                                                    existing_change.id,
-                                                    existing_change.snapshot_id,
-                                                    baseline,
-                                                )
-                                            } else {
-                                                (
-                                                    call.id.clone(),
-                                                    snap_id.clone(),
-                                                    original_content.clone(),
-                                                )
-                                            };
-
-                                        // Read new content for diff
-                                        let new_content =
-                                            fs::read_to_string(&full_path).unwrap_or_default();
-                                        let diff =
-                                            crate::uncommitted_changes::generate_unified_diff(
-                                                &base_content,
-                                                &new_content,
-                                            );
-                                        let (added, removed) =
-                                            crate::uncommitted_changes::count_diff_stats(&diff);
-
-                                        let uncommitted =
-                                            crate::uncommitted_changes::UncommittedChange {
-                                                id: change_id,
-                                                file_path: full_path.clone(),
-                                                snapshot_id: base_snapshot_id,
-                                                unified_diff: diff,
-                                                added_lines: added,
-                                                removed_lines: removed,
-                                                timestamp: std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_millis()
-                                                    as u64,
-                                                file_modified_ms:
-                                                    crate::uncommitted_changes::file_modified_ms(
-                                                        &full_path,
-                                                    ),
-                                            };
-                                        state.uncommitted_changes.track(uncommitted);
-                                        println!(
-                                            "[UNCOMMITTED] Tracking cumulative change for {}",
-                                            change.path
-                                        );
-                                    }
-
                                     let abs_path_str = full_path.to_string_lossy().to_string();
                                     crate::blade_event_scheduler::queue_refresh_explorer(app);
                                     // Emit open-file to open the file in editor
@@ -882,76 +1050,122 @@ impl AiWorkflow {
                                 ));
                             }
                         }
-
-                        // change.call = call.clone();
-                        // changes.push(change);
                     }
                     Err(e) => file_results.push((call.clone(), tools::ToolResult::err(e))),
                 }
             } else if call.function.name == "delete_file" {
+                // Flush queued read-only tasks BEFORE deleting files/directories so
+                // reads ordered prior to delete observe the original file.
+                self.flush_pending_parallel_tasks(&mut pending_parallel_tasks, &mut file_results);
+
                 match parse_change_args(
                     &call.function.arguments,
                     workspace_root,
                     &call.function.name,
                 ) {
-                    Ok(mut change) => {
-                        // Same immediate apply logic for delete_file
+                    Ok(change) => {
                         let full_path = change.resolved_path.clone();
+                        let recursive = match &change.change_type {
+                            ChangeType::DeleteFile { recursive, .. } => *recursive,
+                            _ => false,
+                        };
 
-                        // History Snapshot
-                        if let Some(app) = &context.app_handle {
-                            use tauri::Manager;
-                            let state = app.state::<crate::app_state::AppState>();
-                            let history_service = state.history_service().ok();
-                            if full_path.exists() {
-                                match history_service.as_ref().map(|service| {
-                                    service.create_snapshot(&full_path, Some(call.id.clone()))
-                                }) {
-                                    Some(Ok(entry)) => {
-                                        println!("[HISTORY] Snapshot created for {}", change.path);
+                        let metadata = match fs::symlink_metadata(&full_path) {
+                            Ok(meta) => meta,
+                            Err(e) => {
+                                file_results.push((
+                                    call.clone(),
+                                    tools::ToolResult::err(format!(
+                                        "Failed to delete file: {}",
+                                        e
+                                    )),
+                                ));
+                                continue;
+                            }
+                        };
+
+                        if metadata.file_type().is_dir() {
+                            if !recursive {
+                                file_results.push((
+                                    call.clone(),
+                                    tools::ToolResult::err(
+                                        "recursive flag required to delete directories",
+                                    ),
+                                ));
+                                continue;
+                            }
+                            match fs::remove_dir_all(&full_path) {
+                                Ok(_) => {
+                                    self.clear_recent_file_tool_cache();
+                                    if let Some(app) = &context.app_handle {
+                                        use tauri::Manager;
+                                        let state = app.state::<crate::app_state::AppState>();
+                                        if let Ok(language_service) = state.language_service() {
+                                            let _ = language_service
+                                                .remove_directory(&full_path.to_string_lossy());
+                                        }
+                                        crate::file_state_sync::sync_after_delete(app, &full_path);
+                                        crate::blade_event_scheduler::queue_refresh_explorer(app);
+                                        let abs_path_str = full_path.to_string_lossy().to_string();
                                         let _ = app.emit(
-                                            crate::events::event_names::HISTORY_ENTRY_ADDED,
-                                            crate::events::HistoryEntryAddedPayload { entry },
+                                            crate::events::event_names::CHANGE_APPLIED,
+                                            crate::events::ChangeAppliedPayload {
+                                                change_id: call.id.clone(),
+                                                file_path: abs_path_str.clone(),
+                                                file_paths: vec![abs_path_str],
+                                            },
                                         );
                                     }
-                                    Some(Err(e)) => {
-                                        eprintln!(
-                                            "[HISTORY] Failed to create snapshot for {}: {}",
-                                            change.path, e
-                                        );
-                                    }
-                                    None => {
-                                        eprintln!(
-                                            "[HISTORY] Failed to initialize history service for {}",
+                                    file_results.push((
+                                        call.clone(),
+                                        tools::ToolResult::ok(format!(
+                                            "Directory deleted: {}",
                                             change.path
-                                        );
-                                    }
+                                        )),
+                                    ));
+                                }
+                                Err(e) => {
+                                    file_results.push((
+                                        call.clone(),
+                                        tools::ToolResult::err(format!(
+                                            "Failed to delete directory: {}",
+                                            e
+                                        )),
+                                    ));
                                 }
                             }
+                            continue;
                         }
 
-                        // Capture content for undo
-                        if let ChangeType::DeleteFile {
-                            ref mut old_content,
-                        } = change.change_type
-                        {
-                            if let Ok(content) = fs::read_to_string(&full_path) {
-                                *old_content = Some(content);
-                            }
-                        }
+                        // Capture original content and create snapshot/tracking BEFORE removing
+                        // so AI file deletions are tracked and revertible in Uncommitted Changes.
+                        let original_content =
+                            fs::read_to_string(&full_path).unwrap_or_default();
+                        let tracking = tools::prepare_tool_write_tracking(
+                            context.app_handle.as_ref(),
+                            &call.id,
+                            &full_path,
+                            &original_content,
+                        );
 
                         match fs::remove_file(&full_path) {
                             Ok(_) => {
                                 self.clear_recent_file_tool_cache();
+                                tools::track_tool_write(
+                                    context.app_handle.as_ref(),
+                                    &full_path,
+                                    tracking,
+                                );
                                 if let Some(app) = &context.app_handle {
                                     crate::file_state_sync::sync_after_delete(app, &full_path);
                                     crate::blade_event_scheduler::queue_refresh_explorer(app);
+                                    let abs_path_str = full_path.to_string_lossy().to_string();
                                     let _ = app.emit(
                                         crate::events::event_names::CHANGE_APPLIED,
                                         crate::events::ChangeAppliedPayload {
                                             change_id: call.id.clone(),
-                                            file_path: change.path.clone(),
-                                            file_paths: vec![change.path.clone()],
+                                            file_path: abs_path_str.clone(),
+                                            file_paths: vec![abs_path_str],
                                         },
                                     );
                                 }
@@ -971,9 +1185,6 @@ impl AiWorkflow {
                                 ));
                             }
                         }
-
-                        // change.call = call.clone();
-                        // changes.push(change);
                     }
                     Err(e) => file_results.push((call.clone(), tools::ToolResult::err(e))),
                 }
@@ -1082,6 +1293,9 @@ impl AiWorkflow {
                     context: ctx,
                 });
             } else {
+                // Preserve tool-call ordering before executing any non-parallel tool.
+                self.flush_pending_parallel_tasks(&mut pending_parallel_tasks, &mut file_results);
+
                 let started_at = Instant::now();
                 eprintln!(
                     "[AI TOOL LATENCY] start serial tool={} call_id={}",
@@ -1113,70 +1327,8 @@ impl AiWorkflow {
             }
         }
 
-        // Execute read-only tasks in parallel threads.
-        if !pending_parallel_tasks.is_empty() {
-            let mut handles = Vec::new();
-            for task in pending_parallel_tasks {
-                handles.push(std::thread::spawn(move || {
-                    let started_at = Instant::now();
-                    let call = task.call;
-                    eprintln!(
-                        "[AI TOOL LATENCY] start parallel tool={} call_id={}",
-                        call.function.name, call.id
-                    );
-                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::tool_execution::execute_tool_with_default_timeout(
-                            &task.context,
-                            &call.function.name,
-                            &call.function.arguments,
-                        )
-                    })) {
-                        Ok(res) => res,
-                        Err(_) => tools::ToolResult::err(format!(
-                            "tool '{}' execution panicked before returning a result",
-                            call.function.name
-                        )),
-                    };
-                    eprintln!(
-                        "[AI TOOL LATENCY] finish parallel tool={} call_id={} duration_ms={} success={}",
-                        call.function.name,
-                        call.id,
-                        started_at.elapsed().as_millis(),
-                        res.success
-                    );
-                    (call, res)
-                }));
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok((call, res)) => {
-                        file_results.push((call.clone(), res.clone()));
-                        if res.success
-                            && matches!(
-                                call.function.name.as_str(),
-                                "read_file" | "read_file_range"
-                            )
-                        {
-                            self.recent_file_tool_cache.push_back((
-                                (
-                                    call.function.name.clone(),
-                                    normalize_json_string(&call.function.arguments),
-                                ),
-                                res.clone(),
-                            ));
-                            if self.recent_file_tool_cache.len() > 10 {
-                                self.recent_file_tool_cache.pop_front();
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = e;
-                        // Thread panicked - this shouldn't happen but handle it gracefully
-                        // The tool call will be missing from results, which will cause an error downstream
-                    }
-                }
-            }
-        }
+        // Execute any trailing read-only tasks in parallel threads.
+        self.flush_pending_parallel_tasks(&mut pending_parallel_tasks, &mut file_results);
 
         if !file_results.is_empty()
             || !commands.is_empty()

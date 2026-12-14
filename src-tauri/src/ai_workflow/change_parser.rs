@@ -46,7 +46,13 @@ pub fn parse_change_args(
 
     // Determine change type based on tool name and file existence
     let change_type = match tool_name {
-        "delete_file" => ChangeType::DeleteFile { old_content: None },
+        "delete_file" => ChangeType::DeleteFile {
+            old_content: None,
+            recursive: obj
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        },
         "write_file" | "write_file_validated" | "create_file" | "write_to_file" => {
             // Always a new file for these tools
             let content = obj
@@ -134,11 +140,11 @@ pub fn parse_change_args(
                 .or_else(|| obj.get("from"))
                 .or_else(|| obj.get("old_text"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    // Try to read existing file content
-                    fs::read_to_string(&resolved_path).unwrap_or_default()
-                });
+                .ok_or_else(|| {
+                    "missing required arg: old_text (or old_content/old/from) or patches array"
+                        .to_string()
+                })?
+                .to_string();
 
             let new_content = obj
                 .get("new_content")
@@ -447,5 +453,29 @@ mod tests {
                 .expect("canonical ws")
                 .join("link_internal")
         );
+    }
+
+    #[test]
+    fn parse_change_args_rejects_missing_old_text_instead_of_wiping_file() {
+        let workspace = tempdir().expect("tempdir");
+        let file_path = workspace.path().join("main.rs");
+        std::fs::write(&file_path, "fn important() { /* keep me */ }\n").expect("seed file");
+
+        let raw_args = json!({
+            "path": "main.rs",
+            "new_text": "fn stub() {}"
+        })
+        .to_string();
+
+        for tool in ["edit_file", "apply_patch", "apply_edit", "replace_file_content"] {
+            let err = match parse_change_args(&raw_args, workspace.path(), tool) {
+                Ok(_) => panic!("{tool} must reject missing old_text instead of replacing whole file"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("old_text"),
+                "expected missing old_text error for {tool}, got: {err}"
+            );
+        }
     }
 }

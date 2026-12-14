@@ -240,6 +240,8 @@ const PROJECT_INDEX_CHUNK_MAX_CHARS: usize = 8000;
 const READ_MANY_FILES_DEFAULT_MAX_FILES: usize = 100;
 const READ_MANY_FILES_MAX_FILES_CAP: usize = 500;
 const READ_MANY_FILES_MAX_BYTES_PER_FILE_CAP: usize = 512 * 1024;
+const MAX_TOOL_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 const GREP_TIMEOUT_DEFAULT_MS: u64 = 8_000;
 const GREP_TIMEOUT_MIN_MS: u64 = 500;
@@ -573,8 +575,9 @@ mod tests {
         apply_multi_patch_to_string, apply_patch_to_string, apply_patch_to_string_with_line_hint,
         apply_semantic_patch_with_service, apply_semantic_patch_writes_with_service,
         build_incoming_impact_path, build_symbol_query_context, classify_reference_signal,
-        compact_outline_nodes_for_parent, empty_result_trust_from_parts, execute_tool,
-        execute_tool_with_editor, fast_context_tool, format_investigation_markdown, grep_search,
+        collect_semantic_patch_writes, compact_outline_nodes_for_parent, copy_file,
+        empty_result_trust_from_parts, execute_tool, execute_tool_with_editor, fast_context_tool,
+        find_files_glob, format_investigation_markdown, get_workspace_structure, grep_search,
         impact_confidence, impact_risk_level, investigation_confidence, is_batch_read_only_tool,
         language_support_for_path_json, language_support_meta_json,
         language_support_schema_meta_json, merge_language_diagnostics,
@@ -2703,32 +2706,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_file_accepts_a_resource_beneath_a_discovered_linked_skill() {
+    fn read_file_rejects_external_workspace_symlink_skill_and_reads_local_skill() {
         use std::os::unix::fs::symlink;
 
         let workspace = tempdir().unwrap();
         let external = tempdir().unwrap();
-        let skill_dir = external.path().join("sample");
-        let reference = skill_dir.join("references/guide.md");
-        fs::create_dir_all(reference.parent().unwrap()).unwrap();
+        let external_skill_dir = external.path().join("sample");
+        let external_reference = external_skill_dir.join("references/guide.md");
+        fs::create_dir_all(external_reference.parent().unwrap()).unwrap();
         fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: sample\ndescription: Test workflow\n---\nRead references/guide.md.",
+            external_skill_dir.join("SKILL.md"),
+            "---\nname: sample\ndescription: External linked skill\n---\nRead references/guide.md.",
         )
         .unwrap();
-        fs::write(&reference, "trusted reference").unwrap();
+        fs::write(&external_reference, "outside secret").unwrap();
         let skills_root = workspace.path().join(".agents/skills");
         fs::create_dir_all(&skills_root).unwrap();
-        symlink(&skill_dir, skills_root.join("sample")).unwrap();
+        symlink(&external_skill_dir, skills_root.join("sample")).unwrap();
 
-        let result = execute_tool(
+        // T5-01 security contract: a workspace symlink under `.agents/skills/`
+        // must NOT authorize reading files outside the workspace.
+        let escaped = execute_tool(
             workspace.path(),
             "read_file",
-            &serde_json::json!({ "path": reference }).to_string(),
+            &serde_json::json!({ "path": external_reference }).to_string(),
+        );
+        assert!(
+            !escaped.success,
+            "external target of workspace skill symlink must be rejected"
         );
 
-        assert!(result.success, "discovered skill resource should be readable");
-        assert!(result.content.contains("trusted reference"));
+        // An in-workspace skill resource remains readable.
+        let local_reference = skills_root.join("local-skill/references/guide.md");
+        fs::create_dir_all(local_reference.parent().unwrap()).unwrap();
+        fs::write(
+            skills_root.join("local-skill/SKILL.md"),
+            "---\nname: local-skill\ndescription: Local workspace skill\n---\nRead references/guide.md.",
+        )
+        .unwrap();
+        fs::write(&local_reference, "trusted reference").unwrap();
+        let local_result = execute_tool(
+            workspace.path(),
+            "read_file",
+            &serde_json::json!({ "path": local_reference }).to_string(),
+        );
+        assert!(
+            local_result.success,
+            "in-workspace skill resource should be readable"
+        );
+        assert!(local_result.content.contains("trusted reference"));
     }
 
     #[test]
@@ -3099,6 +3125,171 @@ mod tests {
             fs::read_to_string(&staged[0].temp_path).expect("read staged temp"),
             "const after = 2;\n"
         );
+    }
+
+    #[test]
+    fn collect_semantic_patch_writes_rejects_duplicate_paths() {
+        let workspace = tempdir().expect("tempdir");
+        let file_path = workspace.path().join("dup.ts");
+        fs::write(&file_path, "const x = 1;\n").expect("write file");
+
+        let result = crate::semantic_patch::ApplyResult {
+            new_content: "const x = 2;\n".to_string(),
+            diff: String::new(),
+            file_path: "dup.ts".to_string(),
+            original_content: "const x = 1;\n".to_string(),
+            additional_changes: vec![crate::semantic_patch::ApplyFileChange {
+                new_content: "const x = 3;\n".to_string(),
+                diff: String::new(),
+                file_path: "./dup.ts".to_string(),
+                original_content: "const x = 1;\n".to_string(),
+            }],
+        };
+
+        let err = collect_semantic_patch_writes(workspace.path(), result)
+            .err()
+            .expect("duplicate write target should be rejected");
+        assert!(err.contains("duplicate write target"));
+    }
+
+    #[test]
+    fn semantic_patch_rolls_back_first_file_when_second_backup_rename_fails() {
+        let workspace = tempdir().expect("tempdir");
+        let db_path = workspace.path().join("symbols.db");
+        let store = std::sync::Arc::new(
+            crate::symbol_index::SymbolStore::new(&db_path).expect("symbol store"),
+        );
+        let service = std::sync::Arc::new(
+            crate::language_service::LanguageService::new(workspace.path().to_path_buf(), store)
+                .expect("language service"),
+        );
+
+        let src_path = workspace.path().join("src.ts");
+        let dst_path = workspace.path().join("dst.ts");
+        fs::write(&src_path, "function moved() { return 1; }\n").expect("write src");
+        fs::write(&dst_path, "const stay = 0;\n").expect("write dst");
+        service.index_file("src.ts").expect("index src");
+        service.index_file("dst.ts").expect("index dst");
+
+        let patch = crate::semantic_patch::SemanticPatch {
+            id: "rollback-backup-fail".to_string(),
+            description: "Move across files with second backup rename failing".to_string(),
+            file_path: "src.ts".to_string(),
+            operation: crate::semantic_patch::PatchOperation::Move {
+                target_file: "dst.ts".to_string(),
+                target_position: crate::semantic_patch::InsertPosition::AtLine(1),
+            },
+            target: crate::semantic_patch::PatchTarget::Symbol {
+                name: "moved".to_string(),
+                symbol_type: Some(crate::tree_sitter::SymbolType::Function),
+            },
+            content: None,
+            confidence: 1.0,
+        };
+
+        // Remove dst.ts in before_commit so file 1 commits and file 2 fails backup rename.
+        let dst_for_hook = dst_path.clone();
+        let err = apply_semantic_patch_writes_with_service(
+            workspace.path(),
+            &service,
+            &patch,
+            move |_writes| {
+                fs::remove_file(&dst_for_hook).expect("remove dst to force backup rename failure");
+            },
+        )
+        .err()
+        .expect("backup rename failure should return error");
+        assert!(err.contains("Failed to backup dst.ts"));
+
+        // File 1 must be rolled back to its original content!
+        assert_eq!(
+            fs::read_to_string(&src_path).expect("read rolled back src"),
+            "function moved() { return 1; }\n"
+        );
+    }
+
+    #[test]
+    fn copy_file_rejects_copying_directory_into_subdirectory() {
+        let workspace = tempdir().expect("tempdir");
+        fs::create_dir_all(workspace.path().join("dir/nested")).expect("create dir");
+        fs::write(workspace.path().join("dir/file.txt"), "hello").expect("write file");
+
+        let args = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"source":"dir","destination":"dir/nested/copy"}"#,
+        )
+        .expect("parse args");
+        let res = copy_file(workspace.path(), &args);
+        assert!(!res.success, "copying directory into itself must fail");
+        assert!(!workspace.path().join("dir/nested/copy").exists());
+    }
+
+    #[test]
+    fn grep_search_works_when_workspace_has_vendor_ancestor() {
+        let outer = tempdir().expect("tempdir");
+        let workspace = outer.path().join("vendor").join("my_project");
+        fs::create_dir_all(workspace.join("src")).expect("create workspace under vendor");
+        fs::write(workspace.join("src/lib.rs"), "pub fn needle_here() {}\n").expect("write file");
+
+        let args = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"pattern":"needle_here","path":".","include_dependencies":false}"#,
+        )
+        .expect("parse args");
+        let res = grep_search(&workspace, &args, true);
+        assert!(res.success);
+        assert!(
+            res.content.contains("needle_here"),
+            "workspace under /vendor/ ancestor must not be skipped: {}",
+            res.content
+        );
+    }
+
+    #[test]
+    fn find_files_glob_escapes_bracketed_workspace_and_rejects_rooted_patterns() {
+        let outer = tempdir().expect("tempdir");
+        let workspace = outer.path().join("ws[1]");
+        fs::create_dir_all(workspace.join("src")).expect("create bracketed workspace");
+        fs::write(workspace.join("src/app.ts"), "export {};\n").expect("write file");
+
+        let ok_args = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"pattern":"**/*.ts"}"#,
+        )
+        .expect("parse args");
+        let res = find_files_glob(&workspace, &ok_args);
+        assert!(res.success);
+        assert!(
+            res.content.contains("app.ts"),
+            "glob should match inside bracketed workspace path: {}",
+            res.content
+        );
+
+        let rooted_args = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"pattern":"/etc/*"}"#,
+        )
+        .expect("parse args");
+        assert!(!find_files_glob(&workspace, &rooted_args).success);
+
+        let drive_args = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"pattern":"C:\\Windows\\*"}"#,
+        )
+        .expect("parse args");
+        assert!(!find_files_glob(&workspace, &drive_args).success);
+    }
+
+    #[test]
+    fn get_workspace_structure_accepts_max_depth_and_include_hidden() {
+        let workspace = tempdir().expect("tempdir");
+        fs::create_dir_all(workspace.path().join("a/b/c")).expect("create nested dirs");
+        fs::write(workspace.path().join(".env.example"), "KEY=1\n").expect("write hidden file");
+        fs::write(workspace.path().join("a/b/c/deep.txt"), "deep").expect("write deep file");
+
+        let shallow_hidden = serde_json::from_str::<HashMap<String, serde_json::Value>>(
+            r#"{"path":".","max_depth":1,"include_hidden":true}"#,
+        )
+        .expect("parse args");
+        let res = get_workspace_structure(workspace.path(), &shallow_hidden);
+        assert!(res.success);
+        assert!(res.content.contains(".env.example"));
+        assert!(!res.content.contains("deep.txt"));
     }
 
     // ---- Track J: byte-based truncation for large single-line content ----------
@@ -3791,20 +3982,29 @@ pub fn execute_tool_with_editor<R: tauri::Runtime>(
         raw_args
     };
 
-    eprintln!(
-        "[TOOL PARSE] tool={}, raw_args='{}', sanitized_args='{}'",
-        tool_name, raw_args, sanitized_args
-    );
-
     let args: HashMap<String, serde_json::Value> =
         match serde_json::from_str::<Args>(sanitized_args) {
             Ok(Args::Map(m)) => m,
             Ok(Args::Null) => HashMap::new(),
             Err(e) => {
-                eprintln!("[TOOL PARSE ERROR] Failed to parse args: {}", e);
+                eprintln!(
+                    "[TOOL PARSE ERROR] tool={}, arg_bytes={}, err={}",
+                    tool_name,
+                    sanitized_args.len(),
+                    e
+                );
                 return ToolResult::err(format!("invalid tool args json: {e}"));
             }
         };
+
+    let mut arg_keys: Vec<&str> = args.keys().map(String::as_str).collect();
+    arg_keys.sort_unstable();
+    eprintln!(
+        "[TOOL PARSE] tool={}, arg_bytes={}, keys={:?}",
+        tool_name,
+        sanitized_args.len(),
+        arg_keys
+    );
 
     let grep_timeout_enforced = app_handle
         .map(|handle| {
@@ -3862,7 +4062,7 @@ pub fn execute_tool_with_editor<R: tauri::Runtime>(
         "get_project_index_overview" => get_project_index_overview(workspace_root, &args, app_handle),
         "get_project_index_chunk" => get_project_index_chunk(workspace_root, &args),
         "read_many_files" => read_many_files(workspace_root, &args),
-        "batch" => batch(workspace_root, &args, editor_state),
+        "batch" => batch(workspace_root, &args, editor_state, app_handle),
         "codebase_investigator" => codebase_investigator(workspace_root, &args, app_handle),
         "command_session" => command_session_tool(&args, app_handle),
 
@@ -4149,6 +4349,19 @@ fn read_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) -
         Err(e) => return ToolResult::err(e),
     };
 
+    match fs::metadata(&abs) {
+        Ok(meta) if meta.len() > MAX_TOOL_READ_FILE_BYTES => {
+            return ToolResult::err(format!(
+                "file exceeds maximum read size ({} bytes > {} bytes): {}; use grep_search or a smaller targeted inspection instead",
+                meta.len(),
+                MAX_TOOL_READ_FILE_BYTES,
+                path
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return ToolResult::err(e.to_string()),
+    }
+
     match fs::read_to_string(&abs) {
         Ok(s) => ToolResult::ok(format_read_file_content(&abs, &s)),
         Err(e) => ToolResult::err(e.to_string()),
@@ -4268,18 +4481,40 @@ fn read_many_files(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     let mut files = Vec::with_capacity(selected_files.len());
     for rel_path in selected_files {
         let abs_path = ws.join(&rel_path);
-        match fs::read(&abs_path) {
-            Ok(bytes) => {
-                let original_byte_count = bytes.len();
-                let truncated = max_bytes_per_file
-                    .map(|limit| original_byte_count > limit)
-                    .unwrap_or(false);
-                let selected_bytes = match max_bytes_per_file {
-                    Some(limit) if truncated => &bytes[..limit],
-                    _ => &bytes[..],
-                };
-
-                let mut content = String::from_utf8_lossy(selected_bytes).to_string();
+        let read_result = (|| -> std::io::Result<(Vec<u8>, usize, bool)> {
+            use std::io::Read;
+            let meta = fs::metadata(&abs_path)?;
+            let original_len = meta.len();
+            let effective_cap = max_bytes_per_file
+                .map(|limit| limit as u64)
+                .unwrap_or(MAX_TOOL_READ_FILE_BYTES);
+            if max_bytes_per_file.is_none() && original_len > MAX_TOOL_READ_FILE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "file exceeds maximum read size ({} bytes > {} bytes)",
+                        original_len, MAX_TOOL_READ_FILE_BYTES
+                    ),
+                ));
+            }
+            let file = fs::File::open(&abs_path)?;
+            let mut buf = Vec::with_capacity(original_len.min(effective_cap) as usize);
+            file.take(effective_cap.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            let truncated = max_bytes_per_file
+                .map(|limit| buf.len() > limit || original_len > limit as u64)
+                .unwrap_or(false);
+            if let Some(limit) = max_bytes_per_file {
+                if buf.len() > limit {
+                    buf.truncate(limit);
+                }
+            }
+            let original_byte_count = usize::try_from(original_len).unwrap_or(usize::MAX);
+            Ok((buf, original_byte_count, truncated))
+        })();
+        match read_result {
+            Ok((bytes, original_byte_count, truncated)) => {
+                let mut content = String::from_utf8_lossy(&bytes).to_string();
                 let line_count = if content.is_empty() {
                     0
                 } else {
@@ -4294,7 +4529,7 @@ fn read_many_files(workspace_root: &Path, args: &HashMap<String, serde_json::Val
                     "truncated": truncated,
                     "content": content,
                     "line_count": line_count,
-                    "byte_count": selected_bytes.len(),
+                    "byte_count": bytes.len(),
                     "original_byte_count": original_byte_count,
                 }));
             }
@@ -4353,10 +4588,11 @@ fn read_many_files(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     ToolResult::ok(serde_json::to_string_pretty(&result).unwrap_or_default())
 }
 
-fn batch(
+fn batch<R: tauri::Runtime>(
     workspace_root: &Path,
     args: &HashMap<String, serde_json::Value>,
     editor_state: Option<&EditorState>,
+    app_handle: Option<&tauri::AppHandle<R>>,
 ) -> ToolResult {
     let Some(calls_value) = args.get("calls") else {
         return ToolResult::err("batch requires 'calls' array");
@@ -4441,12 +4677,12 @@ fn batch(
         };
 
         let tool_started = Instant::now();
-        let result = execute_tool_with_editor::<tauri::Wry>(
+        let result = execute_tool_with_editor(
             workspace_root,
             &tool_name,
             &args_json,
             editor_state,
-            None,
+            app_handle,
         );
         let elapsed_ms = tool_started.elapsed().as_millis() as u64;
         let ok = result.success;
@@ -5037,6 +5273,19 @@ fn read_file_range(workspace_root: &Path, args: &HashMap<String, serde_json::Val
         Err(e) => return ToolResult::err(e),
     };
 
+    match fs::metadata(&abs) {
+        Ok(meta) if meta.len() > MAX_TOOL_READ_FILE_BYTES => {
+            return ToolResult::err(format!(
+                "file exceeds maximum read size ({} bytes > {} bytes): {}",
+                meta.len(),
+                MAX_TOOL_READ_FILE_BYTES,
+                path
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return ToolResult::err(e.to_string()),
+    }
+
     let content = match fs::read_to_string(&abs) {
         Ok(s) => s,
         Err(e) => return ToolResult::err(e.to_string()),
@@ -5234,7 +5483,8 @@ fn grep_search(
         Ok(regex) => regex,
         Err(e) => return ToolResult::err(format!("invalid regex pattern: {}", e)),
     };
-    let gitignore_filter = create_gitignore_filter(workspace_root);
+    let ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let gitignore_filter = create_gitignore_filter(&ws);
     let started_at = Instant::now();
     let deadline = if force_timeout {
         Some(Instant::now())
@@ -5246,28 +5496,54 @@ fn grep_search(
     let mut result_count = 0usize;
     let mut timed_out = false;
 
-    'file_loop: for entry in WalkDir::new(&abs)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        if !entry.file_type().is_file() {
-            continue;
+    let walker = WalkDir::new(&abs).follow_links(false).into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
         }
         let entry_path = entry.path();
-        if !include_dependencies
-            && entry_path.components().any(|component| {
+        if entry.file_type().is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name == ".git")
+        {
+            return false;
+        }
+        if !include_dependencies {
+            let rel_path = entry_path.strip_prefix(&ws).unwrap_or(entry_path);
+            if rel_path.components().any(|component| {
                 let part = component.as_os_str().to_string_lossy();
                 DEPENDENCY_DIRS.contains(&part.as_ref())
-            })
-        {
-            continue;
+            }) {
+                return false;
+            }
         }
         if let Some(filter) = &gitignore_filter {
             if filter.should_ignore(entry_path) {
-                continue;
+                return false;
             }
         }
+        true
+    });
+
+    'file_loop: for entry in walker.filter_map(Result::ok) {
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                timed_out = true;
+                break 'file_loop;
+            }
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry
+            .metadata()
+            .map(|meta| meta.len() > MAX_SEARCH_FILE_BYTES)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let entry_path = entry.path();
 
         let Ok(text) = fs::read_to_string(entry_path) else {
             continue;
@@ -5284,7 +5560,7 @@ fn grep_search(
                 let hit = format!(
                     "{}:{}:{}",
                     entry_path
-                        .strip_prefix(workspace_root)
+                        .strip_prefix(&ws)
                         .unwrap_or(entry_path)
                         .display(),
                     idx + 1,
@@ -5335,7 +5611,10 @@ fn codebase_search(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     let max_results = args
         .get("max_results")
         .and_then(|v| v.as_u64())
-        .unwrap_or(50) as usize;
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let timeout_ms = parse_grep_timeout_ms(args);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let abs = match fs::canonicalize(workspace_root) {
         Ok(p) => p,
         Err(e) => return ToolResult::err(format!("cannot canonicalize workspace: {}", e)),
@@ -5344,24 +5623,55 @@ fn codebase_search(workspace_root: &Path, args: &HashMap<String, serde_json::Val
         Ok(r) => r,
         Err(e) => return ToolResult::err(format!("invalid regex pattern: {}", e)),
     };
-    let gitignore_filter = create_gitignore_filter(workspace_root);
+    let gitignore_filter = create_gitignore_filter(&abs);
     let mut results = Vec::new();
     let mut count = 0usize;
+    let mut timed_out = false;
 
-    for entry in WalkDir::new(&abs)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    let walker = WalkDir::new(&abs).follow_links(false).into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let path = entry.path();
+        if entry.file_type().is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name == ".git")
+        {
+            return false;
+        }
+        let rel_path = path.strip_prefix(&abs).unwrap_or(path);
+        if rel_path.components().any(|component| {
+            let part = component.as_os_str().to_string_lossy();
+            DEPENDENCY_DIRS.contains(&part.as_ref())
+        }) {
+            return false;
+        }
+        if let Some(filter) = &gitignore_filter {
+            if filter.should_ignore(path) {
+                return false;
+            }
+        }
+        true
+    });
+
+    'search_loop: for entry in walker.filter_map(Result::ok) {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break 'search_loop;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path();
-        if let Some(filter) = &gitignore_filter {
-            if filter.should_ignore(path) {
-                continue;
-            }
+        if entry
+            .metadata()
+            .map(|meta| meta.len() > MAX_SEARCH_FILE_BYTES)
+            .unwrap_or(true)
+        {
+            continue;
         }
+        let path = entry.path();
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if let Some(pattern) = &file_pattern {
             let patterns: Vec<&str> = pattern.split(',').collect();
@@ -5382,6 +5692,10 @@ fn codebase_search(workspace_root: &Path, args: &HashMap<String, serde_json::Val
         };
         let lines: Vec<&str> = text.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
+            if idx % 256 == 0 && Instant::now() >= deadline {
+                timed_out = true;
+                break 'search_loop;
+            }
             if re.is_match(line) {
                 if count >= max_results {
                     break;
@@ -5412,15 +5726,28 @@ fn codebase_search(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     }
 
     if results.is_empty() {
+        if timed_out {
+            return ToolResult::ok(format!(
+                "Search timed out after {}ms with no matches found for query: '{}'",
+                timeout_ms, query
+            ));
+        }
         return ToolResult::ok(format!("No matches found for query: '{}'", query));
     }
 
+    let suffix = if timed_out {
+        format!("\n\n(search timed out after {}ms; partial results shown)", timeout_ms)
+    } else {
+        String::new()
+    };
+
     ToolResult::ok(format!(
-        "Found {} matches for '{}' (showing up to {}):\n{}",
+        "Found {} matches for '{}' (showing up to {}):\n{}{}",
         count,
         query,
         max_results,
-        results.join("\n")
+        results.join("\n"),
+        suffix
     ))
 }
 
@@ -5455,6 +5782,7 @@ fn list_directory(workspace_root: &Path, args: &HashMap<String, serde_json::Valu
         Err(e) => return ToolResult::err(format!("failed to read directory: {}", e)),
     };
 
+    let ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     for entry in read_dir.filter_map(Result::ok) {
         let entry_path = entry.path();
         let metadata = match entry.metadata() {
@@ -5462,7 +5790,7 @@ fn list_directory(workspace_root: &Path, args: &HashMap<String, serde_json::Valu
             Err(_) => continue,
         };
         let rel = entry_path
-            .strip_prefix(workspace_root)
+            .strip_prefix(&ws)
             .unwrap_or(&entry_path)
             .to_string_lossy()
             .to_string();
@@ -9450,8 +9778,10 @@ fn collect_semantic_patch_writes(
     result: crate::semantic_patch::ApplyResult,
 ) -> Result<Vec<SemanticPatchWrite>, String> {
     let mut writes = Vec::with_capacity(1 + result.additional_changes.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(1 + result.additional_changes.len());
 
     let primary_abs = validate_path_under_workspace(workspace_root, Path::new(&result.file_path))?;
+    seen_paths.insert(primary_abs.clone());
     writes.push(SemanticPatchWrite {
         file_path: result.file_path,
         abs_path: primary_abs,
@@ -9461,6 +9791,12 @@ fn collect_semantic_patch_writes(
 
     for change in result.additional_changes {
         let abs_path = validate_path_under_workspace(workspace_root, Path::new(&change.file_path))?;
+        if !seen_paths.insert(abs_path.clone()) {
+            return Err(format!(
+                "semantic patch produced duplicate write target: {}",
+                change.file_path
+            ));
+        }
         writes.push(SemanticPatchWrite {
             file_path: change.file_path,
             abs_path,
@@ -9507,7 +9843,7 @@ where
 
     for staged in &staged_writes {
         if let Err(error) = fs::rename(&staged.write.abs_path, &staged.backup_path) {
-            cleanup_semantic_patch_stage_files(&staged_writes);
+            rollback_semantic_patch_writes(service, &staged_writes, applied_count);
             return Err(format!(
                 "Failed to backup {}: {}",
                 staged.write.file_path, error
@@ -9774,6 +10110,19 @@ fn apply_edit_tool<R: tauri::Runtime>(
         Err(e) => return ToolResult::err(e),
     };
 
+    match fs::metadata(&abs) {
+        Ok(meta) if meta.len() > MAX_TOOL_READ_FILE_BYTES => {
+            return ToolResult::err(format!(
+                "file exceeds maximum read size ({} bytes > {} bytes): {}",
+                meta.len(),
+                MAX_TOOL_READ_FILE_BYTES,
+                path
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return ToolResult::err(e.to_string()),
+    }
+
     let content = match fs::read_to_string(&abs) {
         Ok(s) => s,
         Err(e) => return ToolResult::err(e.to_string()),
@@ -9950,9 +10299,11 @@ fn get_workspace_structure(
 ) -> ToolResult {
     let path = get_str_arg(args, &["path", "dir", "directory"]).unwrap_or_else(|| ".".to_string());
     let depth = args
-        .get("depth")
+        .get("max_depth")
+        .or_else(|| args.get("depth"))
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_LIST_DEPTH as u64) as usize;
+    let include_hidden = get_bool_arg(args, &["include_hidden"], false);
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -9969,7 +10320,14 @@ fn get_workspace_structure(
 
     // Collect entries with BFS traversal (like Codex)
     let mut entries: Vec<ListEntry> = Vec::new();
-    collect_dir_entries(&abs, &abs, depth, gitignore_filter.as_ref(), &mut entries);
+    collect_dir_entries(
+        &abs,
+        &abs,
+        depth,
+        include_hidden,
+        gitignore_filter.as_ref(),
+        &mut entries,
+    );
 
     // Sort entries by path for consistent output
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -10008,6 +10366,7 @@ fn collect_dir_entries(
     base_path: &Path,
     current_path: &Path,
     max_depth: usize,
+    include_hidden: bool,
     gitignore_filter: Option<&GitignoreFilter>,
     entries: &mut Vec<ListEntry>,
 ) {
@@ -10030,13 +10389,13 @@ fn collect_dir_entries(
     for entry in items {
         let name = entry.file_name().to_string_lossy().to_string();
 
-        // Skip hidden files/dirs
-        if name.starts_with('.') {
+        // Always skip certain directories regardless of gitignore or include_hidden
+        if DIRS_TO_ALWAYS_IGNORE.contains(&name.as_str()) {
             continue;
         }
 
-        // Always skip certain directories regardless of gitignore
-        if DIRS_TO_ALWAYS_IGNORE.contains(&name.as_str()) {
+        // Skip hidden files/dirs unless explicitly requested
+        if !include_hidden && name.starts_with('.') {
             continue;
         }
 
@@ -10065,7 +10424,14 @@ fn collect_dir_entries(
 
         // Recurse into directories
         if is_dir {
-            collect_dir_entries(base_path, &entry_path, max_depth, gitignore_filter, entries);
+            collect_dir_entries(
+                base_path,
+                &entry_path,
+                max_depth,
+                include_hidden,
+                gitignore_filter,
+                entries,
+            );
         }
     }
 }
@@ -10130,18 +10496,33 @@ fn find_files_glob(workspace_root: &Path, args: &HashMap<String, serde_json::Val
         Err(e) => return ToolResult::err(e),
     };
 
-    // Safest way:
-    // If pattern starts with /, assume it's relative to workspace root (ignore leading /)
-    let clean_pattern = pattern.trim_start_matches('/');
-    if clean_pattern
+    let trimmed_pattern = pattern.trim();
+    if trimmed_pattern.is_empty() {
+        return ToolResult::err("glob pattern cannot be empty");
+    }
+    let has_drive_prefix = trimmed_pattern.as_bytes().len() >= 2
+        && trimmed_pattern.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed_pattern.as_bytes()[1] == b':';
+    if Path::new(trimmed_pattern).is_absolute()
+        || trimmed_pattern.starts_with('/')
+        || trimmed_pattern.starts_with('\\')
+        || has_drive_prefix
+    {
+        return ToolResult::err(
+            "glob pattern must be relative to the workspace (rooted or drive-prefixed patterns are not allowed)",
+        );
+    }
+    if trimmed_pattern
         .split(['/', '\\'])
         .any(|component| component == "..")
     {
         return ToolResult::err("glob pattern cannot contain parent directory traversal ('..')");
     }
 
-    // Combine base and pattern
-    let full_pattern = abs_base.join(clean_pattern);
+    // Escape literal glob metacharacters in the workspace base path (e.g. `[`, `]`, `*`, `?`)
+    // before combining with the user's relative glob pattern.
+    let escaped_base = glob::Pattern::escape(&abs_base.to_string_lossy());
+    let full_pattern = PathBuf::from(escaped_base).join(trimmed_pattern);
     let pattern_str = full_pattern.to_string_lossy();
 
     let case_sensitive = args
@@ -10340,8 +10721,19 @@ fn copy_file(workspace_root: &Path, args: &HashMap<String, serde_json::Value>) -
 }
 
 fn copy_dir_recursive(ws: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+    let canonical_src = fs::canonicalize(src)?;
     let safe_dst = resolve_path_in_workspace(ws, dst)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    if safe_dst == canonical_src || safe_dst.starts_with(&canonical_src) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "cannot copy directory {} into itself ({})",
+                canonical_src.display(),
+                safe_dst.display()
+            ),
+        ));
+    }
     fs::create_dir_all(&safe_dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;

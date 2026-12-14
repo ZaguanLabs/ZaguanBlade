@@ -14,6 +14,6 @@ mod applier;
 mod diff;
 mod patch;
 
-pub use applier::{ApplyError, ApplyResult, PatchApplier};
+pub use applier::{ApplyError, ApplyFileChange, ApplyResult, PatchApplier};
 pub use diff::{generate_diff, DiffHunk};
 pub use patch::{InsertPosition, PatchOperation, PatchTarget, SemanticPatch};

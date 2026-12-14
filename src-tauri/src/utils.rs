@@ -22,26 +22,78 @@ pub fn parse_command(message: &str) -> (String, Option<(String, String)>) {
 }
 
 pub fn extract_root_command(command: &str) -> Option<String> {
-    let first_segment = command
-        .split(['|', ';'])
-        .next()
-        .unwrap_or(command);
-    let first_segment = first_segment.split("&&").next().unwrap_or(first_segment);
-    let first_segment = first_segment.split("||").next().unwrap_or(first_segment);
-
-    let mut it = first_segment.split_whitespace().peekable();
-    while let Some(tok) = it.peek().copied() {
-        if tok == "sudo" || tok == "env" || tok == "command" || tok == "time" {
-            it.next();
-            continue;
-        }
-        if tok.contains('=') && !tok.starts_with("./") && !tok.contains('/') {
-            it.next();
-            continue;
-        }
-        break;
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    it.next().map(|s| s.to_string())
+    // Reject compound commands, subshells, redirections, pipelines, backgrounding,
+    // or multiline commands so approval UIs never misrepresent chained execution.
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '|' | ';' | '&' | '`' | '>' | '<' | '(' | ')' | '\n' | '\r'
+        )
+    }) || trimmed.contains("$(")
+        || trimmed.contains("${")
+    {
+        return None;
+    }
+
+    let first = trimmed.split_whitespace().next()?;
+    // Reject inline env assignments, flags, quoted tokens, or variable expansions.
+    if first.is_empty()
+        || first.contains('=')
+        || first.contains('$')
+        || first.starts_with('-')
+        || first.starts_with('\'')
+        || first.starts_with('"')
+    {
+        return None;
+    }
+
+    let basename = Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+
+    // Never strip privilege escalation wrappers, command launchers, or shell
+    // interpreters to an inner binary name.
+    const UNSAFE_ROOT_WRAPPERS: &[&str] = &[
+        "sudo",
+        "doas",
+        "su",
+        "pkexec",
+        "env",
+        "command",
+        "time",
+        "nice",
+        "nohup",
+        "timeout",
+        "xargs",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "eval",
+        "exec",
+    ];
+    if UNSAFE_ROOT_WRAPPERS.contains(&basename.as_str()) {
+        return None;
+    }
+
+    Some(first.to_string())
 }
 
 pub fn is_cwd_outside_workspace(ws_root: Option<&str>, cwd: Option<&str>) -> Option<bool> {
@@ -71,5 +123,36 @@ pub fn truncate_chars_flagged(value: String, max_chars: usize) -> (String, bool)
     match value.char_indices().nth(max_chars) {
         Some((idx, _)) => (value[..idx].to_string(), true),
         None => (value, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_root_command;
+
+    #[test]
+    fn extract_root_command_allows_simple_single_commands() {
+        assert_eq!(extract_root_command("cargo test"), Some("cargo".to_string()));
+        assert_eq!(extract_root_command("  git status "), Some("git".to_string()));
+        assert_eq!(
+            extract_root_command("./scripts/check.sh --fast"),
+            Some("./scripts/check.sh".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_root_command_rejects_compound_and_privileged_commands() {
+        assert_eq!(extract_root_command("ls && rm -rf ~"), None);
+        assert_eq!(extract_root_command("ls; rm -rf ~"), None);
+        assert_eq!(extract_root_command("cat a | sh"), None);
+        assert_eq!(extract_root_command("echo $(whoami)"), None);
+        assert_eq!(extract_root_command("echo `whoami`"), None);
+        assert_eq!(extract_root_command("cat a > /tmp/out"), None);
+        assert_eq!(extract_root_command("sudo rm -rf /"), None);
+        assert_eq!(extract_root_command("/usr/bin/sudo ls"), None);
+        assert_eq!(extract_root_command("env PATH=/tmp ls"), None);
+        assert_eq!(extract_root_command("LD_PRELOAD=/tmp/x.so ls"), None);
+        assert_eq!(extract_root_command("bash -c 'rm -rf /'"), None);
+        assert_eq!(extract_root_command("sh -c true"), None);
     }
 }

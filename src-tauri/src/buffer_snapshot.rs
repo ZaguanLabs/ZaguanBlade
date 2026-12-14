@@ -105,7 +105,16 @@ impl BufferSnapshot {
         start_line_1based: u32,
         end_line_1based: u32,
     ) -> Result<(usize, usize), String> {
-        let start_idx = start_line_1based.saturating_sub(1) as usize;
+        if start_line_1based == 0 {
+            return Err("Start line must be >= 1".to_string());
+        }
+        if start_line_1based > end_line_1based {
+            return Err(format!(
+                "Invalid line range: start line {} is greater than end line {}",
+                start_line_1based, end_line_1based
+            ));
+        }
+        let start_idx = (start_line_1based - 1) as usize;
         let end_idx = end_line_1based as usize;
         if start_idx >= self.line_count() {
             return Err("Start line out of bounds".to_string());
@@ -117,6 +126,13 @@ impl BufferSnapshot {
         } else {
             self.content.len()
         };
+        if start_byte > end_byte
+            || end_byte > self.content.len()
+            || !self.content.is_char_boundary(start_byte)
+            || !self.content.is_char_boundary(end_byte)
+        {
+            return Err("Invalid byte range".to_string());
+        }
         Ok((start_byte, end_byte))
     }
 
@@ -133,9 +149,17 @@ impl BufferSnapshot {
         if end_line >= self.line_count() {
             return Err("Symbol end line out of bounds".to_string());
         }
-        let start_byte = self.line_starts[start_line] + start_character;
-        let end_byte = self.line_starts[end_line] + end_character;
-        if start_byte > self.content.len() || end_byte > self.content.len() || start_byte > end_byte
+        let start_byte = self.line_starts[start_line]
+            .checked_add(start_character)
+            .ok_or_else(|| "Invalid byte range".to_string())?;
+        let end_byte = self.line_starts[end_line]
+            .checked_add(end_character)
+            .ok_or_else(|| "Invalid byte range".to_string())?;
+        if start_byte > self.content.len()
+            || end_byte > self.content.len()
+            || start_byte > end_byte
+            || !self.content.is_char_boundary(start_byte)
+            || !self.content.is_char_boundary(end_byte)
         {
             return Err("Invalid byte range".to_string());
         }
@@ -283,5 +307,33 @@ mod tests {
         assert_eq!(store.get("src/main.rs").unwrap().version(), Some(5));
         store.remove("src/main.rs");
         assert!(store.get("src/main.rs").is_none());
+    }
+
+    #[test]
+    fn line_byte_range_rejects_zero_and_inverted_bounds() {
+        let snapshot = BufferSnapshot::new(
+            "src/lib.rs",
+            None,
+            "line1\nline2\nline3\nline4\nline5\n",
+            BufferSnapshotSource::Disk,
+        );
+        assert!(snapshot.line_byte_range(0, 1).is_err());
+        assert!(snapshot.line_byte_range(5, 2).is_err());
+        assert_eq!(snapshot.line_byte_range(2, 2).unwrap(), (6, 12));
+    }
+
+    #[test]
+    fn byte_range_rejects_mid_codepoint_utf8_offsets() {
+        // "é" is 2 bytes (0..2), "🦀" is 4 bytes (3..7).
+        let snapshot = BufferSnapshot::new(
+            "src/utf8.rs",
+            None,
+            "é 🦀\n",
+            BufferSnapshotSource::Disk,
+        );
+        assert!(snapshot.byte_range(0, 1, 0, 2).is_err());
+        assert!(snapshot.byte_range(0, 0, 0, 5).is_err());
+        assert_eq!(snapshot.byte_range(0, 0, 0, 2).unwrap(), (0, 2));
+        assert_eq!(snapshot.byte_range(0, 3, 0, 7).unwrap(), (3, 7));
     }
 }

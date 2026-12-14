@@ -2108,6 +2108,18 @@ impl LanguageService {
             .delete_index_meta(RECONCILE_CHECKPOINT_KEY);
     }
 
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub(crate) fn get_buffer_snapshot(
+        &self,
+        file_path: &str,
+    ) -> Result<Arc<BufferSnapshot>, LanguageError> {
+        let _work = self.lifetime.enter()?;
+        self.load_buffer_snapshot(file_path)
+    }
+
     pub fn get_file_content(&self, file_path: &str) -> Result<String, LanguageError> {
         let _work = self.lifetime.enter()?;
         Ok(self.load_buffer_snapshot(file_path)?.to_string())
@@ -2124,6 +2136,34 @@ impl LanguageService {
             .map_err(LanguageError::Index)
     }
 
+    pub(crate) fn symbol_identifier_byte_range_in_snapshot(
+        snapshot: &BufferSnapshot,
+        symbol: &Symbol,
+    ) -> Result<(usize, usize), LanguageError> {
+        let content = snapshot.content();
+        let symbol_start = symbol.byte_offset;
+        let symbol_end = symbol
+            .byte_offset
+            .saturating_add(symbol.byte_length)
+            .min(content.len());
+
+        if symbol_start < symbol_end
+            && content.is_char_boundary(symbol_start)
+            && content.is_char_boundary(symbol_end)
+        {
+            let symbol_span = &content[symbol_start..symbol_end];
+            if let Some(relative_start) = symbol_span.find(&symbol.name) {
+                let start = symbol_start + relative_start;
+                let end = start + symbol.name.len();
+                return Ok((start, end));
+            }
+        }
+
+        snapshot
+            .symbol_byte_range(symbol)
+            .map_err(LanguageError::Index)
+    }
+
     pub fn get_symbol_identifier_byte_range(
         &self,
         symbol: &Symbol,
@@ -2131,24 +2171,7 @@ impl LanguageService {
     ) -> Result<(usize, usize), LanguageError> {
         let _work = self.lifetime.enter()?;
         let snapshot = self.load_buffer_snapshot(file_path)?;
-        let symbol_start = symbol.byte_offset;
-        let symbol_end = symbol
-            .byte_offset
-            .saturating_add(symbol.byte_length)
-            .min(snapshot.content().len());
-
-        if symbol_start >= symbol_end {
-            return self.get_symbol_byte_range(symbol, file_path);
-        }
-
-        let symbol_span = &snapshot.content()[symbol_start..symbol_end];
-        if let Some(relative_start) = symbol_span.find(&symbol.name) {
-            let start = symbol_start + relative_start;
-            let end = start + symbol.name.len();
-            return Ok((start, end));
-        }
-
-        self.get_symbol_byte_range(symbol, file_path)
+        Self::symbol_identifier_byte_range_in_snapshot(&snapshot, symbol)
     }
 
     pub fn get_symbol_excerpt(
@@ -2158,22 +2181,65 @@ impl LanguageService {
     ) -> Result<String, LanguageError> {
         let _work = self.lifetime.enter()?;
         let snapshot = self.load_buffer_snapshot(file_path)?;
+        let content = snapshot.content();
         let (start, end) = if symbol.byte_length > 0 {
-            let start = symbol.byte_offset.min(snapshot.content().len());
+            let start = symbol.byte_offset.min(content.len());
             let end = symbol
                 .byte_offset
                 .saturating_add(symbol.byte_length)
-                .min(snapshot.content().len());
-            if start < end {
+                .min(content.len());
+            if start < end && content.is_char_boundary(start) && content.is_char_boundary(end) {
                 (start, end)
             } else {
-                self.get_symbol_byte_range(symbol, file_path)?
+                snapshot
+                    .symbol_byte_range(symbol)
+                    .map_err(LanguageError::Index)?
             }
         } else {
-            self.get_symbol_byte_range(symbol, file_path)?
+            snapshot
+                .symbol_byte_range(symbol)
+                .map_err(LanguageError::Index)?
         };
 
-        Ok(snapshot.content()[start..end].to_string())
+        Ok(content[start..end].to_string())
+    }
+
+    pub(crate) fn symbol_inner_byte_range_in_snapshot(
+        snapshot: &BufferSnapshot,
+        symbol: &Symbol,
+    ) -> Result<(usize, usize), LanguageError> {
+        let content = snapshot.content();
+        let symbol_start = symbol.byte_offset.min(content.len());
+        let symbol_end = symbol
+            .byte_offset
+            .saturating_add(symbol.byte_length)
+            .min(content.len());
+
+        if symbol_start < symbol_end
+            && content.is_char_boundary(symbol_start)
+            && content.is_char_boundary(symbol_end)
+        {
+            let symbol_span = &content[symbol_start..symbol_end];
+            let body_start = symbol_span
+                .find('{')
+                .map(|idx| symbol_start + idx + 1)
+                .or_else(|| symbol_span.find(':').map(|idx| symbol_start + idx + 1));
+            let body_end = symbol_span
+                .rfind('}')
+                .map(|idx| symbol_start + idx)
+                .or_else(|| symbol_span.rfind('\n').map(|idx| symbol_start + idx));
+
+            if let (Some(start), Some(end)) = (body_start, body_end) {
+                if start <= end && content.is_char_boundary(start) && content.is_char_boundary(end)
+                {
+                    return Ok((start, end));
+                }
+            }
+        }
+
+        snapshot
+            .symbol_byte_range(symbol)
+            .map_err(LanguageError::Index)
     }
 
     pub fn get_symbol_inner_byte_range(
@@ -2183,30 +2249,7 @@ impl LanguageService {
     ) -> Result<(usize, usize), LanguageError> {
         let _work = self.lifetime.enter()?;
         let snapshot = self.load_buffer_snapshot(file_path)?;
-        let symbol_start = symbol.byte_offset.min(snapshot.content().len());
-        let symbol_end = symbol
-            .byte_offset
-            .saturating_add(symbol.byte_length)
-            .min(snapshot.content().len());
-
-        if symbol_start >= symbol_end {
-            return self.get_symbol_byte_range(symbol, file_path);
-        }
-
-        let symbol_span = &snapshot.content()[symbol_start..symbol_end];
-        let body_start = symbol_span
-            .find('{')
-            .map(|idx| symbol_start + idx + 1)
-            .or_else(|| symbol_span.find(':').map(|idx| symbol_start + idx + 1));
-        let body_end = symbol_span
-            .rfind('}')
-            .map(|idx| symbol_start + idx)
-            .or_else(|| symbol_span.rfind('\n').map(|idx| symbol_start + idx));
-
-        match (body_start, body_end) {
-            (Some(start), Some(end)) if start <= end => Ok((start, end)),
-            _ => self.get_symbol_byte_range(symbol, file_path),
-        }
+        Self::symbol_inner_byte_range_in_snapshot(&snapshot, symbol)
     }
 
     pub fn get_line_byte_range(
@@ -5798,7 +5841,7 @@ impl LanguageService {
         }
     }
 
-    fn snapshot_key(&self, file_path: &str) -> String {
+    pub(crate) fn snapshot_key(&self, file_path: &str) -> String {
         self.documents.snapshot_key(file_path)
     }
 

@@ -87,7 +87,6 @@ pub struct AppState {
     pub cursor_column: Mutex<Option<usize>>,
     pub selection_start_line: Mutex<Option<usize>>,
     pub selection_end_line: Mutex<Option<usize>>,
-    pub approved_command_roots: Mutex<std::collections::HashSet<String>>,
     pub executing_commands: std::sync::Arc<
         Mutex<std::collections::HashMap<String, std::sync::Arc<crate::terminal::ExecutingCommandHandle>>>,
     >,
@@ -186,7 +185,6 @@ impl AppState {
             user_id: Mutex::new(user_id_state),
             selection_start_line: Mutex::new(None),
             selection_end_line: Mutex::new(None),
-            approved_command_roots: Mutex::new(std::collections::HashSet::new()),
             executing_commands: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             warmup_client, // v2.1: Cache warmup
             fs_watcher: Mutex::new(None),
@@ -320,6 +318,20 @@ impl AppState {
     pub fn language_service(
         &self,
     ) -> Result<Arc<crate::language_service::LanguageService>, String> {
+        // Fast path: allow concurrent read-only symbol/index callers to share the
+        // existing LanguageService without serializing on an exclusive write lock.
+        let documents = self.document_service()?;
+        if let Ok(slot) = self.language_service.read() {
+            if let Some(service) = slot.as_ref() {
+                if service.uses_documents(&documents)
+                    && !service.lifetime.is_cancelled()
+                    && crate::index_policy::enabled(documents.workspace_root())?
+                {
+                    return Ok(service.clone());
+                }
+            }
+        }
+
         let mut slot = self
             .language_service
             .write()

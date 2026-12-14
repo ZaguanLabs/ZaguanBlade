@@ -186,6 +186,21 @@ pub fn run() {
                     let _ = window.set_background_color(Some(theme_background_color(&saved_theme)));
                 }
             }
+            // Safety fallback: if frontend initialization stalls or throws before calling
+            // show_main_window, ensure the main window does not remain permanently hidden.
+            let reveal_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Manager;
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if let Some(window) = reveal_handle.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(true) {
+                        eprintln!(
+                            "[STARTUP] Main window still hidden after 2.5s; revealing via Rust fallback"
+                        );
+                        let _ = window.show();
+                    }
+                }
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use std::sync::atomic::Ordering;

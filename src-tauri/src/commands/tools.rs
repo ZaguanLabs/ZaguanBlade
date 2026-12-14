@@ -1,6 +1,5 @@
 use crate::app_state::AppState;
 use crate::events;
-use crate::utils::extract_root_command;
 use crate::workflow_controller::check_batch_completion;
 use regex::Regex;
 use std::fs;
@@ -45,7 +44,91 @@ fn control_char_regex() -> &'static Regex {
 
 fn orphan_csi_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"\[([0-9;?]*)([A-Za-z])").expect("valid orphan CSI regex"))
+    // Match only high-confidence orphaned CSI/SGR sequences with explicit
+    // numeric parameters so compiler errors (`error[E0308]`), log tags
+    // (`[INFO]`, `[ERROR]`, `[PASS]`), Rust attributes (`#[test]`), and
+    // bracketed expressions (`items[idx]`) are never stripped.
+    REGEX.get_or_init(|| {
+        Regex::new(r"\[(\?[0-9]+(?:;[0-9]+)*[hl]|[0-9]+(?:;[0-9]+)*[mKHJ])")
+            .expect("valid orphan CSI regex")
+    })
+}
+
+fn is_valid_sgr_params(params: &str) -> bool {
+    let parts: Vec<u16> = match params
+        .split(';')
+        .map(|p| p.parse::<u16>())
+        .collect::<Result<Vec<u16>, _>>()
+    {
+        Ok(parts) if !parts.is_empty() => parts,
+        _ => return false,
+    };
+    let mut i = 0;
+    while i < parts.len() {
+        let code = parts[i];
+        if (code == 38 || code == 48 || code == 58) && i + 1 < parts.len() {
+            match parts[i + 1] {
+                5 if i + 2 < parts.len() && parts[i + 2] <= 255 => {
+                    i += 3;
+                    continue;
+                }
+                2 if i + 4 < parts.len()
+                    && parts[i + 2] <= 255
+                    && parts[i + 3] <= 255
+                    && parts[i + 4] <= 255 =>
+                {
+                    i += 5;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if code > 107 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn strip_orphan_csi_sequences(input: &str) -> String {
+    let regex = orphan_csi_regex();
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0usize;
+
+    for matched in regex.find_iter(input) {
+        let start = matched.start();
+        let end = matched.end();
+        let seq = matched.as_str();
+        let prev_byte = start.checked_sub(1).and_then(|idx| input.as_bytes().get(idx)).copied();
+        let tail = &input[end..];
+        let final_byte = seq.as_bytes()[seq.len() - 1];
+        let inner = &seq[1..seq.len() - 1];
+
+        let looks_like_bracketed_literal = prev_byte == Some(b'#')
+            || tail.starts_with(']')
+            || (final_byte == b'm'
+                && (tail.starts_with("s]")
+                    || tail.starts_with("in]")
+                    || tail.starts_with("b]")
+                    || tail.starts_with("B]")))
+            || (final_byte == b'K' && (tail.starts_with("B]") || tail.starts_with("iB]")));
+
+        let valid_sequence = if final_byte == b'm' {
+            is_valid_sgr_params(inner)
+        } else {
+            true
+        };
+
+        out.push_str(&input[last_end..start]);
+        if looks_like_bracketed_literal || !valid_sequence {
+            out.push_str(seq);
+        }
+        last_end = end;
+    }
+
+    out.push_str(&input[last_end..]);
+    out
 }
 
 fn cleanup_newlines_regex() -> &'static Regex {
@@ -68,22 +151,10 @@ pub(crate) fn strip_ansi_codes(input: &str) -> String {
     // 4. Strip any remaining bare ESC bytes (all known sequences already stripped above)
     let result = result.replace('\x1b', "");
 
-    // 5. Strip orphaned CSI bracket sequences where ESC byte is already gone
-    //    These look like: [0m, [1m, [38;5;4m, [0;1m, [38;5;2m, [39;49m etc.
-    let result = orphan_csi_regex()
-        .replace_all(&result, |caps: &regex::Captures| {
-            let params = caps.get(1).map_or("", |m| m.as_str());
-            // Only strip if params are purely digits/semicolons/question marks (ANSI CSI params)
-            if params
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ';' || c == '?')
-            {
-                String::new()
-            } else {
-                caps[0].to_string()
-            }
-        })
-        .to_string();
+    // 5. Strip high-confidence orphaned CSI/SGR bracket sequences where ESC byte was lost
+    //    (e.g. [0m, [1m, [38;5;4m, [39;49m, [?25h) while preserving compiler errors,
+    //    log tags, attributes, brackets, and timings like [100ms].
+    let result = strip_orphan_csi_sequences(&result);
 
     // 6. Strip BEL characters
     let result = result.replace('\x07', "");
@@ -180,6 +251,25 @@ fn resolve_workspace_path_allow_missing(
     };
 
     crate::tools::resolve_path_in_workspace(workspace_root, &candidate)
+}
+
+fn resolve_workspace_link_entry(
+    workspace_root: &Path,
+    base_dir: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    if raw_path.is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+
+    let raw = Path::new(raw_path);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base_dir.join(raw)
+    };
+
+    crate::tools::resolve_link_entry_in_workspace(workspace_root, &candidate)
 }
 
 fn build_builtin_result(
@@ -334,6 +424,13 @@ fn parse_simple_builtin_command(command: &str) -> Option<(String, Vec<String>)> 
                 | '`'
                 | '\''
                 | '"'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '~'
+                | '\\'
+                | '#'
                 | '\n'
                 | '\r'
         )
@@ -597,9 +694,24 @@ fn try_execute_builtin_command(
                 return None;
             }
 
-            let source = match resolve_existing_workspace_path(&workspace_root, &dir, &args[0]) {
+            let source = match resolve_workspace_link_entry(&workspace_root, &dir, &args[0]) {
                 Ok(path) => path,
                 Err(err) => return Some(build_builtin_result(err, 1, false)),
+            };
+            if source == workspace_root {
+                let message = format!("refusing to move workspace root: {}", source.display());
+                return Some(build_builtin_result(message, 1, false));
+            }
+            let source_meta = match fs::symlink_metadata(&source) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let message = format!(
+                        "path does not exist or is inaccessible: {} ({})",
+                        source.display(),
+                        err
+                    );
+                    return Some(build_builtin_result(message, 1, false));
+                }
             };
             let dest = match resolve_workspace_path_allow_missing(&workspace_root, &dir, &args[1]) {
                 Ok(path) => path,
@@ -626,7 +738,7 @@ fn try_execute_builtin_command(
                 let message = format!("source and destination are the same: {}", source.display());
                 return Some(build_builtin_result(message, 1, false));
             }
-            if source.is_dir() && path_is_same_or_descendant(&source, &final_dest) {
+            if source_meta.file_type().is_dir() && path_is_same_or_descendant(&source, &final_dest) {
                 let message = format!(
                     "cannot move directory {} into itself ({})",
                     source.display(),
@@ -663,22 +775,26 @@ fn try_execute_builtin_command(
 
             let mut output = String::new();
             for path in paths {
-                let target =
-                    match resolve_workspace_path_allow_missing(&workspace_root, &dir, &path) {
-                        Ok(path) => path,
-                        Err(err) => return Some(build_builtin_result(err, 1, false)),
-                    };
+                let target = match resolve_workspace_link_entry(&workspace_root, &dir, &path) {
+                    Ok(path) => path,
+                    Err(err) => return Some(build_builtin_result(err, 1, false)),
+                };
 
-                if !target.exists() {
-                    if force {
-                        continue;
-                    }
-                    let message = format!("path does not exist: {}", target.display());
+                if target == workspace_root {
+                    let message =
+                        format!("refusing to remove workspace root: {}", target.display());
                     return Some(build_builtin_result(message, 1, false));
                 }
 
-                let target = match fs::canonicalize(&target) {
-                    Ok(path) => path,
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if force {
+                            continue;
+                        }
+                        let message = format!("path does not exist: {}", target.display());
+                        return Some(build_builtin_result(message, 1, false));
+                    }
                     Err(err) => {
                         let message = format!(
                             "path does not exist or is inaccessible: {} ({})",
@@ -689,13 +805,9 @@ fn try_execute_builtin_command(
                     }
                 };
 
-                if target == workspace_root {
-                    let message =
-                        format!("refusing to remove workspace root: {}", target.display());
-                    return Some(build_builtin_result(message, 1, false));
-                }
-
-                let result = if target.is_dir() {
+                // Use symlink_metadata().file_type().is_dir() so symlinks (even to
+                // directories) are unlinked as links without traversing into targets.
+                let result = if meta.file_type().is_dir() {
                     if !recursive {
                         let message = format!(
                             "{} is a directory (use -r to remove directories)",
@@ -776,27 +888,69 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
 
             if approved {
                 eprintln!("[APPROVAL] User APPROVED - executing commands");
-                // 1. Emit events for shell commands to be executed with terminal display
-                for cmd in batch.commands.clone() {
-                    // Only emit if not already result
-                    if !batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id) {
-                        if let Some(workspace_root) = ws_root.as_deref() {
-                            if let Some((result, output, exit_code, refresh_explorer)) =
-                                try_execute_builtin_command(&cmd, Path::new(workspace_root))
+                // Snapshot pending commands and confirmed tools, then drop pending_batch
+                // BEFORE executing slow builtins or tools so concurrent stop_generation
+                // calls are never blocked.
+                let pending_commands_to_run: Vec<_> = batch
+                    .commands
+                    .iter()
+                    .filter(|cmd| !batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id))
+                    .cloned()
+                    .collect();
+                let pending_confirms_to_run: Vec<_> = batch
+                    .confirms
+                    .iter()
+                    .filter(|conf| !batch.file_results.iter().any(|(c, _)| c.id == conf.call.id))
+                    .cloned()
+                    .collect();
+
+                drop(batch_guard);
+
+                // 1. Execute builtins or emit events for shell commands outside pending_batch lock
+                for cmd in pending_commands_to_run {
+                    let builtin_outcome = ws_root.as_deref().and_then(|workspace_root| {
+                        try_execute_builtin_command(&cmd, Path::new(workspace_root))
+                    });
+
+                    if let Some((result, output, exit_code, refresh_explorer)) = builtin_outcome {
+                        let mut batch_guard = state.pending_batch.lock().unwrap();
+                        if let Some(entry) = batch_guard
+                            .as_mut()
+                            .filter(|entry| entry.turn_generation == batch_generation)
+                        {
+                            if !entry
+                                .batch
+                                .file_results
+                                .iter()
+                                .any(|(c, _)| c.id == cmd.call.id)
                             {
                                 complete_command_immediately(
                                     &app_handle,
-                                    batch,
+                                    &mut entry.batch,
                                     &cmd,
                                     result,
                                     output,
                                     exit_code,
                                     refresh_explorer,
                                 );
-                                continue;
                             }
                         }
+                        continue;
+                    }
 
+                    // Only emit execution start if this batch is still active and unresolved.
+                    let should_emit = {
+                        let batch_guard = state.pending_batch.lock().unwrap();
+                        batch_guard.as_ref().is_some_and(|entry| {
+                            entry.turn_generation == batch_generation
+                                && !entry
+                                    .batch
+                                    .file_results
+                                    .iter()
+                                    .any(|(c, _)| c.id == cmd.call.id)
+                        })
+                    };
+                    if should_emit {
                         let command_id = format!("cmd-{}", cmd.call.id);
                         eprintln!(
                             "[COMMAND EXEC] Emitting command-execution-started for: {}",
@@ -823,21 +977,7 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
                     }
                 }
 
-                // Commands will complete asynchronously via terminal
-                // Results will be submitted via submit_command_result command
-                // Don't add to file_results here - wait for terminal completion
-
-                // 2. Collect confirmed generic tools to execute outside the pending_batch lock
-                // so concurrent stop_generation / inspection calls are never blocked.
-                let pending_confirms_to_run: Vec<_> = batch
-                    .confirms
-                    .iter()
-                    .filter(|conf| !batch.file_results.iter().any(|(c, _)| c.id == conf.call.id))
-                    .cloned()
-                    .collect();
-
-                drop(batch_guard);
-
+                // 2. Execute confirmed generic tools outside the pending_batch lock
                 let mut confirm_results = Vec::with_capacity(pending_confirms_to_run.len());
                 for conf in pending_confirms_to_run {
                     let active_file = state.active_file.lock().unwrap().clone();
@@ -955,20 +1095,6 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
 pub async fn approve_tool_decision<R: Runtime>(decision: String, app_handle: tauri::AppHandle<R>) {
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let approved = decision == "approve_once" || decision == "approve_always";
-        let state = app_handle.state::<AppState>();
-
-        if decision == "approve_always" {
-            let mut cache = state.approved_command_roots.lock().unwrap();
-            let batch_guard = state.pending_batch.lock().unwrap();
-            if let Some(entry) = batch_guard.as_ref() {
-                for cmd in &entry.batch.commands {
-                    if let Some(root) = extract_root_command(&cmd.command) {
-                        cache.insert(root);
-                    }
-                }
-            }
-        }
-
         approve_tool(approved, app_handle);
     })
     .await
@@ -1008,9 +1134,10 @@ pub async fn approve_single_command<R: Runtime>(
                 .map(|p| p.to_string_lossy().to_string())
         };
 
-        {
+        let approved_cmd = {
             let mut batch_guard = state.pending_batch.lock().unwrap();
             if let Some(entry) = batch_guard.as_mut() {
+                let batch_generation = entry.turn_generation;
                 let batch = &mut entry.batch;
                 // Find the command by call_id
                 if let Some(cmd) = batch
@@ -1022,53 +1149,7 @@ pub async fn approve_single_command<R: Runtime>(
                     // Check if result already exists
                     if !batch.file_results.iter().any(|(c, _)| c.id == call_id) {
                         if approved {
-                            let completed_immediately = if let Some(workspace_root) = ws_root.as_deref() {
-                                if let Some((result, output, exit_code, refresh_explorer)) =
-                                    try_execute_builtin_command(&cmd, Path::new(workspace_root))
-                                {
-                                    complete_command_immediately(
-                                        &app_handle,
-                                        batch,
-                                        &cmd,
-                                        result,
-                                        output,
-                                        exit_code,
-                                        refresh_explorer,
-                                    );
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-
-                            if !completed_immediately {
-                                eprintln!(
-                                    "[SINGLE APPROVAL] User APPROVED command: {}",
-                                    cmd.command
-                                );
-                                // Emit event for this specific command to be executed
-                                let command_id = format!("cmd-{}", cmd.call.id);
-                                let _ = app_handle.emit(
-                                    crate::events::event_names::COMMAND_EXECUTION_STARTED,
-                                    crate::events::CommandExecutionStartedPayload {
-                                        command_id,
-                                        call_id: cmd.call.id.clone(),
-                                        command: cmd.command.clone(),
-                                        program: cmd.command_spec.program.clone(),
-                                        args: if cmd.command_spec.args.is_empty() {
-                                            None
-                                        } else {
-                                            Some(cmd.command_spec.args.clone())
-                                        },
-                                        shell: Some(cmd.command_spec.shell),
-                                        cwd: cmd.cwd.clone(),
-                                        blocking: cmd.blocking,
-                                        wait_ms_before_async: cmd.wait_ms_before_async,
-                                    },
-                                );
-                            }
+                            Some((batch_generation, cmd))
                         } else {
                             eprintln!("[SINGLE APPROVAL] User SKIPPED command: {}", cmd.command);
                             // Add skip result immediately
@@ -1093,8 +1174,72 @@ pub async fn approve_single_command<R: Runtime>(
                                     skipped: true,
                                 },
                             );
+                            None
                         }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((batch_generation, cmd)) = approved_cmd {
+            let builtin_outcome = ws_root.as_deref().and_then(|workspace_root| {
+                try_execute_builtin_command(&cmd, Path::new(workspace_root))
+            });
+
+            if let Some((result, output, exit_code, refresh_explorer)) = builtin_outcome {
+                let mut batch_guard = state.pending_batch.lock().unwrap();
+                if let Some(entry) = batch_guard
+                    .as_mut()
+                    .filter(|entry| entry.turn_generation == batch_generation)
+                {
+                    if !entry.batch.file_results.iter().any(|(c, _)| c.id == call_id) {
+                        complete_command_immediately(
+                            &app_handle,
+                            &mut entry.batch,
+                            &cmd,
+                            result,
+                            output,
+                            exit_code,
+                            refresh_explorer,
+                        );
+                    }
+                }
+            } else {
+                let should_emit = {
+                    let batch_guard = state.pending_batch.lock().unwrap();
+                    batch_guard.as_ref().is_some_and(|entry| {
+                        entry.turn_generation == batch_generation
+                            && !entry.batch.file_results.iter().any(|(c, _)| c.id == call_id)
+                    })
+                };
+                if should_emit {
+                    eprintln!("[SINGLE APPROVAL] User APPROVED command: {}", cmd.command);
+                    // Emit event for this specific command to be executed
+                    let command_id = format!("cmd-{}", cmd.call.id);
+                    let _ = app_handle.emit(
+                        crate::events::event_names::COMMAND_EXECUTION_STARTED,
+                        crate::events::CommandExecutionStartedPayload {
+                            command_id,
+                            call_id: cmd.call.id.clone(),
+                            command: cmd.command.clone(),
+                            program: cmd.command_spec.program.clone(),
+                            args: if cmd.command_spec.args.is_empty() {
+                                None
+                            } else {
+                                Some(cmd.command_spec.args.clone())
+                            },
+                            shell: Some(cmd.command_spec.shell),
+                            cwd: cmd.cwd.clone(),
+                            blocking: cmd.blocking,
+                            wait_ms_before_async: cmd.wait_ms_before_async,
+                        },
+                    );
                 }
             }
         }
@@ -1194,7 +1339,7 @@ pub fn submit_command_result(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_simple_builtin_command, try_execute_builtin_command};
+    use super::{parse_simple_builtin_command, strip_ansi_codes, try_execute_builtin_command};
     use crate::ai_workflow::{CommandSpec, PendingCommand};
     use crate::protocol::{ToolCall, ToolFunction};
     use std::fs;
@@ -1233,6 +1378,44 @@ mod tests {
         );
         assert_eq!(parse_simple_builtin_command("cat foo | grep bar"), None);
         assert_eq!(parse_simple_builtin_command("cat 'foo bar'"), None);
+        assert_eq!(parse_simple_builtin_command("rm *.tmp"), None);
+        assert_eq!(parse_simple_builtin_command("ls src/*.rs"), None);
+        assert_eq!(parse_simple_builtin_command("ls src/file?.rs"), None);
+        assert_eq!(parse_simple_builtin_command("ls src/[ab].rs"), None);
+        assert_eq!(parse_simple_builtin_command("ls ~/notes"), None);
+        assert_eq!(parse_simple_builtin_command("cat foo\\ bar"), None);
+        assert_eq!(parse_simple_builtin_command("ls # comment"), None);
+    }
+
+    #[test]
+    fn strip_ansi_codes_preserves_compiler_errors_log_tags_brackets_and_timings() {
+        let raw = "\x1b[1;31merror[E0308]\x1b[0m: mismatched types\n\
+[INFO] starting\n\
+[ERROR] boom\n\
+[PASS] ok\n\
+#[test]\n\
+let value = items[idx];\n\
+completed in [100ms] and [250ms] ([2m], [10KB])";
+        let cleaned = strip_ansi_codes(raw);
+        assert!(cleaned.contains("error[E0308]: mismatched types"), "{cleaned}");
+        assert!(cleaned.contains("[INFO] starting"), "{cleaned}");
+        assert!(cleaned.contains("[ERROR] boom"), "{cleaned}");
+        assert!(cleaned.contains("[PASS] ok"), "{cleaned}");
+        assert!(cleaned.contains("#[test]"), "{cleaned}");
+        assert!(cleaned.contains("let value = items[idx];"), "{cleaned}");
+        assert!(
+            cleaned.contains("completed in [100ms] and [250ms] ([2m], [10KB])"),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_codes_still_strips_real_and_orphaned_sgr_sequences() {
+        assert_eq!(strip_ansi_codes("\x1b[32mPASS\x1b[0m"), "PASS");
+        assert_eq!(strip_ansi_codes("[32mPASS[0m"), "PASS");
+        assert_eq!(strip_ansi_codes("[38;5;4mblue[39;49m"), "blue");
+        assert_eq!(strip_ansi_codes("[1;31merror[E0308][0m"), "error[E0308]");
+        assert_eq!(strip_ansi_codes("[?25l[2Kdone[?25h"), "done");
     }
 
     #[test]
@@ -1433,5 +1616,53 @@ mod tests {
         assert!(!result.success);
         assert_eq!(exit_code, 1);
         assert!(!root.path().join("outside_mkdir").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_rm_and_mv_operate_on_in_workspace_symlinks_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let workspace = dir.path();
+
+        let real_dir = workspace.join("real_dir");
+        fs::create_dir_all(&real_dir).expect("create real_dir");
+        fs::write(real_dir.join("keep.txt"), "precious").expect("write keep.txt");
+        let dir_link = workspace.join("dir_link");
+        symlink(&real_dir, &dir_link).expect("create dir_link");
+
+        // `rm -r dir_link` must unlink only the symlink and preserve `real_dir`!
+        let rm_link = make_pending_shell_command("rm -r dir_link");
+        let (result, _output, exit_code, _) =
+            try_execute_builtin_command(&rm_link, workspace).expect("builtin result");
+        assert!(result.success, "rm -r dir_link failed: {:?}", result.error);
+        assert_eq!(exit_code, 0);
+        assert!(fs::symlink_metadata(&dir_link).is_err());
+        assert!(real_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(real_dir.join("keep.txt")).expect("keep.txt preserved"),
+            "precious"
+        );
+
+        let real_file = workspace.join("real_file.txt");
+        fs::write(&real_file, "stay put").expect("write real_file");
+        let file_link = workspace.join("file_link");
+        symlink(&real_file, &file_link).expect("create file_link");
+
+        // `mv file_link renamed_link` must rename the symlink, NOT move real_file!
+        let mv_link = make_pending_shell_command("mv file_link renamed_link");
+        let (result, _output, exit_code, _) =
+            try_execute_builtin_command(&mv_link, workspace).expect("builtin result");
+        assert!(result.success, "mv file_link failed: {:?}", result.error);
+        assert_eq!(exit_code, 0);
+        assert!(real_file.exists(), "target file must remain at original path");
+        assert!(fs::symlink_metadata(&file_link).is_err());
+        assert!(
+            fs::symlink_metadata(workspace.join("renamed_link"))
+                .expect("renamed_link exists")
+                .file_type()
+                .is_symlink()
+        );
     }
 }

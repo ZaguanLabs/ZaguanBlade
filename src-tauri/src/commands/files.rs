@@ -101,18 +101,13 @@ pub async fn open_workspace_logic(
     crate::blade_event_scheduler::queue_refresh_explorer(app_handle);
     crate::startup::connect_remembered_integrations(app_handle);
 
-    if state
+    // Unconditionally initialize/refresh the Symbols Index via startup::refresh_symbols_index
+    // so both Welcome-screen opens and workspace switches get IndexStatus progress events
+    // and index_policy::stopping coordination.
+    state
         .startup_services_started
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        let blocking_app_handle = app_handle.clone();
-        tokio::task::spawn_blocking(move || {
-            let state = blocking_app_handle.state::<AppState>();
-            if let Ok(language_service) = state.language_service() {
-                let _ = language_service.index_directory(".");
-            }
-        });
-    }
+        .store(true, std::sync::atomic::Ordering::Release);
+    crate::startup::refresh_symbols_index(app_handle);
 
     Ok(())
 }
