@@ -39,15 +39,24 @@ pub(super) const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 
 /// Transport failures the SDK reduces to an opaque error, recorded where they
 /// are observed so the UI can show an actionable reason.
+///
+/// `budget_exhausted` is a permanent session-lifetime latch; `frame_exceeded`,
+/// `auth_required`, and `unreachable` are per-request signals cleared whenever
+/// a subsequent HTTP exchange succeeds (e.g., after transparent OAuth refresh
+/// or SSE reconnect).
 #[derive(Default)]
 pub struct Signals {
-    exceeded: AtomicBool,
+    budget_exhausted: AtomicBool,
+    frame_exceeded: AtomicBool,
     auth_required: AtomicBool,
     unreachable: AtomicBool,
 }
 impl Signals {
-    pub(super) fn exceeded(&self) {
-        self.exceeded.store(true, Ordering::Release);
+    pub(super) fn budget_exhausted(&self) {
+        self.budget_exhausted.store(true, Ordering::Release);
+    }
+    pub(super) fn frame_exceeded(&self) {
+        self.frame_exceeded.store(true, Ordering::Release);
     }
     pub(super) fn auth_required(&self) {
         self.auth_required.store(true, Ordering::Release);
@@ -55,8 +64,27 @@ impl Signals {
     pub(super) fn unreachable(&self) {
         self.unreachable.store(true, Ordering::Release);
     }
+    pub(super) fn clear_transient(&self) {
+        self.frame_exceeded.store(false, Ordering::Release);
+        self.auth_required.store(false, Ordering::Release);
+        self.unreachable.store(false, Ordering::Release);
+    }
+    pub(super) fn on_http_response(&self, status: reqwest::StatusCode) {
+        self.unreachable.store(false, Ordering::Release);
+        if !matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            self.auth_required.store(false, Ordering::Release);
+        }
+    }
+    pub(super) fn is_budget_exhausted(&self) -> bool {
+        self.budget_exhausted.load(Ordering::Acquire)
+    }
     pub(super) fn error(&self) -> RuntimeError {
-        if self.exceeded.load(Ordering::Acquire) {
+        if self.budget_exhausted.load(Ordering::Acquire)
+            || self.frame_exceeded.load(Ordering::Acquire)
+        {
             RuntimeError::OutputLimit
         } else if self.auth_required.load(Ordering::Acquire) {
             RuntimeError::AuthenticationRequired
@@ -215,7 +243,24 @@ impl McpSession {
                         break Err(RuntimeError::TimedOut);
                     }
                 }
-                result = &mut handle.rx => break result.map_err(|_| self.close_error()).and_then(|result| result.map_err(|_| self.close_error())),
+                result = &mut handle.rx => break match result {
+                    Ok(Ok(server_result)) => Ok(server_result),
+                    Ok(Err(rmcp::ServiceError::McpError(err))) => {
+                        // Standard JSON-RPC protocol rejections (e.g. -32602 Invalid params,
+                        // -32601 Method not found, -32600 Invalid request) happen before tool
+                        // execution on a healthy server. Return a non-fatal InvalidArguments
+                        // error with `sent = false` so the healthy MCP connection is kept alive
+                        // and other tools are not locked out.
+                        let code = err.code.0;
+                        if matches!(code, -32602 | -32601 | -32600) {
+                            sent.store(false, Ordering::Release);
+                            Err(RuntimeError::InvalidArguments)
+                        } else {
+                            Err(self.close_error())
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => Err(self.close_error()),
+                },
             }
         };
         if matches!(
@@ -530,6 +575,10 @@ impl McpSession {
         self.service.is_closed() || self.service.peer().is_transport_closed()
     }
 
+    pub fn is_budget_exhausted(&self) -> bool {
+        self.signals.is_budget_exhausted()
+    }
+
     pub fn close_error(&self) -> RuntimeError {
         self.signals.error()
     }
@@ -553,7 +602,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedReader<R> {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.signals.exceeded.load(Ordering::Acquire) {
+        if self.signals.is_budget_exhausted()
+            || self.signals.frame_exceeded.load(Ordering::Acquire)
+        {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
         let start = buffer.filled().len();
@@ -562,8 +613,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedReader<R> {
                 for byte in &buffer.filled()[start..] {
                     self.total += 1;
                     self.frame += 1;
-                    if self.frame > MAX_FRAME_BYTES || self.total > MAX_SESSION_BYTES {
-                        self.signals.exceeded();
+                    if self.total > MAX_SESSION_BYTES {
+                        self.signals.budget_exhausted();
+                        buffer.set_filled(start);
+                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                    }
+                    if self.frame > MAX_FRAME_BYTES {
+                        self.signals.frame_exceeded();
                         // AsyncRead must not advance the caller's filled bytes on error.
                         buffer.set_filled(start);
                         return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));

@@ -107,10 +107,16 @@ impl PreparedProcess {
             }
             configured.insert(OsString::from(key), OsString::from(&value));
             configured_env.push((key.clone(), value.clone()));
+            #[cfg(windows)]
+            insert_env_case_insensitive(&mut env, OsString::from(key), OsString::from(value));
+            #[cfg(not(windows))]
             env.insert(key.into(), value.into());
         }
-        let executable =
-            resolve_executable(&config.command, &cwd, env.get(&OsString::from("PATH")))?;
+        #[cfg(windows)]
+        let search_path = lookup_env_case_insensitive(&env, "PATH");
+        #[cfg(not(windows))]
+        let search_path = env.get(&OsString::from("PATH"));
+        let executable = resolve_executable(&config.command, &cwd, search_path)?;
         // Bind approval to the resolved launch, secret values, and executable
         // metadata. No raw environment or digest is returned to the webview.
         let metadata =
@@ -151,6 +157,48 @@ impl PreparedProcess {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn insert_env_case_insensitive(
+    env: &mut BTreeMap<OsString, OsString>,
+    key: OsString,
+    value: OsString,
+) {
+    let key_str = key.to_string_lossy();
+    let existing: Vec<OsString> = env
+        .keys()
+        .filter(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&key_str))
+        .cloned()
+        .collect();
+    for old_key in existing {
+        env.remove(&old_key);
+    }
+    env.insert(key, value);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lookup_env_case_insensitive<'a>(
+    env: &'a BTreeMap<OsString, OsString>,
+    name: &str,
+) -> Option<&'a OsString> {
+    env.iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_exe_if_needed(candidate: PathBuf) -> PathBuf {
+    if candidate
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        candidate
+    } else {
+        let mut os = candidate.into_os_string();
+        os.push(".exe");
+        PathBuf::from(os)
+    }
+}
+
 fn resolve_executable(
     command: &str,
     cwd: &Path,
@@ -171,11 +219,7 @@ fn resolve_executable(
     };
     for candidate in candidates {
         #[cfg(windows)]
-        let candidate = if candidate.extension().is_none() {
-            candidate.with_extension("exe")
-        } else {
-            candidate
-        };
+        let candidate = append_exe_if_needed(candidate);
         #[cfg(windows)]
         if !candidate
             .extension()
@@ -233,7 +277,10 @@ impl SupervisedProcess {
         #[cfg(unix)]
         command.wrap(process_wrap::tokio::ProcessGroup::leader());
         #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
+        {
+            command.wrap(process_wrap::tokio::CreationFlags(0x0800_0000));
+            command.wrap(process_wrap::tokio::JobObject);
+        }
         command.wrap(KillOnDrop);
         let mut child = command.spawn().map_err(|_| RuntimeError::LaunchFailed)?;
         // Pipes are guaranteed by the command above. Own the child before taking
@@ -458,5 +505,40 @@ mod tests {
                 .expect("descendant retained pipe after cleanup")
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn windows_exe_and_case_insensitive_env_helpers_preserve_dotted_names_and_deduplicate_keys() {
+        assert_eq!(
+            append_exe_if_needed(PathBuf::from("python3.12")),
+            PathBuf::from("python3.12.exe")
+        );
+        assert_eq!(
+            append_exe_if_needed(PathBuf::from("node.EXE")),
+            PathBuf::from("node.EXE")
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("PATH"), OsString::from("/default"));
+        env.insert(OsString::from("SystemRoot"), OsString::from("C:\\Windows"));
+        insert_env_case_insensitive(
+            &mut env,
+            OsString::from("Path"),
+            OsString::from("C:\\custom\\bin"),
+        );
+        insert_env_case_insensitive(
+            &mut env,
+            OsString::from("SYSTEMROOT"),
+            OsString::from("D:\\Win"),
+        );
+        assert_eq!(env.len(), 2);
+        assert_eq!(
+            lookup_env_case_insensitive(&env, "PATH"),
+            Some(&OsString::from("C:\\custom\\bin"))
+        );
+        assert_eq!(
+            lookup_env_case_insensitive(&env, "systemroot"),
+            Some(&OsString::from("D:\\Win"))
+        );
     }
 }

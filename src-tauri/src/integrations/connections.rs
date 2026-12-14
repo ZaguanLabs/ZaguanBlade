@@ -34,6 +34,61 @@ const MAX_CONNECTIONS: usize = 4;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Minimum spacing of server-initiated rediscovery; further notices coalesce.
 const CHANGE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Periodic fallback interval for full disk policy re-verification even when
+/// file metadata appears unchanged.
+const FALLBACK_POLICY_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                let ino = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.ino()
+                };
+                Self {
+                    exists: true,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    ino,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                ino: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PolicyFilesStamp {
+    integrations: FileStamp,
+    workspace_settings: FileStamp,
+}
+
+pub(super) fn policy_files_stamp(directory: &Path, workspace_root: &Path) -> PolicyFilesStamp {
+    PolicyFilesStamp {
+        integrations: FileStamp::of(&directory.join("integrations.json")),
+        workspace_settings: FileStamp::of(&crate::project_settings::get_settings_path(
+            workspace_root,
+        )),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,13 +220,45 @@ impl Connection {
 }
 
 #[derive(Default)]
+struct RegistryState {
+    entries: HashMap<Uuid, Arc<Connection>>,
+    /// Retiring connections from cancelled/previous workspaces still running
+    /// graceful teardown. Kept tracked for `is_quiet()` / `abort_remaining()`
+    /// without blocking new workspaces from connecting immediately.
+    draining: Vec<Arc<Connection>>,
+}
+
+impl RegistryState {
+    fn retire_cancelled_workspaces(&mut self) {
+        let mut to_retire = Vec::new();
+        for (&id, entry) in &self.entries {
+            if entry.documents.cancellation().is_cancelled() {
+                to_retire.push(id);
+            }
+        }
+        for id in to_retire {
+            if let Some(entry) = self.entries.remove(&id) {
+                entry.stop(None);
+                self.draining.push(entry);
+            }
+        }
+        self.draining.retain(|entry| {
+            entry
+                .status()
+                .map(|status| status.phase.active())
+                .unwrap_or(false)
+        });
+    }
+}
+
+#[derive(Default)]
 pub struct ConnectionRegistry {
-    entries: Mutex<HashMap<Uuid, Arc<Connection>>>,
+    state: Mutex<RegistryState>,
 }
 impl Drop for ConnectionRegistry {
     fn drop(&mut self) {
-        if let Ok(entries) = self.entries.lock() {
-            for connection in entries.values() {
+        if let Ok(state) = self.state.lock() {
+            for connection in state.entries.values().chain(state.draining.iter()) {
                 connection.stop(None);
             }
         }
@@ -186,10 +273,11 @@ impl ConnectionRegistry {
         documents: Arc<DocumentService>,
         cancel: CancellationToken,
         prepared: PreparedTransport,
-        expires: Instant,
+        _expires: Instant,
     ) -> Result<ConnectionStatus, RuntimeError> {
-        let mut entries = self.entries.lock().map_err(|_| RuntimeError::Busy)?;
-        if entries.get(&definition.id).is_some_and(|entry| {
+        let mut state = self.state.lock().map_err(|_| RuntimeError::Busy)?;
+        state.retire_cancelled_workspaces();
+        if state.entries.get(&definition.id).is_some_and(|entry| {
             entry
                 .status()
                 .map(|status| status.phase.active())
@@ -197,7 +285,8 @@ impl ConnectionRegistry {
         }) {
             return Err(RuntimeError::Busy);
         }
-        if entries
+        if state
+            .entries
             .values()
             .filter(|entry| {
                 entry
@@ -210,8 +299,8 @@ impl ConnectionRegistry {
         {
             return Err(RuntimeError::Busy);
         }
-        if entries.len() >= 128 {
-            entries.retain(|_, entry| {
+        if state.entries.len() >= 128 {
+            state.entries.retain(|_, entry| {
                 entry
                     .status()
                     .map(|status| status.phase.active())
@@ -248,14 +337,10 @@ impl ConnectionRegistry {
                 catalog: None,
             }),
         });
-        entries.insert(connection.definition.id, connection.clone());
-        let worker = tokio::spawn(run(
-            connection.clone(),
-            directory,
-            prepared,
-            receiver,
-            expires,
-        ));
+        state
+            .entries
+            .insert(connection.definition.id, connection.clone());
+        let worker = tokio::spawn(run(connection.clone(), directory, prepared, receiver));
         *connection
             .worker
             .lock()
@@ -264,25 +349,33 @@ impl ConnectionRegistry {
     }
 
     pub fn stop_all(&self) {
-        if let Ok(entries) = self.entries.lock() {
-            for entry in entries.values() {
+        if let Ok(state) = self.state.lock() {
+            for entry in state.entries.values().chain(state.draining.iter()) {
                 entry.stop(None);
             }
         }
     }
     pub fn is_quiet(&self) -> bool {
-        self.entries
+        self.state
             .lock()
-            .map(|entries| {
-                entries
+            .map(|mut state| {
+                state.draining.retain(|entry| {
+                    entry
+                        .status()
+                        .map(|status| status.phase.active())
+                        .unwrap_or(false)
+                });
+                state
+                    .entries
                     .values()
+                    .chain(state.draining.iter())
                     .all(|entry| entry.status().is_ok_and(|status| !status.phase.active()))
             })
             .unwrap_or(false)
     }
     pub fn abort_remaining(&self) {
-        if let Ok(entries) = self.entries.lock() {
-            for entry in entries.values() {
+        if let Ok(state) = self.state.lock() {
+            for entry in state.entries.values().chain(state.draining.iter()) {
                 if entry.status().is_ok_and(|status| status.phase.active()) {
                     entry.stop(None);
                     if let Ok(worker) = entry.worker.lock() {
@@ -302,8 +395,9 @@ impl ConnectionRegistry {
         if documents.cancellation().is_cancelled() {
             return Err(RuntimeError::WorkspaceChanged);
         }
-        let entries = self.entries.lock().map_err(|_| RuntimeError::Busy)?;
-        let mut statuses = entries
+        let state = self.state.lock().map_err(|_| RuntimeError::Busy)?;
+        let mut statuses = state
+            .entries
             .values()
             .filter(|entry| entry.documents.identity() == documents.identity())
             .map(|entry| entry.status())
@@ -317,8 +411,9 @@ impl ConnectionRegistry {
         integration: Uuid,
         documents: &DocumentService,
     ) -> Result<Option<ConnectionStatus>, RuntimeError> {
-        let entries = self.entries.lock().map_err(|_| RuntimeError::Busy)?;
-        entries
+        let state = self.state.lock().map_err(|_| RuntimeError::Busy)?;
+        state
+            .entries
             .get(&integration)
             .filter(|entry| entry.documents.identity() == documents.identity())
             .map(|entry| entry.status())
@@ -333,8 +428,9 @@ impl ConnectionRegistry {
         if documents.cancellation().is_cancelled() {
             return Err(RuntimeError::WorkspaceChanged);
         }
-        let entries = self.entries.lock().map_err(|_| RuntimeError::Busy)?;
-        entries
+        let state = self.state.lock().map_err(|_| RuntimeError::Busy)?;
+        state
+            .entries
             .values()
             .find(|entry| {
                 entry
@@ -350,8 +446,8 @@ impl ConnectionRegistry {
         Ok(())
     }
     pub fn cancel_request(&self, id: Uuid) {
-        if let Ok(entries) = self.entries.lock() {
-            for entry in entries.values() {
+        if let Ok(state) = self.state.lock() {
+            for entry in state.entries.values().chain(state.draining.iter()) {
                 if entry
                     .status()
                     .is_ok_and(|status| status.connection_id == id)
@@ -362,8 +458,8 @@ impl ConnectionRegistry {
         }
     }
     pub fn invalidate_secret(&self, integration: Uuid) {
-        if let Ok(entries) = self.entries.lock() {
-            if let Some(entry) = entries.get(&integration) {
+        if let Ok(state) = self.state.lock() {
+            if let Some(entry) = state.entries.get(&integration) {
                 entry.stop(Some(RuntimeError::ConfigChanged));
             }
         }
@@ -371,8 +467,8 @@ impl ConnectionRegistry {
     /// Run on a blocking worker after durable settings writes. The actor also
     /// checks independently, so external edits don't depend on an open Settings UI.
     pub fn reconcile(&self, directory: &Path) {
-        let entries: Vec<_> = match self.entries.lock() {
-            Ok(entries) => entries.values().cloned().collect(),
+        let entries: Vec<_> = match self.state.lock() {
+            Ok(state) => state.entries.values().cloned().collect(),
             Err(_) => return,
         };
         for entry in entries {
@@ -479,7 +575,10 @@ impl ConnectionRegistry {
         documents: &DocumentService,
         uri: String,
     ) -> Result<ResourceRead, RuntimeError> {
-        if uri.is_empty() || uri.len() > super::uri_template::MAX_TEMPLATE_BYTES {
+        if uri.is_empty()
+            || uri.len() > super::uri_template::MAX_TEMPLATE_BYTES
+            || super::resources::has_control_chars(&uri)
+        {
             return Err(RuntimeError::InvalidArguments);
         }
         self.session_operation(id, documents, |slot, response| {
@@ -747,12 +846,24 @@ impl Drop for FinishGuard {
     }
 }
 
+fn fatal_session_error(error: RuntimeError, session: &McpSession) -> Option<RuntimeError> {
+    if matches!(
+        error,
+        RuntimeError::AuthenticationRequired | RuntimeError::ServerUnreachable
+    ) || (error == RuntimeError::OutputLimit && session.is_budget_exhausted())
+        || session.is_closed()
+    {
+        Some(error)
+    } else {
+        None
+    }
+}
+
 async fn run(
     connection: Arc<Connection>,
     directory: std::path::PathBuf,
     prepared: PreparedTransport,
     mut commands: mpsc::Receiver<Command>,
-    expires: Instant,
 ) {
     let _finished = FinishGuard(connection.clone());
     let workspace_cancel = connection.documents.cancellation();
@@ -762,9 +873,6 @@ async fn run(
         verify(&directory, &connection).await?;
         if connection.cancel.is_cancelled() || workspace_cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
-        }
-        if expires <= Instant::now() {
-            return Err(RuntimeError::ApprovalExpired);
         }
         let opened = match &prepared {
             PreparedTransport::Process(prepared) => {
@@ -800,6 +908,9 @@ async fn run(
             tokio::pin!(watch);
             let mut stale = false;
             let mut next_refresh = tokio::time::Instant::now();
+            let mut last_policy_stamp =
+                policy_files_stamp(&directory, connection.documents.workspace_root());
+            let mut last_policy_verify = Instant::now();
             let rediscover = || async {
                 verify(&directory, &connection).await?;
                 let catalog = active.discover(connection.definition.id).await?;
@@ -811,7 +922,14 @@ async fn run(
                     tokio::select! {
                         _ = interval.tick() => {
                             if active.is_closed() { return Err(active.close_error()); }
-                            tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
+                            let current_stamp = policy_files_stamp(&directory, connection.documents.workspace_root());
+                            if current_stamp != last_policy_stamp
+                                || last_policy_verify.elapsed() >= FALLBACK_POLICY_CHECK_INTERVAL
+                            {
+                                tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
+                                last_policy_stamp = current_stamp;
+                                last_policy_verify = Instant::now();
+                            }
                         }
                         _ = &mut watch => {}
                         _ = active.tools_changed(), if !stale => {
@@ -833,25 +951,33 @@ async fn run(
                                 Command::ListResources(_slot, response) => {
                                     tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
                                     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, active.list_resources()).await.unwrap_or(Err(RuntimeError::TimedOut));
+                                    let fatal = result.as_ref().err().copied().and_then(|err| fatal_session_error(err, active));
                                     let _ = response.send(result);
+                                    if let Some(err) = fatal { return Err(err); }
                                     continue;
                                 }
                                 Command::ReadResource(_slot, uri, response) => {
                                     tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
                                     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, active.read_resource(uri)).await.unwrap_or(Err(RuntimeError::TimedOut));
+                                    let fatal = result.as_ref().err().copied().and_then(|err| fatal_session_error(err, active));
                                     let _ = response.send(result);
+                                    if let Some(err) = fatal { return Err(err); }
                                     continue;
                                 }
                                 Command::ListPrompts(_slot, response) => {
                                     tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
                                     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, active.list_prompts()).await.unwrap_or(Err(RuntimeError::TimedOut));
+                                    let fatal = result.as_ref().err().copied().and_then(|err| fatal_session_error(err, active));
                                     let _ = response.send(result);
+                                    if let Some(err) = fatal { return Err(err); }
                                     continue;
                                 }
                                 Command::GetPrompt(_slot, name, arguments, response) => {
                                     tokio::time::timeout(DISCOVERY_TIMEOUT, verify(&directory, &connection)).await.map_err(|_| RuntimeError::TimedOut)??;
                                     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, active.get_prompt(name, arguments)).await.unwrap_or(Err(RuntimeError::TimedOut));
+                                    let fatal = result.as_ref().err().copied().and_then(|err| fatal_session_error(err, active));
                                     let _ = response.send(result);
+                                    if let Some(err) = fatal { return Err(err); }
                                     continue;
                                 }
                                 Command::Refresh(slot) => slot,

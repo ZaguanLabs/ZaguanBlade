@@ -110,10 +110,13 @@ pub struct IntegrationRuntime {
     pub(super) shutting_down: AtomicBool,
     pub(super) permissions: super::permissions::PermissionRegistry,
     pub(super) invoking: Arc<tokio::sync::Semaphore>,
-    /// The one interactive OAuth sign-in that may run at a time.
-    signing_in: Mutex<Option<(Uuid, CancellationToken)>>,
+    /// The one interactive OAuth sign-in that may run at a time: (attempt, integration, cancel).
+    signing_in: Mutex<Option<(Uuid, Uuid, CancellationToken)>>,
     pub agents: Arc<super::agent_sessions::AgentSessions>,
     trust: LaunchTrust,
+    /// Signalled whenever in-app credentials or integration settings change so
+    /// agent policy watchers wake immediately without 1Hz OS keyring polling.
+    policy_notify: Arc<tokio::sync::Notify>,
 }
 
 impl IntegrationRuntime {
@@ -130,15 +133,24 @@ impl IntegrationRuntime {
             invoking: Arc::new(tokio::sync::Semaphore::new(4)),
             signing_in: Mutex::new(None),
             agents: Default::default(),
+            policy_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// The saved URL and OAuth settings of a Streamable HTTP server that signs in.
+    /// The saved URL, OAuth settings, and non-auth configured headers of a
+    /// Streamable HTTP server that signs in.
     fn oauth_target(
         &self,
         integration: Uuid,
         revision: Option<&str>,
-    ) -> Result<(String, super::config::OAuthSettings), RuntimeError> {
+    ) -> Result<
+        (
+            String,
+            super::config::OAuthSettings,
+            Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+        ),
+        RuntimeError,
+    > {
         let snapshot = IntegrationStore::new(self.directory.clone())
             .load()
             .map_err(|_| RuntimeError::ConfigChanged)?;
@@ -156,10 +168,36 @@ impl IntegrationRuntime {
                 transport:
                     super::config::McpTransport::StreamableHttp {
                         url,
+                        headers,
                         oauth: Some(settings),
-                        ..
                     },
-            }) => Ok((url, settings)),
+            }) => {
+                let mut extra_headers = Vec::new();
+                for (name, value) in &headers {
+                    if super::http::reserved_header(name)
+                        || name.eq_ignore_ascii_case("authorization")
+                    {
+                        continue;
+                    }
+                    let Ok(header_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    else {
+                        continue;
+                    };
+                    let raw = match value {
+                        super::config::ConfigValue::Text { value } => Some(value.clone()),
+                        super::config::ConfigValue::Secret { name } => {
+                            self.secrets.get(integration, name).ok().flatten()
+                        }
+                    };
+                    if let Some(raw) = raw {
+                        if let Ok(mut header_value) = reqwest::header::HeaderValue::from_str(&raw) {
+                            header_value.set_sensitive(true);
+                            extra_headers.push((header_name, header_value));
+                        }
+                    }
+                }
+                Ok((url, settings, extra_headers))
+            }
             Some(_) => Err(RuntimeError::OAuthUnsupported),
             None => Err(RuntimeError::ConfigChanged),
         }
@@ -175,6 +213,22 @@ impl IntegrationRuntime {
         open: impl FnOnce(&str) -> Result<(), RuntimeError>,
         texts: super::oauth::CallbackPage,
     ) -> Result<(), RuntimeError> {
+        struct SignInGuard<'a> {
+            slot: &'a Mutex<Option<(Uuid, Uuid, CancellationToken)>>,
+            attempt: Uuid,
+            cancel: CancellationToken,
+        }
+        impl Drop for SignInGuard<'_> {
+            fn drop(&mut self) {
+                self.cancel.cancel();
+                if let Ok(mut active) = self.slot.lock() {
+                    if active.as_ref().is_some_and(|(id, _, _)| *id == self.attempt) {
+                        *active = None;
+                    }
+                }
+            }
+        }
+
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(RuntimeError::Cancelled);
         }
@@ -186,22 +240,28 @@ impl IntegrationRuntime {
         {
             return Err(RuntimeError::IntegrationDisabled);
         }
-        let (url, settings) = self.oauth_target(integration, Some(&revision))?;
+        let (url, settings, extra_headers) = self.oauth_target(integration, Some(&revision))?;
         let cancel = CancellationToken::new();
         let attempt = Uuid::new_v4();
         {
             let mut active = self.signing_in.lock().map_err(|_| RuntimeError::Busy)?;
             if active
                 .as_ref()
-                .is_some_and(|(_, active)| !active.is_cancelled())
+                .is_some_and(|(_, _, active)| !active.is_cancelled())
             {
                 return Err(RuntimeError::Busy);
             }
-            *active = Some((attempt, cancel.clone()));
+            *active = Some((attempt, integration, cancel.clone()));
         }
+        let _guard = SignInGuard {
+            slot: &self.signing_in,
+            attempt,
+            cancel: cancel.clone(),
+        };
         let result = super::oauth::sign_in(
             &url,
             &settings,
+            &extra_headers,
             integration,
             self.secrets.clone(),
             open,
@@ -209,11 +269,7 @@ impl IntegrationRuntime {
             &cancel,
         )
         .await;
-        if let Ok(mut active) = self.signing_in.lock() {
-            if active.as_ref().is_some_and(|(id, _)| *id == attempt) {
-                *active = None;
-            }
-        }
+        drop(_guard);
         if result.is_ok() {
             self.credentials_changed(integration);
         }
@@ -221,7 +277,7 @@ impl IntegrationRuntime {
     }
 
     pub fn cancel_sign_in(&self) {
-        if let Some((_, cancel)) = self
+        if let Some((_, _, cancel)) = self
             .signing_in
             .lock()
             .ok()
@@ -232,6 +288,18 @@ impl IntegrationRuntime {
     }
 
     pub async fn sign_out(&self, integration: Uuid) -> Result<(), RuntimeError> {
+        // Cancel any in-flight sign-in for this integration before erasing so
+        // its token exchange cannot write credentials back after sign-out.
+        if let Ok(mut active) = self.signing_in.lock() {
+            if active
+                .as_ref()
+                .is_some_and(|(_, active_integration, _)| *active_integration == integration)
+            {
+                if let Some((_, _, cancel)) = active.take() {
+                    cancel.cancel();
+                }
+            }
+        }
         super::oauth::sign_out(self.secrets.clone(), integration).await?;
         self.credentials_changed(integration);
         Ok(())
@@ -240,14 +308,15 @@ impl IntegrationRuntime {
     /// Whether the saved server has stored tokens for its current URL.
     pub fn signed_in(&self, integration: Uuid) -> Result<bool, RuntimeError> {
         match self.oauth_target(integration, None) {
-            Ok((url, _)) => super::oauth::signed_in(self.secrets.as_ref(), integration, &url),
+            Ok((url, _, _)) => super::oauth::signed_in(self.secrets.as_ref(), integration, &url),
             Err(RuntimeError::OAuthUnsupported) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    fn resolve(
+    fn resolve_from_snapshot(
         &self,
+        snapshot: &super::store::ConfigSnapshot,
         integration: Uuid,
         revision: &str,
         documents: &DocumentService,
@@ -255,9 +324,6 @@ impl IntegrationRuntime {
         if documents.cancellation().is_cancelled() {
             return Err(RuntimeError::WorkspaceChanged);
         }
-        let snapshot = IntegrationStore::new(self.directory.clone())
-            .load()
-            .map_err(|_| RuntimeError::ConfigChanged)?;
         if snapshot.revision != revision {
             return Err(RuntimeError::ConfigChanged);
         }
@@ -281,6 +347,47 @@ impl IntegrationRuntime {
         ))
     }
 
+    fn resolve(
+        &self,
+        integration: Uuid,
+        revision: &str,
+        documents: &DocumentService,
+    ) -> Result<(PreparedTransport, bool), RuntimeError> {
+        if documents.cancellation().is_cancelled() {
+            return Err(RuntimeError::WorkspaceChanged);
+        }
+        let snapshot = IntegrationStore::new(self.directory.clone())
+            .load()
+            .map_err(|_| RuntimeError::ConfigChanged)?;
+        self.resolve_from_snapshot(&snapshot, integration, revision, documents)
+    }
+
+    fn forwarding_from_snapshot(
+        &self,
+        snapshot: &super::store::ConfigSnapshot,
+        workspace: &super::config::WorkspaceIntegrationSettings,
+        integration: Uuid,
+        revision: &str,
+        documents: &DocumentService,
+    ) -> Result<Forwarding, RuntimeError> {
+        if snapshot.revision != revision {
+            return Err(RuntimeError::ConfigChanged);
+        }
+        let agent = snapshot
+            .config
+            .entries
+            .iter()
+            .find(|entry| entry.id == integration)
+            .ok_or(RuntimeError::ConfigChanged)?;
+        Ok(acp_forward::plan(
+            &snapshot.config,
+            agent,
+            workspace,
+            documents.workspace_root(),
+            &self.secrets,
+        ))
+    }
+
     /// The MCP servers the agent is given, from the configuration at
     /// `revision` and this workspace's overrides.
     fn forwarding(
@@ -292,23 +399,8 @@ impl IntegrationRuntime {
         let snapshot = IntegrationStore::new(self.directory.clone())
             .load()
             .map_err(|_| RuntimeError::ConfigChanged)?;
-        if snapshot.revision != revision {
-            return Err(RuntimeError::ConfigChanged);
-        }
-        let agent = snapshot
-            .config
-            .entries
-            .iter()
-            .find(|entry| entry.id == integration)
-            .ok_or(RuntimeError::ConfigChanged)?;
         let workspace = connections::read_workspace_settings(documents)?;
-        Ok(acp_forward::plan(
-            &snapshot.config,
-            agent,
-            &workspace,
-            documents.workspace_root(),
-            &self.secrets,
-        ))
+        self.forwarding_from_snapshot(&snapshot, &workspace, integration, revision, documents)
     }
 
     pub fn prepare(
@@ -414,9 +506,7 @@ impl IntegrationRuntime {
             if agent_fingerprint(&prepared, &forwarding) != approval.fingerprint {
                 return Err(RuntimeError::ConfigChanged);
             }
-            if expires.is_some_and(|expires| expires <= Instant::now()) {
-                return Err(RuntimeError::ApprovalExpired);
-            }
+            let _ = expires;
             if cancel.is_cancelled() {
                 return Err(RuntimeError::Cancelled);
             }
@@ -552,7 +642,7 @@ impl IntegrationRuntime {
                     .lock()
                     .map(|requests| requests.running.is_empty())
                     .unwrap_or(false);
-                if requests_done && self.connections.is_quiet() {
+                if requests_done && self.connections.is_quiet() && self.agents.is_quiet() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -563,8 +653,9 @@ impl IntegrationRuntime {
             .is_err()
         {
             self.connections.abort_remaining();
+            self.agents.abort_remaining();
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                while !self.connections.is_quiet() {
+                while !self.connections.is_quiet() || !self.agents.is_quiet() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -573,6 +664,7 @@ impl IntegrationRuntime {
     }
 
     pub fn credentials_changed(&self, integration: Uuid) {
+        self.policy_notify.notify_waiters();
         if let Ok(mut requests) = self.requests.lock() {
             requests.pending.retain(|_, ticket| {
                 if ticket.integration == integration {
@@ -603,6 +695,7 @@ impl IntegrationRuntime {
     }
 
     pub fn reconcile_connections(&self) {
+        self.policy_notify.notify_waiters();
         self.connections.reconcile(&self.directory);
         if let Some(live) = self.agents.current() {
             if self.check_agent_policy(&live).is_err() {
@@ -651,12 +744,35 @@ impl IntegrationRuntime {
             return Ok(());
         };
         let documents = &launch.documents;
-        agent_policy(&self.directory, documents, live.integration)?;
+        if documents.cancellation().is_cancelled() {
+            return Err(RuntimeError::WorkspaceChanged);
+        }
+        // Load integrations.json and workspace settings ONCE per check.
         let saved = IntegrationStore::new(self.directory.clone())
             .load()
             .map_err(|_| RuntimeError::PolicyUnavailable)?;
-        let (prepared, _) = self.resolve(live.integration, &saved.revision, documents)?;
-        let forwarding = self.forwarding(live.integration, &saved.revision, documents)?;
+        let workspace = connections::read_workspace_settings(documents)?;
+        let entry = saved
+            .config
+            .entries
+            .iter()
+            .find(|entry| entry.id == live.integration)
+            .ok_or(RuntimeError::ConfigChanged)?;
+        if !matches!(entry.connection, ConnectionConfig::Acp { .. }) {
+            return Err(RuntimeError::UnsupportedTransport);
+        }
+        if !saved.config.protocol_enabled(&entry.connection) || !workspace.allows(entry) {
+            return Err(RuntimeError::IntegrationDisabled);
+        }
+        let (prepared, _) =
+            self.resolve_from_snapshot(&saved, live.integration, &saved.revision, documents)?;
+        let forwarding = self.forwarding_from_snapshot(
+            &saved,
+            &workspace,
+            live.integration,
+            &saved.revision,
+            documents,
+        )?;
         if agent_fingerprint(&prepared, &forwarding) != launch.approval.fingerprint {
             return Err(RuntimeError::ConfigChanged);
         }
@@ -680,10 +796,42 @@ impl IntegrationRuntime {
         self: &Arc<Self>,
         live: Arc<super::agent_sessions::LiveAgent>,
     ) {
+        const AGENT_KEYRING_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
         let runtime = self.clone();
         tokio::spawn(async move {
+            let Some(workspace_root) = live
+                .launch
+                .as_ref()
+                .map(|launch| launch.documents.workspace_root().to_path_buf())
+            else {
+                return;
+            };
+            let mut last_stamp =
+                connections::policy_files_stamp(&runtime.directory, &workspace_root);
+            // Perform one initial verification when the watcher starts so changes
+            // saved between launch and watcher attach are caught immediately.
+            if runtime.verify_agent_policy(live.clone()).await.is_err() {
+                live.close();
+                return;
+            }
+            let mut last_full_check = Instant::now();
             loop {
-                tokio::select! { _ = live.session.finished() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+                let notified = runtime.policy_notify.notified();
+                let triggered_by_notify = tokio::select! {
+                    _ = live.session.finished() => break,
+                    _ = notified => true,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+                };
+                let current_stamp =
+                    connections::policy_files_stamp(&runtime.directory, &workspace_root);
+                let should_check = triggered_by_notify
+                    || current_stamp != last_stamp
+                    || last_full_check.elapsed() >= AGENT_KEYRING_FALLBACK_INTERVAL;
+                if !should_check {
+                    continue;
+                }
+                last_stamp = current_stamp;
+                last_full_check = Instant::now();
                 if runtime.verify_agent_policy(live.clone()).await.is_err() {
                     live.close();
                     break;
@@ -849,22 +997,22 @@ impl IntegrationRuntime {
             if documents.cancellation().is_cancelled() {
                 return Vec::new();
             }
-            let Some(entry) = snapshot
+            if !snapshot
                 .config
                 .entries
                 .iter()
-                .find(|entry| entry.id == record.integration)
-            else {
+                .any(|entry| entry.id == record.integration)
+            {
                 let _ = self.trust.forget(record.integration, workspace_id);
                 continue;
-            };
+            }
             let Ok(definition) =
                 connections::read_policy(&self.directory, documents, record.integration)
             else {
                 continue;
             };
             match PreparedTransport::resolve(
-                &entry.connection,
+                &definition.connection,
                 record.integration,
                 documents.workspace_root(),
                 &self.secrets,
@@ -873,7 +1021,7 @@ impl IntegrationRuntime {
                     launches.push((definition, prepared));
                 }
                 Ok(_) => {
-                    eprintln!("[MCP] {} changed since it was approved; connect it again to review the launch", entry.name);
+                    eprintln!("[MCP] {} changed since it was approved; connect it again to review the launch", definition.name);
                     let _ = self.trust.forget(record.integration, workspace_id);
                 }
                 Err(_) => {}
@@ -911,9 +1059,6 @@ impl IntegrationRuntime {
                 .map_err(|_| RuntimeError::LaunchFailed)??;
             if prepared.fingerprint() != ticket.fingerprint {
                 return Err(RuntimeError::ConfigChanged);
-            }
-            if ticket.expires <= Instant::now() {
-                return Err(RuntimeError::ApprovalExpired);
             }
             if ticket.cancel.is_cancelled() {
                 return Err(RuntimeError::Cancelled);
@@ -964,9 +1109,6 @@ impl IntegrationRuntime {
                 .map_err(|_| RuntimeError::LaunchFailed)??;
             if prepared.fingerprint() != ticket.fingerprint {
                 return Err(RuntimeError::ConfigChanged);
-            }
-            if ticket.expires <= Instant::now() {
-                return Err(RuntimeError::ApprovalExpired);
             }
             if ticket.cancel.is_cancelled() {
                 return Err(RuntimeError::Cancelled);

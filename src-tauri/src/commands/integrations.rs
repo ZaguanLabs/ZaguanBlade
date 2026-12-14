@@ -619,14 +619,13 @@ pub async fn respond_mcp_elicitation(
     let turn = current_mcp_turn(&state)?
         .filter(|turn| turn.id == turn_id)
         .ok_or(RuntimeError::ApprovalExpired)?;
-    if answer == crate::integrations::native_turn::ElicitationAnswer::Accept {
-        if let Some(url) = turn.elicitation_url(request_id)? {
-            app.opener()
-                .open_url(url, None::<&str>)
-                .map_err(|_| RuntimeError::LaunchFailed)?;
-        }
+    let claimed = turn.claim_elicitation(request_id, answer, content)?;
+    if let Some(url) = claimed.url_to_open() {
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|_| RuntimeError::LaunchFailed)?;
     }
-    turn.respond_elicitation(request_id, answer, content)
+    claimed.finish()
 }
 #[tauri::command]
 pub async fn get_mcp_result_artifact(

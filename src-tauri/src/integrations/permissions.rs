@@ -97,12 +97,19 @@ struct Pending {
     decision: Option<bool>,
 }
 impl Pending {
-    fn check(&self) -> Result<(), RuntimeError> {
+    /// Checks cancellation and connection liveness without re-enforcing the
+    /// pre-decision review TTL once a user decision has been recorded.
+    fn check_active(&self) -> Result<(), RuntimeError> {
         self.context.check()?;
         if self.connection_cancel.is_cancelled() {
             return Err(RuntimeError::ConnectionNotReady);
         }
-        if self.expires <= Instant::now() {
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), RuntimeError> {
+        self.check_active()?;
+        if self.decision.is_none() && self.expires <= Instant::now() {
             return Err(RuntimeError::ApprovalExpired);
         }
         Ok(())
@@ -121,7 +128,9 @@ impl ApprovedCall {
         &self.pending.context
     }
     pub fn check(&self) -> Result<(), RuntimeError> {
-        self.pending.check()
+        // Decision was already recorded within TTL; post-decision verification
+        // only checks cancellation and connection liveness.
+        self.pending.check_active()
     }
 }
 
@@ -260,6 +269,7 @@ mod tests {
             registry.take(&first, a.request_id),
             Err(RuntimeError::PermissionDenied)
         ));
+        // Decisions recorded within TTL are NOT invalidated when wall time later crosses expires.
         registry.decide(&second, b.request_id, true).unwrap();
         registry
             .pending
@@ -268,10 +278,27 @@ mod tests {
             .get_mut(&b.request_id)
             .unwrap()
             .expires = Instant::now();
+        let approved = registry.take(&second, b.request_id).unwrap();
+        assert!(approved.check().is_ok());
+
+        // Undecided requests still expire at TTL.
+        let expired = request(&registry, &second, &connection);
+        registry
+            .pending
+            .lock()
+            .unwrap()
+            .get_mut(&expired.request_id)
+            .unwrap()
+            .expires = Instant::now();
         assert!(matches!(
-            registry.take(&second, b.request_id),
+            registry.decide(&second, expired.request_id, true),
             Err(RuntimeError::ApprovalExpired)
         ));
+        assert!(matches!(
+            registry.take(&second, expired.request_id),
+            Err(RuntimeError::ApprovalExpired)
+        ));
+
         let b = request(&registry, &second, &connection);
         registry.decide(&second, b.request_id, true).unwrap();
         connection.cancel();

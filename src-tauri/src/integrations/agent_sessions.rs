@@ -11,6 +11,7 @@ use super::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     ffi::OsString,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -128,6 +129,19 @@ impl LiveAgent {
 #[derive(Default)]
 pub struct AgentSessions {
     live: Mutex<Option<Arc<LiveAgent>>>,
+    supervisors: Mutex<HashMap<Uuid, (Arc<LiveAgent>, tokio::task::AbortHandle)>>,
+}
+
+struct SupervisorGuard {
+    sessions: Arc<AgentSessions>,
+    id: Uuid,
+}
+impl Drop for SupervisorGuard {
+    fn drop(&mut self) {
+        if let Ok(mut supervisors) = self.sessions.supervisors.lock() {
+            supervisors.remove(&self.id);
+        }
+    }
 }
 
 impl AgentSessions {
@@ -145,7 +159,13 @@ impl AgentSessions {
             .ok()
             .and_then(|mut slot| slot.replace(live.clone()));
         let sessions = self.clone();
-        tokio::spawn(async move {
+        let tracked_live = live.clone();
+        let tracked_id = live.id;
+        let handle = tokio::spawn(async move {
+            let _guard = SupervisorGuard {
+                sessions: sessions.clone(),
+                id: live.id,
+            };
             tokio::select! {
                 _ = live.session.finished() => {}
                 _ = workspace_cancel.cancelled() => live.close(),
@@ -160,6 +180,11 @@ impl AgentSessions {
                 }
             }
         });
+        if let Ok(mut supervisors) = self.supervisors.lock() {
+            if !handle.is_finished() {
+                supervisors.insert(tracked_id, (tracked_live, handle.abort_handle()));
+            }
+        }
         previous
     }
 
@@ -190,6 +215,39 @@ impl AgentSessions {
     pub fn close_all(&self) {
         if let Some(live) = self.take_unless(None) {
             live.close();
+        }
+        if let Ok(supervisors) = self.supervisors.lock() {
+            for (live, _) in supervisors.values() {
+                live.close();
+            }
+        }
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        let no_live = self
+            .live
+            .lock()
+            .map(|slot| slot.is_none())
+            .unwrap_or(false);
+        let no_supervisors = self
+            .supervisors
+            .lock()
+            .map(|mut supervisors| {
+                supervisors.retain(|_, (_, handle)| !handle.is_finished());
+                supervisors.is_empty()
+            })
+            .unwrap_or(false);
+        no_live && no_supervisors
+    }
+
+    pub fn abort_remaining(&self) {
+        self.close_all();
+        if let Ok(mut supervisors) = self.supervisors.lock() {
+            for (live, handle) in supervisors.values() {
+                live.close();
+                handle.abort();
+            }
+            supervisors.clear();
         }
     }
 }

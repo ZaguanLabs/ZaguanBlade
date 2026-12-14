@@ -290,7 +290,7 @@ pub async fn dispatch(
                 blade_protocol::ChatIntent::ClearHistory {} => {
                     chat::graceful_close_active_chat_session(state.inner()).await;
                     let fresh_session = crate::chat_manager::fresh_session_id();
-                    {
+                    let cleared_conversation_id = {
                         let mut manager = state.chat_manager.lock().map_err(|_| {
                             blade_protocol::BladeError::Internal {
                                 trace_id: intent_id.to_string(),
@@ -303,12 +303,17 @@ pub async fn dispatch(
                                 message: format!("Failed to lock conversation state: {}", e),
                             }
                         })?;
+                        let conv_id = conversation.metadata.id.clone();
                         conversation.clear();
                         conversation.metadata.session_id = Some(fresh_session.clone());
                         manager.session_id = Some(fresh_session.clone());
                         manager.planning_mode = None;
                         manager.runtime_mode = None;
                         manager.mode_source = None;
+                        conv_id
+                    };
+                    if let Ok(conv_uuid) = uuid::Uuid::parse_str(&cleared_conversation_id) {
+                        state.integrations.delete_conversation_artifacts(None, conv_uuid);
                     }
                     if let Err(err) = chat::save_active_conversation_delta(&app_handle).await {
                         eprintln!("[CHAT] Failed to persist cleared conversation: {}", err);

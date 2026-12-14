@@ -182,11 +182,13 @@ fn compatible_schema(value: &Value) -> bool {
         map.iter().all(|(key, value)| match key.as_str() {
             "$ref" => value.as_str().is_some_and(|v| v.starts_with('#')),
             "$schema" => value.as_str().is_some_and(|v| {
+                let normalized = v.trim_end_matches('#');
+                let normalized = normalized
+                    .strip_prefix("https://")
+                    .or_else(|| normalized.strip_prefix("http://"));
                 matches!(
-                    v,
-                    "https://json-schema.org/draft/2020-12/schema"
-                        | "http://json-schema.org/draft-07/schema#"
-                        | "https://json-schema.org/draft-07/schema"
+                    normalized,
+                    Some("json-schema.org/draft/2020-12/schema" | "json-schema.org/draft-07/schema")
                 )
             }),
             "$dynamicRef" | "$recursiveRef" | "$id" => false,
@@ -372,5 +374,31 @@ mod tests {
             .map(|tool| tool.target.connection_id)
             .collect();
         assert_eq!(targets.len(), 5);
+    }
+
+    #[test]
+    fn compatible_schema_accepts_canonical_draft07_and_2020_12_variants() {
+        for uri in [
+            "https://json-schema.org/draft/2020-12/schema",
+            "https://json-schema.org/draft/2020-12/schema#",
+            "http://json-schema.org/draft/2020-12/schema",
+            "http://json-schema.org/draft/2020-12/schema#",
+            "https://json-schema.org/draft-07/schema",
+            "https://json-schema.org/draft-07/schema#",
+            "http://json-schema.org/draft-07/schema",
+            "http://json-schema.org/draft-07/schema#",
+        ] {
+            let schema = json!({
+                "$schema": uri,
+                "type": "object",
+                "properties": { "q": { "type": "string" } }
+            });
+            assert!(compatible_schema(&schema), "should accept {uri}");
+        }
+        let unsupported = json!({
+            "$schema": "https://example.com/custom-schema",
+            "type": "object"
+        });
+        assert!(!compatible_schema(&unsupported));
     }
 }

@@ -1041,6 +1041,13 @@ impl ConversationStore {
             self.index.active_id = None;
         }
         self.save_index()?;
+        if let Ok(conv_uuid) = uuid::Uuid::parse_str(id) {
+            crate::integrations::result_artifact::delete_for_conversation(
+                &crate::config::default_global_config_dir(),
+                None,
+                conv_uuid,
+            );
+        }
         Ok(())
     }
 

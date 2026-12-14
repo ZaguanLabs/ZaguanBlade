@@ -171,12 +171,9 @@ impl NativeMcpTurn {
         let elicitations = if closed {
             Vec::new()
         } else {
-            self.elicitations
-                .lock()
-                .map_err(|_| RuntimeError::Busy)?
-                .values()
-                .map(|entry| entry.view.clone())
-                .collect()
+            let mut guard = self.elicitations.lock().map_err(|_| RuntimeError::Busy)?;
+            guard.retain(|_, pending| !pending.respond.is_closed());
+            guard.values().map(|entry| entry.view.clone()).collect()
         };
         let withheld = self.withheld.lock().map_err(|_| RuntimeError::Busy)?;
         Ok(TurnState {
@@ -291,54 +288,65 @@ impl NativeMcpTurn {
         }
         Ok(())
     }
-    /// The URL a URL-mode request asks the user to open, so the caller can
-    /// open it on consent before the answer is sent.
-    pub fn elicitation_url(&self, request: Uuid) -> Result<Option<String>, RuntimeError> {
-        let elicitations = self.elicitations.lock().map_err(|_| RuntimeError::Busy)?;
-        let pending = elicitations
-            .get(&request)
-            .ok_or(RuntimeError::ApprovalExpired)?;
-        Ok(match &pending.view.request {
-            Request::Url { url, .. } => Some(url.clone()),
-            Request::Form { .. } => None,
-        })
-    }
-
-    /// Answer one request. Accepted form content must match the form shown.
-    pub fn respond_elicitation(
+    /// Atomically validate liveness, cancellation, and form input, then claim
+    /// the pending elicitation so concurrent callers cannot double-open a URL
+    /// or send answers to an expired/cancelled prompt.
+    pub fn claim_elicitation(
         &self,
         request: Uuid,
         answer: ElicitationAnswer,
         content: Option<Value>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<ClaimedElicitation, RuntimeError> {
         if self.cancel.is_cancelled() || self.documents.cancellation().is_cancelled() {
             return Err(RuntimeError::Cancelled);
         }
         let mut elicitations = self.elicitations.lock().map_err(|_| RuntimeError::Busy)?;
+        elicitations.retain(|_, pending| !pending.respond.is_closed());
         let pending = elicitations
             .get(&request)
             .ok_or(RuntimeError::ApprovalExpired)?;
-        let result = match (answer, &pending.view.request) {
+        if pending.respond.is_closed() {
+            elicitations.remove(&request);
+            return Err(RuntimeError::ApprovalExpired);
+        }
+        let (result, url_to_open) = match (answer, &pending.view.request) {
             (ElicitationAnswer::Accept, Request::Form { fields }) => {
                 let content = super::elicitation::validate(
                     fields,
                     &content.ok_or(RuntimeError::InvalidArguments)?,
                 )?;
-                ElicitResult::new(ElicitationAction::Accept).with_content(content)
+                (
+                    ElicitResult::new(ElicitationAction::Accept).with_content(content),
+                    None,
+                )
             }
-            (ElicitationAnswer::Accept, Request::Url { .. }) => {
-                ElicitResult::new(ElicitationAction::Accept)
+            (ElicitationAnswer::Accept, Request::Url { url, .. }) => (
+                ElicitResult::new(ElicitationAction::Accept),
+                Some(url.clone()),
+            ),
+            (ElicitationAnswer::Decline, _) => {
+                (ElicitResult::new(ElicitationAction::Decline), None)
             }
-            (ElicitationAnswer::Decline, _) => ElicitResult::new(ElicitationAction::Decline),
-            (ElicitationAnswer::Cancel, _) => ElicitResult::new(ElicitationAction::Cancel),
+            (ElicitationAnswer::Cancel, _) => (ElicitResult::new(ElicitationAction::Cancel), None),
         };
-        if let Some(pending) = elicitations.remove(&request) {
-            let _ = pending.respond.send(result);
-        }
-        Ok(())
+        let pending = elicitations
+            .remove(&request)
+            .ok_or(RuntimeError::ApprovalExpired)?;
+        Ok(ClaimedElicitation {
+            url_to_open,
+            respond: pending.respond,
+            result,
+        })
     }
 
     fn show(&self, prompt: Prompt, call_id: &str, server_name: &str, tool_name: &str) {
+        const MAX_PENDING_ELICITATIONS: usize = 8;
+        if self.cancel.is_cancelled() || self.documents.cancellation().is_cancelled() {
+            let _ = prompt
+                .respond
+                .send(ElicitResult::new(ElicitationAction::Cancel));
+            return;
+        }
         let request_id = Uuid::new_v4();
         let view = ElicitationView {
             request_id,
@@ -348,6 +356,13 @@ impl NativeMcpTurn {
             request: prompt.request,
         };
         if let Ok(mut elicitations) = self.elicitations.lock() {
+            elicitations.retain(|_, pending| !pending.respond.is_closed());
+            if elicitations.len() >= MAX_PENDING_ELICITATIONS {
+                let _ = prompt
+                    .respond
+                    .send(ElicitResult::new(ElicitationAction::Decline));
+                return;
+            }
             elicitations.insert(
                 request_id,
                 PendingElicitation {
@@ -581,6 +596,26 @@ pub fn cloud_result(result: &ToolResult) -> crate::blade_ws_client::ToolResult {
         content,
         error,
         outcome: Some(outcome),
+    }
+}
+
+/// An atomically claimed elicitation ready to open its URL (if accepted) and
+/// deliver the answer to the waiting MCP tool call.
+pub struct ClaimedElicitation {
+    url_to_open: Option<String>,
+    respond: oneshot::Sender<ElicitResult>,
+    result: ElicitResult,
+}
+
+impl ClaimedElicitation {
+    pub fn url_to_open(&self) -> Option<&str> {
+        self.url_to_open.as_deref()
+    }
+
+    pub fn finish(self) -> Result<(), RuntimeError> {
+        self.respond
+            .send(self.result)
+            .map_err(|_| RuntimeError::ApprovalExpired)
     }
 }
 

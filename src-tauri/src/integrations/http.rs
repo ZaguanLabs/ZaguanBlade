@@ -10,7 +10,7 @@ use super::{
 use bytes::Bytes;
 use futures_util::{stream::BoxStream, Stream, StreamExt};
 use reqwest::{
-    header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE},
+    header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE},
     StatusCode,
 };
 use rmcp::{
@@ -267,7 +267,7 @@ impl BoundedHttpClient {
             })
             .is_ok();
         if !charged {
-            self.signals.exceeded();
+            self.signals.budget_exhausted();
         }
         charged
     }
@@ -300,13 +300,9 @@ impl BoundedHttpClient {
     }
 
     fn check_auth(&self, response: &reqwest::Response) -> Result<(), HttpError> {
+        self.signals.on_http_response(response.status());
         let challenge = || {
-            response
-                .headers()
-                .get(WWW_AUTHENTICATE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
+            super::oauth::extract_bearer_challenge(response.headers()).unwrap_or_default()
         };
         match response.status() {
             StatusCode::UNAUTHORIZED => {
@@ -330,7 +326,7 @@ impl BoundedHttpClient {
             .content_length()
             .is_some_and(|length| length > MAX_FRAME_BYTES as u64)
         {
-            self.signals.exceeded();
+            self.signals.frame_exceeded();
             return Err(limit_error());
         }
         let mut body = Vec::new();
@@ -339,8 +335,11 @@ impl BoundedHttpClient {
             .await
             .map_err(StreamableHttpError::Client)?
         {
-            if body.len() + chunk.len() > MAX_FRAME_BYTES || !self.charge(chunk.len()) {
-                self.signals.exceeded();
+            if body.len() + chunk.len() > MAX_FRAME_BYTES {
+                self.signals.frame_exceeded();
+                return Err(limit_error());
+            }
+            if !self.charge(chunk.len()) {
                 return Err(limit_error());
             }
             body.extend_from_slice(&chunk);
@@ -421,6 +420,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
+        self.signals.clear_transient();
         let mut request = self.request(
             self.client
                 .post(uri.as_ref())
@@ -525,6 +525,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
+        self.signals.clear_transient();
         let mut request = self.request(
             self.client
                 .get(uri.as_ref())
@@ -532,6 +533,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             auth,
             headers,
         )?;
+        let session_attached = session_id.is_some();
         if let Some(session_id) = session_id {
             request = request.header(SESSION_HEADER, session_id.as_ref());
         }
@@ -544,6 +546,9 @@ impl StreamableHttpClient for BoundedHttpClient {
             .map_err(|error| self.send_error(error))?;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        if response.status() == StatusCode::NOT_FOUND && session_attached {
+            return Err(StreamableHttpError::SessionExpired);
         }
         self.check_auth(&response)?;
         let response = response
@@ -605,7 +610,7 @@ impl Stream for BoundedEvents {
             self.event += 1;
             if self.event > MAX_FRAME_BYTES {
                 self.failed = true;
-                self.client.signals.exceeded();
+                self.client.signals.frame_exceeded();
                 return Poll::Ready(Some(Err(io::ErrorKind::InvalidData.into())));
             }
         }
