@@ -764,7 +764,9 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
     // Legacy support for shell commands and generic tools
     {
         let mut batch_guard = state.pending_batch.lock().unwrap();
-        if let Some(batch) = batch_guard.as_mut() {
+        if let Some(entry) = batch_guard.as_mut() {
+            let batch_generation = entry.turn_generation;
+            let batch = &mut entry.batch;
             let ws_root = {
                 let ws = state.workspace.lock().unwrap();
                 ws.workspace
@@ -870,10 +872,13 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
 
                 if !confirm_results.is_empty() {
                     let mut batch_guard = state.pending_batch.lock().unwrap();
-                    if let Some(batch) = batch_guard.as_mut() {
+                    if let Some(entry) = batch_guard
+                        .as_mut()
+                        .filter(|entry| entry.turn_generation == batch_generation)
+                    {
                         for (call, res) in confirm_results {
-                            if !batch.file_results.iter().any(|(c, _)| c.id == call.id) {
-                                batch.file_results.push((call, res));
+                            if !entry.batch.file_results.iter().any(|(c, _)| c.id == call.id) {
+                                entry.batch.file_results.push((call, res));
                             }
                         }
                     }
@@ -918,11 +923,12 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
     // Commands execute asynchronously via terminal and submit results via submit_command_result
     let has_pending_commands = {
         let batch_guard = state.pending_batch.lock().unwrap();
-        if let Some(batch) = batch_guard.as_ref() {
-            batch
+        if let Some(entry) = batch_guard.as_ref() {
+            entry
+                .batch
                 .commands
                 .iter()
-                .any(|cmd| !batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id))
+                .any(|cmd| !entry.batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id))
         } else {
             false
         }
@@ -936,7 +942,10 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
             "[APPROVAL] Waiting for {} command(s) to complete via terminal",
             {
                 let batch_guard = state.pending_batch.lock().unwrap();
-                batch_guard.as_ref().map(|b| b.commands.len()).unwrap_or(0)
+                batch_guard
+                    .as_ref()
+                    .map(|entry| entry.batch.commands.len())
+                    .unwrap_or(0)
             }
         );
     }
@@ -951,8 +960,8 @@ pub async fn approve_tool_decision<R: Runtime>(decision: String, app_handle: tau
         if decision == "approve_always" {
             let mut cache = state.approved_command_roots.lock().unwrap();
             let batch_guard = state.pending_batch.lock().unwrap();
-            if let Some(batch) = batch_guard.as_ref() {
-                for cmd in &batch.commands {
+            if let Some(entry) = batch_guard.as_ref() {
+                for cmd in &entry.batch.commands {
                     if let Some(root) = extract_root_command(&cmd.command) {
                         cache.insert(root);
                     }
@@ -1001,7 +1010,8 @@ pub async fn approve_single_command<R: Runtime>(
 
         {
             let mut batch_guard = state.pending_batch.lock().unwrap();
-            if let Some(batch) = batch_guard.as_mut() {
+            if let Some(entry) = batch_guard.as_mut() {
+                let batch = &mut entry.batch;
                 // Find the command by call_id
                 if let Some(cmd) = batch
                     .commands
@@ -1110,7 +1120,8 @@ pub fn submit_command_result(
     let clean_output = strip_ansi_codes(&output);
 
     let mut batch_guard = state.pending_batch.lock().unwrap();
-    if let Some(batch) = batch_guard.as_mut() {
+    if let Some(entry) = batch_guard.as_mut() {
+        let batch = &mut entry.batch;
         // Find the command by call_id
         if let Some(cmd) = batch.commands.iter().find(|c| c.call.id == call_id) {
             // Check if result already exists

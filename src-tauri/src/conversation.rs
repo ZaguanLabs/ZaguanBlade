@@ -100,6 +100,27 @@ impl ConversationHistory {
         self.dirty_from_sequence = None;
     }
 
+    pub fn push_rollback_point(&self) -> (usize, String, chrono::DateTime<Utc>, Option<usize>) {
+        (
+            self.messages.len(),
+            self.metadata.title.clone(),
+            self.metadata.updated_at,
+            self.dirty_from_sequence,
+        )
+    }
+
+    pub fn restore_push_rollback_point(
+        &mut self,
+        rollback: (usize, String, chrono::DateTime<Utc>, Option<usize>),
+    ) {
+        let (prev_len, prev_title, prev_updated_at, prev_dirty) = rollback;
+        self.messages.truncate(prev_len);
+        self.metadata.title = prev_title;
+        self.metadata.message_count = self.absolute_len();
+        self.metadata.updated_at = prev_updated_at;
+        self.dirty_from_sequence = prev_dirty;
+    }
+
     pub fn push(&mut self, message: ChatMessage) {
         // Update title from first user message
         if self.messages.is_empty() && message.role == ChatRole::User {

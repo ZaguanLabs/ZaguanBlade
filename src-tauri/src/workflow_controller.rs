@@ -2,7 +2,8 @@ use crate::app_state::AppState;
 
 pub fn check_batch_completion(state: &AppState) {
     let mut batch_guard = state.pending_batch.lock().unwrap();
-    if let Some(batch) = batch_guard.as_mut() {
+    if let Some(entry) = batch_guard.as_mut() {
+        let batch = &entry.batch;
         // Check if all COMMANDS have results (not all calls - some calls are auto-executed)
         let all_commands_done = batch.commands.iter().all(|cmd| {
             batch
@@ -24,15 +25,20 @@ pub fn check_batch_completion(state: &AppState) {
 
         if is_complete {
             let mut approval_guard = state.pending_approval.lock().unwrap();
-            if let Some(tx) = approval_guard.take() {
-                let _ = tx.send(true);
+            if approval_guard
+                .as_ref()
+                .is_some_and(|approval| approval.turn_generation == entry.turn_generation)
+            {
+                if let Some(approval) = approval_guard.take() {
+                    let _ = approval.tx.send(true);
+                }
             }
         }
     } else {
         // No batch tracked; unblock any pending approval
         let mut approval_guard = state.pending_approval.lock().unwrap();
-        if let Some(tx) = approval_guard.take() {
-            let _ = tx.send(true);
+        if let Some(approval) = approval_guard.take() {
+            let _ = approval.tx.send(false);
         }
     }
 }

@@ -23,7 +23,192 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-const DISCONNECT_FLUSH_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+#[derive(Default)]
+pub(crate) struct StagedTurnIo {
+    pub project_id: Option<String>,
+    pub host_skills: Option<crate::blade_ws_client::HostSkillsSnapshot>,
+    pub local_system_prompt: Option<String>,
+    pub index_enabled: Option<bool>,
+}
+
+/// Precompute synchronous disk/filesystem context off the chat mutexes
+/// (intended to run inside `tokio::task::spawn_blocking`).
+pub(crate) fn preload_turn_io(
+    provider: ProviderId,
+    model_id_for_request: &str,
+    workspace: Option<&PathBuf>,
+    active_file: Option<&str>,
+    open_files: Option<&[String]>,
+) -> StagedTurnIo {
+    let workspace_root = workspace
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let index_enabled = Some(
+        workspace
+            .and_then(|p| crate::index_policy::enabled(p).ok())
+            .unwrap_or(false),
+    );
+    match provider {
+        ProviderId::Zaguan => StagedTurnIo {
+            project_id: workspace.and_then(|p| crate::project::get_or_create_project_id(p).ok()),
+            host_skills: Some(crate::agent_skills::build_host_skills_snapshot(
+                workspace.map(PathBuf::as_path),
+            )),
+            local_system_prompt: None,
+            index_enabled,
+        },
+        ProviderId::Ollama | ProviderId::OpenAiCompat => {
+            let model_name = match provider {
+                ProviderId::Ollama => model_id_for_request
+                    .strip_prefix("ollama/")
+                    .unwrap_or(model_id_for_request),
+                ProviderId::OpenAiCompat => model_id_for_request
+                    .strip_prefix("openai-compat/")
+                    .unwrap_or(model_id_for_request),
+                ProviderId::Zaguan => model_id_for_request,
+            };
+            let active_file_value = active_file.unwrap_or_default();
+            let os_value = std::env::consts::OS.to_string();
+            let shell_value = std::env::var("SHELL").unwrap_or_default();
+            let date_value = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let time_value = chrono::Local::now().format("%H:%M:%S %z").to_string();
+            let agent_instructions = resolve_local_agent_instructions(
+                workspace,
+                (!active_file_value.is_empty()).then_some(active_file_value),
+                open_files,
+            );
+            let local_system_prompt = load_local_system_prompt(
+                model_name,
+                &workspace_root,
+                active_file_value,
+                &os_value,
+                &shell_value,
+                &date_value,
+                &time_value,
+                agent_instructions.as_deref(),
+            );
+            StagedTurnIo {
+                project_id: None,
+                host_skills: None,
+                local_system_prompt,
+                index_enabled,
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OllamaLineAction {
+    Continue,
+    Done,
+    Error,
+}
+
+fn process_ollama_ndjson_line(
+    line: &str,
+    tx: &ProviderEventSender,
+    reasoning_parser: &mut Option<ReasoningParser>,
+) -> OllamaLineAction {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return OllamaLineAction::Continue;
+    }
+
+    let parsed: OllamaChatChunk = match serde_json::from_str(trimmed) {
+        Ok(chunk) => chunk,
+        Err(e) => {
+            eprintln!("[OLLAMA CHAT] Failed to parse chunk: {}", e);
+            return OllamaLineAction::Continue;
+        }
+    };
+
+    if let Some(err) = parsed.error {
+        let _ = tx.send(ChatEvent::Error(format!("Ollama error: {}", err)));
+        return OllamaLineAction::Error;
+    }
+
+    if let Some(msg) = parsed.message {
+        if let Some(content) = msg.content {
+            if !content.is_empty() {
+                if reasoning_parser.is_none() && contains_reasoning_marker(&content) {
+                    *reasoning_parser = Some(ReasoningParser::new());
+                }
+
+                if let Some(ref mut parser) = reasoning_parser {
+                    for segment in parser.process_segments(&content) {
+                        match segment {
+                            crate::reasoning_parser::ReasoningSegment::Text(text) => {
+                                if !text.is_empty() {
+                                    let _ = tx.send_chunk(text);
+                                }
+                            }
+                            crate::reasoning_parser::ReasoningSegment::Reasoning(reasoning) => {
+                                if !reasoning.is_empty() {
+                                    let _ = tx.send_reasoning_chunk(reasoning);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = tx.send_chunk(content);
+                }
+            }
+        }
+
+        if let Some(tool_calls) = msg.tool_calls {
+            let calls: Vec<ToolCall> = tool_calls
+                .into_iter()
+                .map(|call| ToolCall {
+                    id: if call.id.is_empty() {
+                        uuid::Uuid::new_v4().to_string()
+                    } else {
+                        call.id
+                    },
+                    typ: if call.typ.is_empty() {
+                        "function".to_string()
+                    } else {
+                        call.typ
+                    },
+                    function: ToolFunction {
+                        name: call.function.name,
+                        arguments: serde_json::to_string(&call.function.arguments)
+                            .unwrap_or_default(),
+                    },
+                    status: Some("executing".to_string()),
+                    result: None,
+                })
+                .collect();
+            if !calls.is_empty() {
+                let _ = tx.send(ChatEvent::ToolCalls(calls));
+            }
+        }
+    }
+
+    if parsed.done.unwrap_or(false) {
+        if let Some(ref mut parser) = reasoning_parser {
+            for segment in parser.flush() {
+                match segment {
+                    crate::reasoning_parser::ReasoningSegment::Text(text) => {
+                        if !text.is_empty() {
+                            let _ = tx.send_chunk(text);
+                        }
+                    }
+                    crate::reasoning_parser::ReasoningSegment::Reasoning(reasoning) => {
+                        if !reasoning.is_empty() {
+                            let _ = tx.send_reasoning_chunk(reasoning);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(ChatEvent::Done {
+            finish_reason: "stop".to_string(),
+        });
+        return OllamaLineAction::Done;
+    }
+
+    OllamaLineAction::Continue
+}
 
 fn merge_tool_call_deltas(buf: &mut Vec<ToolCall>, deltas: &[ToolCallDelta]) {
     for d in deltas {
@@ -506,6 +691,8 @@ pub struct ChatManager {
     /// Shared `LanguageService` staged by the orchestrator so `context_pack`
     /// requests reuse the existing symbol store instead of re-opening SQLite.
     staged_language_service: Option<Arc<crate::language_service::LanguageService>>,
+    /// Synchronous disk/filesystem context precomputed off-lock before starting a turn.
+    staged_turn_io: Option<StagedTurnIo>,
 }
 
 fn supports_reasoning_tags(model_id: &str) -> bool {
@@ -560,6 +747,7 @@ impl ChatManager {
             ws_conversation_messages: Arc::new(Mutex::new(Vec::new())),
             staged_active_file_identity: None,
             staged_language_service: None,
+            staged_turn_io: None,
             native_mcp: None,
             turn_generation: uuid::Uuid::new_v4(),
         }
@@ -579,6 +767,10 @@ impl ChatManager {
         service: Option<Arc<crate::language_service::LanguageService>>,
     ) {
         self.staged_language_service = service;
+    }
+
+    pub(crate) fn stage_turn_io(&mut self, turn_io: Option<StagedTurnIo>) {
+        self.staged_turn_io = turn_io;
     }
 
     pub(crate) fn composite_tools_enabled(&self) -> bool {
@@ -847,6 +1039,16 @@ impl ChatManager {
         mode: Option<String>,
         composite_tools_enabled: bool,
     ) -> Result<(), String> {
+        // Abort any previous stream task and close any prior transport socket
+        // (for all providers) without sending a server-side `disconnect { session_id }`,
+        // since we are starting a fresh turn within the same active session.
+        self.abort_stream_task();
+        if let Some(old_client) = self.ws_client.take() {
+            tokio::spawn(async move {
+                old_client.close().await;
+            });
+        }
+
         self.turn_generation = uuid::Uuid::new_v4();
         self.pending_results.clear();
         self.reasoning_parser.reset();
@@ -969,8 +1171,19 @@ impl ChatManager {
             None
         };
 
-        // Get or create project ID
-        let project_id = workspace.and_then(|p| crate::project::get_or_create_project_id(p).ok());
+        let staged_io = self.staged_turn_io.take();
+        // Use preloaded off-lock project ID & skills snapshot when available.
+        let project_id = staged_io
+            .as_ref()
+            .and_then(|io| io.project_id.clone())
+            .or_else(|| workspace.and_then(|p| crate::project::get_or_create_project_id(p).ok()));
+        let host_skills = staged_io
+            .as_ref()
+            .and_then(|io| io.host_skills.clone())
+            .unwrap_or_else(|| {
+                crate::agent_skills::build_host_skills_snapshot(workspace.map(PathBuf::as_path))
+            });
+        let staged_index_enabled = staged_io.and_then(|io| io.index_enabled);
 
         let workspace_info = crate::blade_ws_client::WorkspaceInfo {
             root: workspace
@@ -980,9 +1193,7 @@ impl ChatManager {
             active_file,
             cursor_position,
             open_files: open_file_infos,
-            host_skills: crate::agent_skills::build_host_skills_snapshot(
-                workspace.map(PathBuf::as_path),
-            ),
+            host_skills,
         };
 
         // Get last user message and its images in a single zero-copy scan
@@ -996,20 +1207,10 @@ impl ChatManager {
             .unwrap_or_default();
         let user_images = last_user.and_then(|m| m.images.clone());
 
-        // Close any existing WebSocket connection before starting a new one
+        // Close any lingering transport socket without sending a session-level disconnect.
         if let Some(old_client) = self.ws_client.take() {
-            // eprintln!("[CHAT MGR] Closing previous WebSocket connection");
-            let old_client_clone = old_client.clone();
             tokio::spawn(async move {
-                if let Err(error) = old_client_clone
-                    .close_with_session_disconnect(None, DISCONNECT_FLUSH_WINDOW)
-                    .await
-                {
-                    eprintln!(
-                        "[CHAT MGR] Failed to send disconnect before replacing WebSocket: {}",
-                        error
-                    );
-                }
+                old_client.close().await;
             });
         }
 
@@ -1057,15 +1258,21 @@ impl ChatManager {
                     let mut saw_chat_done = false;
                     let mut saw_content = false;
                     // Guard against OpenAI Responses API parallel output streams interleaving
-                    // into a single text/reasoning stream on the same turn.
+                    // into a single text/reasoning/commentary stream on the same turn.
                     let mut accepted_text_output_index: Option<i64> = None;
                     let mut accepted_reasoning_output_index: Option<i64> = None;
+                    let mut accepted_commentary_output_index: Option<i64> = None;
                     // Some providers may emit the same long chunk as both reasoning and text.
                     // Keep the latest reasoning chunk so we can skip an immediate duplicate text chunk.
                     let mut last_reasoning_chunk: Option<String> = None;
                     let mut cloud_request: Option<
                         crate::integrations::cloud_catalog::CloudRequest,
                     > = None;
+                    let matches_chat_request = |req_id: &Option<String>| {
+                        req_id
+                            .as_deref()
+                            .is_none_or(|id| id.is_empty() || id == chat_request_id)
+                    };
                     while let Some(event) = ws_rx.recv().await {
                         match event {
                             crate::blade_ws_client::BladeWsEvent::Connected {
@@ -1074,9 +1281,10 @@ impl ChatManager {
                             } => {
                                 // eprintln!("[CHAT MGR] Authenticated, sending chat message with session_id: {:?}", session_id);
                                 authenticated = true;
-                                let index_enabled =
+                                let index_enabled = staged_index_enabled.unwrap_or_else(|| {
                                     crate::index_policy::enabled(Path::new(&workspace_info.root))
-                                        .unwrap_or(false);
+                                        .unwrap_or(false)
+                                });
                                 let mut request =
                                     crate::integrations::cloud_catalog::CloudRequest::new(
                                         &capabilities,
@@ -1164,20 +1372,23 @@ impl ChatManager {
                                 });
                             }
                             crate::blade_ws_client::BladeWsEvent::TextChunk {
-                                request_id: _,
+                                request_id,
                                 content: text,
                                 output_index,
                                 phase,
                             } => {
+                                if !matches_chat_request(&request_id) {
+                                    continue;
+                                }
                                 saw_chat_done = false;
                                 if phase.as_deref() == Some("commentary") {
                                     if let Some(idx) = output_index {
-                                        if let Some(accepted) = accepted_reasoning_output_index {
+                                        if let Some(accepted) = accepted_commentary_output_index {
                                             if accepted != idx {
                                                 continue;
                                             }
                                         } else {
-                                            accepted_reasoning_output_index = Some(idx);
+                                            accepted_commentary_output_index = Some(idx);
                                         }
                                     }
                                     last_reasoning_chunk = Some(text.clone());
@@ -1205,11 +1416,14 @@ impl ChatManager {
                                 let _ = tx.send_chunk(text);
                             }
                             crate::blade_ws_client::BladeWsEvent::ReasoningChunk {
-                                request_id: _,
+                                request_id,
                                 content: text,
                                 output_index,
                                 phase: _,
                             } => {
+                                if !matches_chat_request(&request_id) {
+                                    continue;
+                                }
                                 saw_chat_done = false;
                                 if let Some(idx) = output_index {
                                     if let Some(accepted) = accepted_reasoning_output_index {
@@ -1225,14 +1439,18 @@ impl ChatManager {
                                 let _ = tx.send_reasoning_chunk(text);
                             }
                             crate::blade_ws_client::BladeWsEvent::ToolCall {
-                                request_id: _,
+                                request_id,
                                 id,
                                 name,
                                 arguments,
                             } => {
+                                if !matches_chat_request(&request_id) {
+                                    continue;
+                                }
                                 saw_chat_done = false;
                                 accepted_text_output_index = None;
                                 accepted_reasoning_output_index = None;
+                                accepted_commentary_output_index = None;
                                 last_reasoning_chunk = None;
                                 // eprintln!("[CHAT MGR] Tool call: {}", name);
                                 saw_content = true;
@@ -1255,6 +1473,7 @@ impl ChatManager {
                                 saw_content = false;
                                 accepted_text_output_index = None;
                                 accepted_reasoning_output_index = None;
+                                accepted_commentary_output_index = None;
                                 last_reasoning_chunk = None;
                                 // zcoderd acknowledged our tool result but is waiting for more
                                 // This is informational - keep connection alive and wait for real response
@@ -1278,7 +1497,7 @@ impl ChatManager {
                                 let _ = tx.send(ChatEvent::TodoUpdated(protocol_todos));
                             }
                             crate::blade_ws_client::BladeWsEvent::ApprovalRequest {
-                                request_id: _,
+                                request_id,
                                 session_id,
                                 approval_id,
                                 tool_call_id,
@@ -1289,6 +1508,9 @@ impl ChatManager {
                                 message,
                                 decision,
                             } => {
+                                if !matches_chat_request(&request_id) {
+                                    continue;
+                                }
                                 last_reasoning_chunk = None;
                                 let _ = tx.send(ChatEvent::ApprovalRequest(
                                     crate::protocol::ApprovalRequest {
@@ -1305,12 +1527,16 @@ impl ChatManager {
                                 ));
                             }
                             crate::blade_ws_client::BladeWsEvent::ChatDone {
-                                request_id: _,
+                                request_id,
                                 finish_reason,
                                 recoverable,
                             } => {
+                                if !matches_chat_request(&request_id) {
+                                    continue;
+                                }
                                 accepted_text_output_index = None;
                                 accepted_reasoning_output_index = None;
+                                accepted_commentary_output_index = None;
                                 last_reasoning_chunk = None;
                                 // eprintln!("[CHAT MGR] Chat done: {} (recoverable: {:?})", finish_reason, recoverable);
                                 saw_chat_done = true;
@@ -1326,6 +1552,7 @@ impl ChatManager {
                                         recoverable: recoverable.unwrap_or(true),
                                         recovery_hint: None,
                                     });
+                                    break;
                                 }
 
                                 let _ = tx.send(ChatEvent::Done { finish_reason });
@@ -1333,16 +1560,20 @@ impl ChatManager {
                                 // The connection will close when the user sends a new message
                             }
                             crate::blade_ws_client::BladeWsEvent::RequestCancelled {
-                                request_id: _,
+                                request_id,
                                 session_id: _,
                                 reason: _,
                             } => {
+                                if !request_id.is_empty() && request_id != chat_request_id {
+                                    continue;
+                                }
                                 let _ = tx.send(ChatEvent::Done {
                                     finish_reason: "stop".to_string(),
                                 });
                                 break;
                             }
                             crate::blade_ws_client::BladeWsEvent::Error {
+                                request_id,
                                 error_type,
                                 code: _code,
                                 message,
@@ -1351,11 +1582,17 @@ impl ChatManager {
                                 excess,
                                 recoverable,
                                 recovery_hint,
-                                ..
                             } => {
-                                // eprintln!("[CHAT MGR] Error: {} ({}) - {} (tokens: {:?}/{:?})", error_type, code, message, token_count, max_tokens);
+                                if request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("chat-") && id != chat_request_id)
+                                {
+                                    continue;
+                                }
 
                                 // RFC: Error Handling - use error_type for logic, message for display
+                                // End this stream task on all terminal errors so the orchestrator
+                                // and WS heartbeat never stay pinned open after a failed turn.
                                 match error_type.as_str() {
                                     "context_length_exceeded" => {
                                         let _ = tx.send(ChatEvent::ContextLengthExceeded {
@@ -1366,10 +1603,9 @@ impl ChatManager {
                                             recoverable: recoverable.unwrap_or(true),
                                             recovery_hint,
                                         });
-                                        // Don't break - session is still valid, user can continue
+                                        break;
                                     }
                                     "rate_limit_error" | "overloaded_error" => {
-                                        // Retryable errors - don't break, let user retry
                                         let hint = recovery_hint.unwrap_or_else(|| {
                                             "Please wait a moment and try again.".to_string()
                                         });
@@ -1377,11 +1613,9 @@ impl ChatManager {
                                             "{} - {}",
                                             message, hint
                                         )));
-                                        // Don't break - these are transient
+                                        break;
                                     }
                                     "message_too_large" => {
-                                        // Message size limit exceeded - send error with recovery hint
-                                        // The recovery hint will be shown to the user and included in the error
                                         let hint = recovery_hint.unwrap_or_else(||
                                             "Please use smaller responses and break large changes into multiple tool calls.".to_string()
                                         );
@@ -1389,23 +1623,20 @@ impl ChatManager {
                                             message: message.clone(),
                                             recovery_hint: hint,
                                         });
-                                        // Don't break - this is recoverable, model can retry with smaller output
+                                        break;
                                     }
                                     "authentication_error" => {
-                                        // Fatal error - break the connection
                                         let _ = tx.send(ChatEvent::Error(message));
                                         break;
                                     }
                                     _ => {
-                                        // Unknown error type - use recoverable flag
-                                        if authenticated && (saw_chat_done || saw_content) {
+                                        // Only suppress trailing errors if the turn already completed cleanly.
+                                        // Mid-stream failures (saw_content && !saw_chat_done) must always surface!
+                                        if authenticated && saw_chat_done {
                                             let _ = tx.send(ChatEvent::Done {
                                                 finish_reason: "stop".to_string(),
                                             });
                                             break;
-                                        } else if recoverable.unwrap_or(false) {
-                                            let _ = tx.send(ChatEvent::Error(message));
-                                            // Don't break for recoverable errors
                                         } else {
                                             let _ = tx.send(ChatEvent::Error(message));
                                             break;
@@ -1637,31 +1868,43 @@ impl ChatManager {
             .unwrap_or(model_id)
             .to_string();
 
+        let staged_io = self.staged_turn_io.take();
         let workspace_root = workspace
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let active_file_value = active_file.unwrap_or_default();
-        let os_value = std::env::consts::OS.to_string();
-        let shell_value = std::env::var("SHELL").unwrap_or_default();
-        let date_value = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time_value = chrono::Local::now().format("%H:%M:%S %z").to_string();
-        let agent_instructions = resolve_local_agent_instructions(
-            workspace,
-            (!active_file_value.is_empty()).then_some(active_file_value.as_str()),
-            open_files.as_deref(),
-        );
+        let rendered_prompt = match staged_io.as_ref() {
+            Some(io) => io.local_system_prompt.clone(),
+            None => {
+                let active_file_value = active_file.unwrap_or_default();
+                let os_value = std::env::consts::OS.to_string();
+                let shell_value = std::env::var("SHELL").unwrap_or_default();
+                let date_value = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let time_value = chrono::Local::now().format("%H:%M:%S %z").to_string();
+                let agent_instructions = resolve_local_agent_instructions(
+                    workspace,
+                    (!active_file_value.is_empty()).then_some(active_file_value.as_str()),
+                    open_files.as_deref(),
+                );
+                load_local_system_prompt(
+                    &model_name,
+                    &workspace_root,
+                    &active_file_value,
+                    &os_value,
+                    &shell_value,
+                    &date_value,
+                    &time_value,
+                    agent_instructions.as_deref(),
+                )
+            }
+        };
+        let index_enabled = staged_io
+            .and_then(|io| io.index_enabled)
+            .unwrap_or_else(|| {
+                crate::index_policy::enabled(Path::new(&workspace_root)).unwrap_or(false)
+            });
 
         let mut messages: Vec<OllamaMessage> = Vec::new();
-        if let Some(rendered_prompt) = load_local_system_prompt(
-            &model_name,
-            &workspace_root,
-            &active_file_value,
-            &os_value,
-            &shell_value,
-            &date_value,
-            &time_value,
-            agent_instructions.as_deref(),
-        ) {
+        if let Some(rendered_prompt) = rendered_prompt {
             messages.push(OllamaMessage {
                 role: "system".to_string(),
                 content: Some(rendered_prompt),
@@ -1718,6 +1961,7 @@ impl ChatManager {
                 ),
             };
             if content.as_deref().unwrap_or("").trim().is_empty()
+                && msg.images.as_ref().is_none_or(Vec::is_empty)
                 && msg.role != ChatRole::Assistant
                 && msg.role != ChatRole::Tool
             {
@@ -1802,7 +2046,7 @@ impl ChatManager {
             tools: include_tools.then(|| {
                 let mut tools = crate::index_policy::filter_tools(
                     get_tool_definitions_for_model(&model_name, composite_tools_enabled),
-                    crate::index_policy::enabled(Path::new(&workspace_root)).unwrap_or(false),
+                    index_enabled,
                 );
                 if tools.len() + mcp_schemas.len() <= 128 {
                     tools.extend(mcp_schemas.clone());
@@ -1935,8 +2179,7 @@ impl ChatManager {
             }
 
             let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-            let saw_done = false;
+            let mut buffer: Vec<u8> = Vec::new();
 
             while let Some(chunk) = stream.next().await {
                 let bytes = match chunk {
@@ -1947,7 +2190,31 @@ impl ChatManager {
                     }
                 };
 
-                let text = match std::str::from_utf8(&bytes) {
+                buffer.extend_from_slice(&bytes);
+                while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
+                    let raw_line: Vec<u8> = buffer.drain(..=idx).collect();
+                    let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(&raw_line);
+                    let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                    let line = match std::str::from_utf8(line_bytes) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let _ = tx.send(ChatEvent::Error(format!(
+                                "Ollama response decode error: {}",
+                                e
+                            )));
+                            return;
+                        }
+                    };
+
+                    match process_ollama_ndjson_line(line, &tx, &mut reasoning_parser) {
+                        OllamaLineAction::Continue => {}
+                        OllamaLineAction::Done | OllamaLineAction::Error => return,
+                    }
+                }
+            }
+
+            if !buffer.is_empty() {
+                let line = match std::str::from_utf8(&buffer) {
                     Ok(t) => t,
                     Err(e) => {
                         let _ = tx.send(ChatEvent::Error(format!(
@@ -1957,113 +2224,9 @@ impl ChatManager {
                         return;
                     }
                 };
-
-                buffer.push_str(text);
-                while let Some(idx) = buffer.find('\n') {
-                    let line = buffer[..idx].trim().to_string();
-                    buffer = buffer[idx + 1..].to_string();
-
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    let parsed: OllamaChatChunk = match serde_json::from_str(&line) {
-                        Ok(chunk) => chunk,
-                        Err(e) => {
-                            eprintln!("[OLLAMA CHAT] Failed to parse chunk: {}", e);
-                            continue;
-                        }
-                    };
-
-                    if let Some(err) = parsed.error {
-                        let _ = tx.send(ChatEvent::Error(format!("Ollama error: {}", err)));
-                        return;
-                    }
-
-                    if let Some(msg) = parsed.message {
-                        if let Some(content) = msg.content {
-                            if !content.is_empty() {
-                                if reasoning_parser.is_none() && contains_reasoning_marker(&content)
-                                {
-                                    reasoning_parser = Some(ReasoningParser::new());
-                                }
-
-                                if let Some(ref mut parser) = reasoning_parser {
-                                    for segment in parser.process_segments(&content) {
-                                        match segment {
-                                            crate::reasoning_parser::ReasoningSegment::Text(text) => {
-                                                if !text.is_empty() {
-                                                    let _ = tx.send_chunk(text);
-                                                }
-                                            }
-                                            crate::reasoning_parser::ReasoningSegment::Reasoning(reasoning) => {
-                                                if !reasoning.is_empty() {
-                                                    let _ = tx.send_reasoning_chunk(reasoning);
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // No reasoning parser - send content directly
-                                    let _ = tx.send_chunk(content);
-                                }
-                            }
-                        }
-
-                        if let Some(tool_calls) = msg.tool_calls {
-                            let calls: Vec<ToolCall> = tool_calls
-                                .into_iter()
-                                .map(|call| ToolCall {
-                                    id: if call.id.is_empty() {
-                                        uuid::Uuid::new_v4().to_string()
-                                    } else {
-                                        call.id
-                                    },
-                                    typ: if call.typ.is_empty() {
-                                        "function".to_string()
-                                    } else {
-                                        call.typ
-                                    },
-                                    function: ToolFunction {
-                                        name: call.function.name,
-                                        arguments: serde_json::to_string(&call.function.arguments)
-                                            .unwrap_or_default(),
-                                    },
-                                    status: Some("executing".to_string()),
-                                    result: None,
-                                })
-                                .collect();
-                            if !calls.is_empty() {
-                                let _ = tx.send(ChatEvent::ToolCalls(calls));
-                            }
-                        }
-                    }
-
-                    if parsed.done.unwrap_or(false) {
-                        // Flush any buffered content from reasoning parser before Done
-                        if let Some(ref mut parser) = reasoning_parser {
-                            for segment in parser.flush() {
-                                match segment {
-                                    crate::reasoning_parser::ReasoningSegment::Text(text) => {
-                                        if !text.is_empty() {
-                                            let _ = tx.send_chunk(text);
-                                        }
-                                    }
-                                    crate::reasoning_parser::ReasoningSegment::Reasoning(
-                                        reasoning,
-                                    ) => {
-                                        if !reasoning.is_empty() {
-                                            let _ = tx.send_reasoning_chunk(reasoning);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let _ = tx.send(ChatEvent::Done {
-                            finish_reason: "stop".to_string(),
-                        });
-                        return;
-                    }
+                match process_ollama_ndjson_line(line, &tx, &mut reasoning_parser) {
+                    OllamaLineAction::Continue => {}
+                    OllamaLineAction::Done | OllamaLineAction::Error => return,
                 }
             }
 
@@ -2085,11 +2248,9 @@ impl ChatManager {
                 }
             }
 
-            if !saw_done {
-                let _ = tx.send(ChatEvent::Done {
-                    finish_reason: "stop".to_string(),
-                });
-            }
+            let _ = tx.send(ChatEvent::Done {
+                finish_reason: "stop".to_string(),
+            });
         });
 
         Self::ensure_assistant_placeholder(conversation);
@@ -2115,19 +2276,40 @@ impl ChatManager {
             .unwrap_or(model_id)
             .to_string();
 
+        let staged_io = self.staged_turn_io.take();
         let workspace_root = workspace
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let active_file_value = active_file.unwrap_or_default();
-        let os_value = std::env::consts::OS.to_string();
-        let shell_value = std::env::var("SHELL").unwrap_or_default();
-        let date_value = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let time_value = chrono::Local::now().format("%H:%M:%S %z").to_string();
-        let agent_instructions = resolve_local_agent_instructions(
-            workspace,
-            (!active_file_value.is_empty()).then_some(active_file_value.as_str()),
-            open_files.as_deref(),
-        );
+        let rendered_prompt = match staged_io.as_ref() {
+            Some(io) => io.local_system_prompt.clone(),
+            None => {
+                let active_file_value = active_file.unwrap_or_default();
+                let os_value = std::env::consts::OS.to_string();
+                let shell_value = std::env::var("SHELL").unwrap_or_default();
+                let date_value = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let time_value = chrono::Local::now().format("%H:%M:%S %z").to_string();
+                let agent_instructions = resolve_local_agent_instructions(
+                    workspace,
+                    (!active_file_value.is_empty()).then_some(active_file_value.as_str()),
+                    open_files.as_deref(),
+                );
+                load_local_system_prompt(
+                    &model_name,
+                    &workspace_root,
+                    &active_file_value,
+                    &os_value,
+                    &shell_value,
+                    &date_value,
+                    &time_value,
+                    agent_instructions.as_deref(),
+                )
+            }
+        };
+        let index_enabled = staged_io
+            .and_then(|io| io.index_enabled)
+            .unwrap_or_else(|| {
+                crate::index_policy::enabled(Path::new(&workspace_root)).unwrap_or(false)
+            });
 
         #[derive(Serialize, Clone)]
         #[serde(untagged)]
@@ -2180,16 +2362,7 @@ impl ChatManager {
         let gemma4_model = is_gemma4_model(&model_name);
 
         // Load and apply per-model system prompt
-        if let Some(rendered_prompt) = load_local_system_prompt(
-            &model_name,
-            &workspace_root,
-            &active_file_value,
-            &os_value,
-            &shell_value,
-            &date_value,
-            &time_value,
-            agent_instructions.as_deref(),
-        ) {
+        if let Some(rendered_prompt) = rendered_prompt {
             messages.push(OpenAIMessage {
                 role: "system".to_string(),
                 content: Some(OpenAIContent::Text(rendered_prompt)),
@@ -2331,7 +2504,7 @@ impl ChatManager {
             tools: include_tools.then(|| {
                 let mut tools = crate::index_policy::filter_tools(
                     get_tool_definitions_for_model(&model_name, composite_tools_enabled),
-                    crate::index_policy::enabled(Path::new(&workspace_root)).unwrap_or(false),
+                    index_enabled,
                 );
                 if tools.len() + mcp_schemas.len() <= 128 {
                     tools.extend(mcp_schemas.clone());
@@ -2971,6 +3144,7 @@ impl ChatManager {
         let mut done = false;
         let mut error_msg: Option<String> = None;
         let mut server_disconnected = false;
+        let mut terminal_limit_error = false;
 
         for provider_event in events {
             let is_done_event = matches!(&provider_event, ProviderEvent::Done { .. });
@@ -3186,31 +3360,33 @@ impl ChatManager {
                         }
                     }
 
-                    // Flush any remaining XML buffer content
+                    // Flush any remaining XML buffer content — detect XML tool calls
+                    // BEFORE stripping/discarding the buffered markup.
                     if !self.xml_buffer.is_empty() {
-                        if let Some(last) = conversation.last_mut() {
-                            if !xml_parser::is_xml_tool_output(&self.xml_buffer) {
-                                last.content.push_str(&self.xml_buffer);
+                        let buffered = std::mem::take(&mut self.xml_buffer);
+                        if self.stream_xml_tool_fallback {
+                            if let Some(last) = conversation.last_assistant_mut() {
+                                self.capture_xml_fallback_calls(&buffered, last);
                             }
                         }
-                        self.xml_buffer.clear();
+                        if let Some(last) = conversation.last_mut() {
+                            if let Some(status) = xml_parser::xml_to_status_message(&buffered) {
+                                last.content.push_str(&status);
+                                last.content.push('\n');
+                            } else if !xml_parser::is_xml_tool_output(&buffered) {
+                                last.content.push_str(&buffered);
+                            }
+                        }
                     }
 
-                    // Handler Qwen fallback
-                    if self.stream_xml_tool_fallback
-                        && conversation
-                            .last()
-                            .map(|m| m.role == ChatRole::Assistant)
-                            .unwrap_or(false)
-                        && self.accumulated_tool_calls.is_empty()
-                    {
-                        if let Some(last) = conversation.last() {
-                            if let Some(xml_calls) =
-                                xml_parser::detect_xml_tool_calls(&last.content)
-                            {
-                                eprintln!("[QWEN] Detected {} XML tool calls", xml_calls.len());
-                                self.accumulated_tool_calls
-                                    .extend(self.convert_xml_calls(xml_calls));
+                    // Handler Qwen fallback (for XML calls appended mid-content outside xml_buffer)
+                    if self.stream_xml_tool_fallback && self.accumulated_tool_calls.is_empty() {
+                        let raw_content = conversation
+                            .last_assistant()
+                            .map(|last| last.content.clone());
+                        if let Some(raw_content) = raw_content {
+                            if let Some(last) = conversation.last_assistant_mut() {
+                                self.capture_xml_fallback_calls(&raw_content, last);
                             }
                         }
                     }
@@ -3296,9 +3472,9 @@ impl ChatManager {
                     recoverable,
                     recovery_hint,
                 } => {
-                    // RFC: Context Length Recovery - emit the event to frontend
-                    // eprintln!("[DRAIN] Context length exceeded: {} (tokens: {:?}/{:?}, recoverable: {})",
-                    //     message, token_count, max_tokens, recoverable);
+                    if let Some(last) = conversation.last_assistant_mut() {
+                        last.progress = None;
+                    }
                     self.pending_results
                         .push_back(DrainResult::ContextLengthExceeded {
                             message,
@@ -3308,25 +3484,39 @@ impl ChatManager {
                             recoverable,
                             recovery_hint,
                         });
-                    // Don't set done=true - session is still valid, user can continue
+                    terminal_limit_error = true;
                 }
                 ProviderEvent::MessageTooLarge {
                     message,
                     recovery_hint,
                 } => {
-                    // Message size limit exceeded - emit the event to frontend
-                    // eprintln!("[DRAIN] Message too large: {} (hint: {})", message, recovery_hint);
+                    if let Some(last) = conversation.last_assistant_mut() {
+                        last.progress = None;
+                    }
                     self.pending_results
                         .push_back(DrainResult::MessageTooLarge {
                             message,
                             recovery_hint,
                         });
-                    // Don't set done=true - this is recoverable, model can retry
+                    terminal_limit_error = true;
                 }
             }
         }
 
         self.flush_text_batch(conversation, batched_chunk);
+
+        if terminal_limit_error {
+            self.pending_done_without_tools = false;
+            self.rx = None;
+            self.streaming = false;
+            self.reasoning_parser.reset();
+            self.accumulated_tool_calls.clear();
+            self.sync_ws_conversation_messages(conversation);
+            return self
+                .pending_results
+                .pop_front()
+                .unwrap_or(DrainResult::None);
+        }
 
         if done {
             let tool_calls = if !self.accumulated_tool_calls.is_empty() {
@@ -3476,34 +3666,59 @@ impl ChatManager {
     fn append_content(&mut self, text: &str, last_msg: &mut ChatMessage) {
         // XML buffering for tool call detection (Qwen/GLM models)
         // Only buffer if we're actively building an XML tag, not for stray < or > in normal text
-        if !self.xml_buffer.is_empty() {
-            // We're already buffering - continue until we find a closing tag or give up
+        if !self.xml_buffer.is_empty()
+            || text.starts_with("<tool_call")
+            || text.starts_with("<invoke")
+        {
             self.xml_buffer.push_str(text);
 
-            // Check for known closing tags
+            // Check for known closing tags (including single-chunk complete tool calls)
             if self.xml_buffer.contains("</tool_call>") || self.xml_buffer.contains("</invoke>") {
-                if let Some(status) = xml_parser::xml_to_status_message(&self.xml_buffer) {
+                let buffered = std::mem::take(&mut self.xml_buffer);
+                if self.stream_xml_tool_fallback {
+                    self.capture_xml_fallback_calls(&buffered, last_msg);
+                }
+                if let Some(status) = xml_parser::xml_to_status_message(&buffered) {
                     last_msg.content.push_str(&status);
                     last_msg.content.push('\n');
-                } else if !xml_parser::is_xml_tool_output(&self.xml_buffer) {
-                    last_msg.content.push_str(&self.xml_buffer);
+                } else if !xml_parser::is_xml_tool_output(&buffered) {
+                    last_msg.content.push_str(&buffered);
                 }
-                self.xml_buffer.clear();
             } else if self.xml_buffer.len() > 500 {
                 // Buffer too large without finding closing tag - flush it as normal text
-                last_msg.content.push_str(&self.xml_buffer);
-                self.xml_buffer.clear();
+                let buffered = std::mem::take(&mut self.xml_buffer);
+                last_msg.content.push_str(&buffered);
             }
-        } else if text.starts_with("<tool_call") || text.starts_with("<invoke") {
-            // Start buffering only if this looks like an actual tool call tag
-            self.xml_buffer.push_str(text);
         } else {
             // Normal text - append directly even if it contains < or >
             last_msg.content.push_str(text);
         }
     }
 
+    fn capture_xml_fallback_calls(&mut self, raw_xml: &str, last_msg: &mut ChatMessage) {
+        let Some(xml_calls) = xml_parser::detect_xml_tool_calls(raw_xml) else {
+            return;
+        };
+        let converted = self.convert_xml_calls(xml_calls);
+        if converted.is_empty() {
+            return;
+        }
+        if last_msg.content_before_tools.is_none() {
+            last_msg.content_before_tools = Some(last_msg.content.clone());
+        }
+        for call in &converted {
+            self.accumulated_tool_calls.push(call.clone());
+            last_msg.append_tool_call_block(&call.id, &call.function.name);
+        }
+        let existing = last_msg.tool_calls.get_or_insert_with(Vec::new);
+        existing.extend(converted.clone());
+        let msg_id = last_msg.id.clone().unwrap_or_else(|| "unknown".to_string());
+        self.pending_results
+            .push_back(DrainResult::ToolCreated(msg_id, converted));
+    }
+
     fn convert_xml_calls(&self, xml_calls: Vec<crate::xml_parser::XmlToolCall>) -> Vec<ToolCall> {
+        let base_idx = self.accumulated_tool_calls.len();
         xml_calls
             .into_iter()
             .enumerate()
@@ -3513,7 +3728,7 @@ impl ChatManager {
                     args.insert(k, serde_json::Value::String(v));
                 }
                 ToolCall {
-                    id: format!("call_xml_{}", idx),
+                    id: format!("call_xml_{}", base_idx + idx),
                     typ: "function".to_string(),
                     function: crate::protocol::ToolFunction {
                         name: call.name,
@@ -3627,11 +3842,48 @@ impl ChatManager {
         self.stop_requested
     }
 
-    pub fn stop_signal_target(
-        &self,
-    ) -> Option<(Arc<BladeWsClient>, Option<String>, Option<String>)> {
+    pub fn abort_and_clear_turn_on_error(&mut self) {
+        self.pending_done_without_tools = false;
+        self.streaming = false;
+        self.rx = None;
+        self.reasoning_parser.reset();
+        self.accumulated_tool_calls.clear();
+        self.abort_stream_task();
+    }
+
+    /// Take the active Zaguan WebSocket stop target (plus its stream task handle)
+    /// when stopping an in-progress Zaguan turn. Returns `None` for local providers
+    /// so Ollama / OpenAI-compatible turns abort immediately without waiting on
+    /// any stale WebSocket.
+    pub fn take_zaguan_stop_target(
+        &mut self,
+    ) -> Option<(
+        Arc<BladeWsClient>,
+        Option<String>,
+        Option<String>,
+        Option<tokio::task::AbortHandle>,
+    )> {
+        if self.active_provider != ProviderId::Zaguan {
+            return None;
+        }
+        let ws_client = self.ws_client.take()?;
+        let abort_handle = self.abort_handle.take();
         Some((
-            self.ws_client.as_ref()?.clone(),
+            ws_client,
+            self.active_request_id.clone(),
+            self.session_id.clone(),
+            abort_handle,
+        ))
+    }
+
+    /// Take any open WebSocket client when leaving/closing the active session
+    /// (conversation switch, new conversation, clear history, or app shutdown).
+    pub fn take_ws_client_for_session_close(
+        &mut self,
+    ) -> Option<(Arc<BladeWsClient>, Option<String>, Option<String>)> {
+        let ws_client = self.ws_client.take()?;
+        Some((
+            ws_client,
             self.active_request_id.clone(),
             self.session_id.clone(),
         ))
@@ -4073,5 +4325,151 @@ mod tests {
             conversation.last().unwrap().content.is_empty(),
             "new tail assistant should be a fresh placeholder"
         );
+    }
+
+    #[test]
+    fn ollama_ndjson_handles_split_utf8_and_trailing_eof_line() {
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = ProviderEventSender::new(raw_tx, Arc::new(tokio::sync::Notify::new()));
+        let mut parser = None;
+
+        // Multi-byte UTF-8 ("Zaguán 🚀") split mid-codepoint across two raw byte chunks,
+        // plus a final NDJSON line with no trailing newline.
+        let full = "{\"message\":{\"role\":\"assistant\",\"content\":\"Zaguán 🚀\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"!\"},\"done\":true}";
+        let bytes = full.as_bytes();
+        // Split right inside the 2-byte 'á' (0xc3 0xa1)
+        let split_at = full.find('á').unwrap() + 1;
+        let chunks = [&bytes[..split_at], &bytes[split_at..]];
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut saw_done = false;
+        for chunk in chunks {
+            buffer.extend_from_slice(chunk);
+            while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buffer.drain(..=idx).collect();
+                let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(&raw_line);
+                let line = std::str::from_utf8(line_bytes).expect("complete NDJSON line is valid UTF-8");
+                if process_ollama_ndjson_line(line, &tx, &mut parser) == OllamaLineAction::Done {
+                    saw_done = true;
+                }
+            }
+        }
+        assert!(!saw_done);
+        assert!(!buffer.is_empty());
+        let tail = std::str::from_utf8(&buffer).expect("trailing EOF line is valid UTF-8");
+        assert_eq!(
+            process_ollama_ndjson_line(tail, &tx, &mut parser),
+            OllamaLineAction::Done
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::Chunk(text) if text == "Zaguán 🚀")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::Chunk(text) if text == "!")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::Done { .. })));
+    }
+
+    #[test]
+    fn xml_tool_call_fallback_detects_single_and_chunked_calls_before_stripping() {
+        let mut mgr = ChatManager::new(10);
+        mgr.update_stream_profile(ProviderId::Ollama, "qwen2.5-coder:7b");
+        let mut conversation = ConversationHistory::new();
+        conversation.push(ChatMessage::new(ChatRole::User, "Read Cargo.toml".to_string()));
+        ChatManager::ensure_assistant_placeholder(&mut conversation);
+
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = ProviderEventSender::new(raw_tx, Arc::new(tokio::sync::Notify::new()));
+        mgr.rx = Some(rx);
+        mgr.streaming = true;
+
+        tx.send_chunk(
+            r#"<tool_call>{"name":"read_file","arguments":{"path":"Cargo.toml"}}</tool_call>"#
+                .to_string(),
+        )
+        .unwrap();
+        tx.send(ChatEvent::Done {
+            finish_reason: "stop".to_string(),
+        })
+        .unwrap();
+
+        let mut results = Vec::new();
+        loop {
+            let res = mgr.drain_events(&mut conversation);
+            if matches!(res, DrainResult::None) {
+                break;
+            }
+            results.push(res);
+        }
+
+        assert!(results.iter().any(|r| matches!(
+            r,
+            DrainResult::ToolCreated(_, calls)
+                if calls.len() == 1 && calls[0].function.name == "read_file"
+        )));
+        assert!(results.iter().any(|r| matches!(
+            r,
+            DrainResult::ToolCalls(calls, _)
+                if calls.len() == 1 && calls[0].function.name == "read_file"
+        )));
+    }
+
+    #[test]
+    fn context_length_exceeded_and_message_too_large_terminate_stream_state() {
+        for is_context in [true, false] {
+            let mut mgr = ChatManager::new(10);
+            let mut conversation = ConversationHistory::new();
+            ChatManager::ensure_assistant_placeholder(&mut conversation);
+
+            let (raw_tx, rx) = mpsc::channel();
+            let tx = ProviderEventSender::new(raw_tx, Arc::new(tokio::sync::Notify::new()));
+            mgr.rx = Some(rx);
+            mgr.streaming = true;
+
+            if is_context {
+                tx.send(ChatEvent::ContextLengthExceeded {
+                    message: "too long".to_string(),
+                    token_count: Some(100),
+                    max_tokens: Some(50),
+                    excess: Some(50),
+                    recoverable: true,
+                    recovery_hint: None,
+                })
+                .unwrap();
+            } else {
+                tx.send(ChatEvent::MessageTooLarge {
+                    message: "too big".to_string(),
+                    recovery_hint: "shrink".to_string(),
+                })
+                .unwrap();
+            }
+
+            let res = mgr.drain_events(&mut conversation);
+            if is_context {
+                assert!(matches!(res, DrainResult::ContextLengthExceeded { .. }));
+            } else {
+                assert!(matches!(res, DrainResult::MessageTooLarge { .. }));
+            }
+            assert!(!mgr.streaming);
+            assert!(mgr.rx.is_none());
+        }
+    }
+
+    #[test]
+    fn take_zaguan_stop_target_ignores_local_providers() {
+        let mut mgr = ChatManager::new(10);
+        mgr.ws_client = Some(Arc::new(BladeWsClient::new(
+            "https://example.invalid".to_string(),
+            "key".to_string(),
+        )));
+        mgr.update_stream_profile(ProviderId::Ollama, "llama3");
+        assert!(mgr.take_zaguan_stop_target().is_none());
+
+        mgr.update_stream_profile(ProviderId::Zaguan, "claude");
+        assert!(mgr.take_zaguan_stop_target().is_some());
     }
 }

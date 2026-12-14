@@ -350,19 +350,20 @@ pub async fn handle_send_message<R: Runtime>(
     let (parsed_message, forced_tool) = parse_command(&message);
     let visible_user_message = parsed_message.clone();
 
-    // Check for pending error feedback from previous turn (e.g. message too large)
-    // Prepend it as a system note so the model knows what happened
-    let mut actual_message: String = {
-        let mut feedback = state
+    // Peek pending error feedback from previous turn (e.g. message too large).
+    // Do not consume it until pre-flight validation and start_stream succeed.
+    let peeked_error_feedback: Option<String> = {
+        let feedback = state
             .pending_error_feedback
             .lock()
             .map_err(|e| format!("Failed to lock pending_error_feedback: {}", e))?;
-        if let Some(hint) = feedback.take() {
-            eprintln!("[SEND MSG] Prepending error feedback to message: {}", hint);
-            format!("[SYSTEM NOTE: {}]\n\n{}", hint, parsed_message)
-        } else {
-            parsed_message
-        }
+        feedback.clone()
+    };
+    let mut actual_message: String = if let Some(ref hint) = peeked_error_feedback {
+        eprintln!("[SEND MSG] Prepending error feedback to message: {}", hint);
+        format!("[SYSTEM NOTE: {}]\n\n{}", hint, parsed_message)
+    } else {
+        parsed_message
     };
     if !normalized_mentions.is_empty() {
         let mention_preview = normalized_mentions
@@ -556,37 +557,6 @@ pub async fn handle_send_message<R: Runtime>(
     let selection = select_turn_model(&state, model_id.as_deref()).await?;
     let is_local_model = selection.is_local();
 
-    // 1. Add User Message
-    {
-        let mut conversation = state
-            .conversation
-            .lock()
-            .map_err(|e| format!("Failed to lock conversation: {}", e))?;
-        let mut chat_msg = crate::protocol::ChatMessage::new(
-            crate::protocol::ChatRole::User,
-            visible_user_message.clone(),
-        );
-        if let Some(client_id) = message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            chat_msg.id = Some(client_id.to_string());
-        }
-        chat_msg.backend_content = Some(actual_message.clone());
-        chat_msg.images = images.clone();
-        chat_msg.resources = resource_provenance;
-        if !normalized_mentions.is_empty() {
-            chat_msg.mentions = Some(
-                normalized_mentions
-                    .iter()
-                    .map(|mention| crate::protocol::ChatMention {
-                        kind: mention.kind.clone(),
-                        path: mention.path.clone(),
-                        is_dir: mention.is_dir,
-                    })
-                    .collect(),
-            );
-        }
-        conversation.push(chat_msg);
-    }
-
     // Commands like @research, @search, @web are now handled directly by zcoderd
     // No need to modify the message - just send it as-is
     if let Some((tool_name, query)) = forced_tool {
@@ -597,6 +567,8 @@ pub async fn handle_send_message<R: Runtime>(
         eprintln!("[COMMAND] zcoderd will handle this directly");
     }
 
+    // Apply image-only fallback prompt BEFORE building `chat_msg.backend_content`
+    // so history, Ollama, OpenAI-compat, and Zaguan replay all preserve it.
     let image_count = images.as_ref().map(|imgs| imgs.len()).unwrap_or(0);
     actual_message =
         ensure_non_empty_image_prompt(visible_user_message.as_str(), actual_message, image_count);
@@ -612,6 +584,31 @@ pub async fn handle_send_message<R: Runtime>(
         );
     }
 
+    // Build user ChatMessage up front; it is pushed into conversation right before
+    // `start_stream` and rolled back cleanly if `start_stream` fails.
+    let mut pending_user_msg = crate::protocol::ChatMessage::new(
+        crate::protocol::ChatRole::User,
+        visible_user_message.clone(),
+    );
+    if let Some(client_id) = message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pending_user_msg.id = Some(client_id.to_string());
+    }
+    pending_user_msg.backend_content = Some(actual_message.clone());
+    pending_user_msg.images = images.clone();
+    pending_user_msg.resources = resource_provenance;
+    if !normalized_mentions.is_empty() {
+        pending_user_msg.mentions = Some(
+            normalized_mentions
+                .iter()
+                .map(|mention| crate::protocol::ChatMention {
+                    kind: mention.kind.clone(),
+                    path: mention.path.clone(),
+                    is_dir: mention.is_dir,
+                })
+                .collect(),
+        );
+    }
+
     // 2. Start Stream
     let mcp_remote_blocked = state.remote_control.is_configured().await;
     let workspace_path = {
@@ -621,10 +618,22 @@ pub async fn handle_send_message<R: Runtime>(
             .map_err(|e| format!("Failed to lock workspace: {}", e))?;
         workspace.workspace.clone()
     };
-    let (storage_mode_from_settings, auto_approve_run_commands) = tokio::task::spawn_blocking({
+    // Precompute all synchronous disk/filesystem context off the chat mutexes
+    // (settings, active-file identity, project ID, skills snapshot, local instructions/prompt).
+    let (
+        storage_mode_from_settings,
+        auto_approve_run_commands,
+        active_file_identity,
+        staged_turn_io,
+    ) = tokio::task::spawn_blocking({
         let workspace_path = workspace_path.clone();
+        let effective_active_file = effective_active_file.clone();
+        let effective_open_files = effective_open_files.clone();
+        let active_buffer_content = active_buffer_content.clone();
+        let provider = selection.provider;
+        let model_id_for_request = selection.model_id_for_request.clone();
         move || {
-            workspace_path
+            let (mode, auto_approve) = workspace_path
                 .as_ref()
                 .map(|p| {
                     let settings = project_settings::load_project_settings_or_default(p);
@@ -634,37 +643,34 @@ pub async fn handle_send_message<R: Runtime>(
                     };
                     (mode, settings.auto_approve_run_commands)
                 })
-                .unwrap_or_else(|| ("local".to_string(), false))
+                .unwrap_or_else(|| ("local".to_string(), false));
+            let active_identity = match (workspace_path.as_ref(), effective_active_file.as_ref()) {
+                (Some(root), Some(active)) => crate::warmup_bundle::active_file_identity(
+                    root,
+                    active,
+                    active_buffer_content.as_deref(),
+                ),
+                _ => None,
+            };
+            let turn_io = crate::chat_manager::preload_turn_io(
+                provider,
+                &model_id_for_request,
+                workspace_path.as_ref(),
+                effective_active_file.as_deref(),
+                Some(&effective_open_files),
+            );
+            (mode, auto_approve, active_identity, Some(turn_io))
         }
     })
     .await
     .unwrap_or_else(|error| {
-        eprintln!("[CHAT] project settings task failed: {}", error);
-        ("local".to_string(), false)
+        eprintln!("[CHAT] pre-turn I/O task failed: {}", error);
+        ("local".to_string(), false, None, None)
     });
     let storage_mode = if is_local_model {
         Some("local".to_string())
     } else {
         Some(storage_mode_from_settings)
-    };
-    // Compute the active file's identity (content hash + dirty flag) off the
-    // chat locks, reusing the warmup snapshot's exact bytes and policy so
-    // zcoderd can validate the warmed context against this live turn without a
-    // redundant read. `None` = warmup prefetch disabled or file outside the
-    // workspace (legacy hashless entry).
-    let active_file_identity = match (workspace_path.clone(), effective_active_file.clone()) {
-        (Some(root), Some(active)) => {
-            let buffer = active_buffer_content.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::warmup_bundle::active_file_identity(&root, &active, buffer.as_deref())
-            })
-            .await
-            .unwrap_or_else(|error| {
-                eprintln!("[CHAT] active-file identity task failed: {}", error);
-                None
-            })
-        }
-        _ => None,
     };
     if active_file_identity
         .as_ref()
@@ -706,9 +712,9 @@ pub async fn handle_send_message<R: Runtime>(
 
         let composite_tools_enabled = state.feature_flags.composite_tools_enabled();
 
-        // Hand the off-lock identity to the manager for this fresh turn; it is
-        // consumed (taken) when the Zaguan workspace payload is built.
+        // Hand the off-lock identity and preloaded disk context to the manager for this fresh turn.
         mgr.stage_active_file_identity(active_file_identity);
+        mgr.stage_turn_io(staged_turn_io);
         let shared_ls = state
             .language_service
             .read()
@@ -745,7 +751,10 @@ pub async fn handle_send_message<R: Runtime>(
             }
         }
 
-        mgr.start_stream(
+        let rollback_point = conversation.push_rollback_point();
+        conversation.push(pending_user_msg);
+
+        if let Err(err) = mgr.start_stream(
             actual_message,
             &mut conversation,
             &config,
@@ -759,8 +768,18 @@ pub async fn handle_send_message<R: Runtime>(
             storage_mode,
             effective_mode,
             composite_tools_enabled,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            conversation.restore_push_rollback_point(rollback_point);
+            return Err(err);
+        }
+
+        if let Some(ref consumed_hint) = peeked_error_feedback {
+            if let Ok(mut feedback) = state.pending_error_feedback.lock() {
+                if feedback.as_ref() == Some(consumed_hint) {
+                    *feedback = None;
+                }
+            }
+        }
 
         blade_event_scheduler::reset_chat_stream();
         mgr.turn_generation
@@ -832,20 +851,28 @@ pub async fn handle_send_message<R: Runtime>(
                 // This fixes the bug where the loop would break after continue_tool_batch
                 // because streaming=false but rx=Some(channel) - we're still waiting for events!
                 if !is_streaming && !has_rx {
+                    // Re-verify generation + stop_requested before mutating metadata or autosaving.
+                    let expected_conversation_id = {
+                        let mgr = state.chat_manager.lock().unwrap();
+                        if mgr.turn_generation != orchestration_generation || mgr.stop_requested() {
+                            break;
+                        }
+                        let mut conversation = state.conversation.lock().unwrap();
+                        conversation.metadata.session_id = session_id.clone();
+                        conversation.metadata.id.clone()
+                    };
+
                     // Auto-save conversation delta before emitting done; run heavier
                     // local artifact extraction + SQLite indexing off the completion
                     // critical path and completely outside state.conversation.lock().
                     let local_artifact_task: Option<(std::path::PathBuf, LocalArtifactSnapshot)> = {
-                        {
-                            let mut conversation = state.conversation.lock().unwrap();
-                            conversation.metadata.session_id = session_id.clone();
-                        }
                         let workspace_path = {
                             let workspace = state.workspace.lock().unwrap();
                             workspace.workspace.clone()
                         };
                         let blocking_app_handle = app_handle.clone();
                         let is_local_model_clone = is_local_model;
+                        let expected_id_for_save = expected_conversation_id.clone();
                         let autosave_result = tokio::task::spawn_blocking(move || {
                             let state = blocking_app_handle.state::<AppState>();
 
@@ -854,6 +881,9 @@ pub async fn handle_send_message<R: Runtime>(
                                 // history is locked; perform disk I/O afterward.
                                 let (delta, saved_dirty, saved_len) = {
                                     let conversation = state.conversation.lock().unwrap();
+                                    if conversation.metadata.id != expected_id_for_save {
+                                        return Ok(None);
+                                    }
                                     let start = store.changed_tail_start_for_history(&conversation);
                                     (
                                         crate::conversation_store::ConversationDelta::from_history(
@@ -874,13 +904,13 @@ pub async fn handle_send_message<R: Runtime>(
                                         conversation.mark_saved();
                                     }
                                 }
-                                Ok(id)
+                                Ok(Some(id))
                             });
 
-                            if let Err(e) = &saved_id {
-                                eprintln!("Failed to auto-save conversation: {}", e);
-                            } else if let Ok(id) = &saved_id {
-                                println!("Auto-saved conversation: {}", id);
+                            match &saved_id {
+                                Err(e) => eprintln!("Failed to auto-save conversation: {}", e),
+                                Ok(Some(id)) => println!("Auto-saved conversation: {}", id),
+                                Ok(None) => return None,
                             }
 
                             // RFC-002: Snapshot raw message strings briefly under lock so
@@ -894,6 +924,9 @@ pub async fn handle_send_message<R: Runtime>(
                                 {
                                     let snapshot = {
                                         let conversation = state.conversation.lock().unwrap();
+                                        if conversation.metadata.id != expected_id_for_save {
+                                            return None;
+                                        }
                                         let title = if conversation.metadata.title.is_empty() {
                                             "Untitled".to_string()
                                         } else {
@@ -947,7 +980,13 @@ pub async fn handle_send_message<R: Runtime>(
                             }
                         }
                     };
-                    blade_event_scheduler::flush_now();
+                    if !is_turn_active(&state, orchestration_generation) {
+                        break;
+                    }
+                    blade_event_scheduler::flush_now_async().await;
+                    if !is_turn_active(&state, orchestration_generation) {
+                        break;
+                    }
                     window
                         .emit(
                             crate::events::event_names::CHAT_DONE,
@@ -1096,57 +1135,24 @@ pub async fn handle_send_message<R: Runtime>(
                 }
             } else if let DrainResult::Error(e) = result {
                 crate::telegram_service::cancel_telegram_interaction();
-                {
-                    let app_for_save = app_handle.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let state = app_for_save.state::<AppState>();
-                        let _ = state.with_conversation_store(|store| {
-                            let (delta, saved_dirty, saved_len) = {
-                                let conversation = state.conversation.lock().unwrap();
-                                if conversation.is_empty()
-                                    && conversation.dirty_from_sequence().is_none()
-                                {
-                                    return Ok(());
-                                }
-                                let start = store.changed_tail_start_for_history(&conversation);
-                                (
-                                    crate::conversation_store::ConversationDelta::from_history(
-                                        &conversation,
-                                        start,
-                                    ),
-                                    conversation.dirty_from_sequence(),
-                                    conversation.absolute_len(),
-                                )
-                            };
-                            let id = delta.conversation_id().to_string();
-                            store.save_delta(delta)?;
-                            if let Ok(mut conversation) = state.conversation.lock() {
-                                if conversation.metadata.id == id
-                                    && conversation.dirty_from_sequence() == saved_dirty
-                                    && conversation.absolute_len() == saved_len
-                                {
-                                    conversation.mark_saved();
-                                }
-                            }
-                            Ok(())
-                        });
-                    })
+                save_conversation_if_generation_matches(&app_handle, orchestration_generation)
                     .await;
+                blade_event_scheduler::flush_now_async().await;
+                if is_turn_active(&state, orchestration_generation) {
+                    window
+                        .emit(
+                            crate::events::event_names::CHAT_ERROR,
+                            crate::events::ChatErrorPayload {
+                                code: "request_failed".to_string(),
+                                error: Some("Request failed".to_string()),
+                                message: Some(e.clone()),
+                                detail: Some(e),
+                                i18n_key: Some("chat.system.requestFailed".to_string()),
+                                i18n_params: None,
+                            },
+                        )
+                        .unwrap_or_default();
                 }
-                blade_event_scheduler::flush_now();
-                window
-                    .emit(
-                        crate::events::event_names::CHAT_ERROR,
-                        crate::events::ChatErrorPayload {
-                            code: "request_failed".to_string(),
-                            error: Some("Request failed".to_string()),
-                            message: Some(e.clone()),
-                            detail: Some(e),
-                            i18n_key: Some("chat.system.requestFailed".to_string()),
-                            i18n_params: None,
-                        },
-                    )
-                    .unwrap_or_default();
                 break;
             } else if let DrainResult::ToolCreated(msg_id, new_calls) = result {
                 for tc in &new_calls {
@@ -1205,7 +1211,10 @@ pub async fn handle_send_message<R: Runtime>(
                     ),
                 );
             } else if let DrainResult::ApprovalRequest(payload) = result {
-                blade_event_scheduler::flush_now();
+                blade_event_scheduler::flush_now_async().await;
+                if !is_turn_active(&state, orchestration_generation) {
+                    break;
+                }
                 window
                     .emit(
                         crate::events::event_names::APPROVAL_REQUEST,
@@ -1360,25 +1369,31 @@ pub async fn handle_send_message<R: Runtime>(
                     "[LIB] Context length exceeded: {} (tokens: {:?}/{:?})",
                     message, token_count, max_tokens
                 );
-                blade_event_scheduler::flush_now();
-                let _ = window.emit(
-                    "context-length-exceeded",
-                    crate::events::ContextLengthExceededPayload {
-                        message,
-                        token_count,
-                        max_tokens,
-                        excess,
-                        recoverable,
-                        recovery_hint,
-                        title_key: Some("chat.system.contextLimitReachedTitle".to_string()),
-                        recoverable_hint_key: Some(
-                            "chat.system.contextLimitRecoverable".to_string(),
-                        ),
-                        non_recoverable_hint_key: Some(
-                            "chat.system.contextLimitRestart".to_string(),
-                        ),
-                    },
-                );
+                crate::telegram_service::cancel_telegram_interaction();
+                save_conversation_if_generation_matches(&app_handle, orchestration_generation)
+                    .await;
+                blade_event_scheduler::flush_now_async().await;
+                if is_turn_active(&state, orchestration_generation) {
+                    let _ = window.emit(
+                        "context-length-exceeded",
+                        crate::events::ContextLengthExceededPayload {
+                            message,
+                            token_count,
+                            max_tokens,
+                            excess,
+                            recoverable,
+                            recovery_hint,
+                            title_key: Some("chat.system.contextLimitReachedTitle".to_string()),
+                            recoverable_hint_key: Some(
+                                "chat.system.contextLimitRecoverable".to_string(),
+                            ),
+                            non_recoverable_hint_key: Some(
+                                "chat.system.contextLimitRestart".to_string(),
+                            ),
+                        },
+                    );
+                }
+                break;
             } else if let DrainResult::MessageTooLarge {
                 message,
                 recovery_hint,
@@ -1389,36 +1404,42 @@ pub async fn handle_send_message<R: Runtime>(
                     "[LIB] Message too large: {} (hint: {})",
                     message, recovery_hint
                 );
-                blade_event_scheduler::flush_now();
-                window
-                    .emit(
-                        crate::events::event_names::CHAT_ERROR,
-                        crate::events::ChatErrorPayload {
-                            code: "response_too_large".to_string(),
-                            error: Some("Response too large".to_string()),
-                            message: Some(message.clone()),
-                            detail: Some(recovery_hint.clone()),
-                            i18n_key: Some("chat.system.responseTooLargeTitle".to_string()),
-                            i18n_params: None,
-                        },
-                    )
-                    .unwrap_or_default();
-                window
-                    .emit(
-                        "message-too-large",
-                        crate::events::MessageTooLargePayload {
-                            message,
-                            recovery_hint: recovery_hint.clone(),
-                            title_key: Some("chat.system.responseTooLargeTitle".to_string()),
-                            recovery_hint_label_key: Some(
-                                "chat.system.recoveryHintLabel".to_string(),
-                            ),
-                        },
-                    )
-                    .unwrap_or_default();
-                // Store recovery hint so it gets prepended to the next user message
-                let state = app_handle.state::<AppState>();
-                *state.pending_error_feedback.lock().unwrap() = Some(recovery_hint);
+                crate::telegram_service::cancel_telegram_interaction();
+                save_conversation_if_generation_matches(&app_handle, orchestration_generation)
+                    .await;
+                blade_event_scheduler::flush_now_async().await;
+                if is_turn_active(&state, orchestration_generation) {
+                    window
+                        .emit(
+                            crate::events::event_names::CHAT_ERROR,
+                            crate::events::ChatErrorPayload {
+                                code: "response_too_large".to_string(),
+                                error: Some("Response too large".to_string()),
+                                message: Some(message.clone()),
+                                detail: Some(recovery_hint.clone()),
+                                i18n_key: Some("chat.system.responseTooLargeTitle".to_string()),
+                                i18n_params: None,
+                            },
+                        )
+                        .unwrap_or_default();
+                    window
+                        .emit(
+                            "message-too-large",
+                            crate::events::MessageTooLargePayload {
+                                message,
+                                recovery_hint: recovery_hint.clone(),
+                                title_key: Some("chat.system.responseTooLargeTitle".to_string()),
+                                recovery_hint_label_key: Some(
+                                    "chat.system.recoveryHintLabel".to_string(),
+                                ),
+                            },
+                        )
+                        .unwrap_or_default();
+                    // Store recovery hint so it gets prepended to the next user message
+                    let state = app_handle.state::<AppState>();
+                    *state.pending_error_feedback.lock().unwrap() = Some(recovery_hint);
+                }
+                break;
             } else if let DrainResult::ToolCalls(calls, content) = result {
                 println!("Tools requested: {:?}. Executing...", calls.len());
                 let state = app_handle.state::<AppState>();
@@ -1507,6 +1528,14 @@ pub async fn handle_send_message<R: Runtime>(
                     None
                 });
 
+                // Re-verify generation + stop_requested after blocking tool execution
+                // so a stopped/replaced turn never installs phantom confirmation dialogs.
+                if !is_turn_active(&state, orchestration_generation) {
+                    let mut workflow = state.workflow.lock().unwrap();
+                    let _ = workflow.take_pending();
+                    break;
+                }
+
                 // Auto-execute commands (CHECK PENDING)
                 let pending_opt = {
                     let mut workflow = state.workflow.lock().unwrap();
@@ -1550,113 +1579,149 @@ pub async fn handle_send_message<R: Runtime>(
                         // If we reach here, there ARE pending items that need approval
                         // MUST go through the approval flow
 
+                        let mut actions = Vec::new();
+                        for cmd in &batch.commands {
+                            if batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id) {
+                                continue;
+                            }
+                            let root_command = extract_root_command(&cmd.command);
+                            let cwd_outside_workspace = is_cwd_outside_workspace(
+                                ws_root.as_deref(),
+                                cmd.cwd.as_deref(),
+                            );
+                            actions.push(crate::events::StructuredAction {
+                                id: cmd.call.id.clone(),
+                                command: cmd.command.clone(),
+                                description: format!("Run command: {}", cmd.command),
+                                action_kind: crate::events::StructuredActionKind::Command,
+                                description_key: Some(
+                                    "approval.runCommandDescription".to_string(),
+                                ),
+                                description_params: Some(std::collections::BTreeMap::from([(
+                                    "command".to_string(),
+                                    cmd.command.clone(),
+                                )])),
+                                cwd: cmd.cwd.clone(),
+                                root_command,
+                                cwd_outside_workspace,
+                                is_generic_tool: false,
+                            });
+                        }
+                        for conf in &batch.confirms {
+                            if batch.file_results.iter().any(|(c, _)| c.id == conf.call.id) {
+                                continue;
+                            }
+                            actions.push(crate::events::StructuredAction {
+                                id: conf.call.id.clone(),
+                                command: conf.tool_name.clone(),
+                                description: conf.description.clone(),
+                                action_kind: crate::events::StructuredActionKind::GenericTool,
+                                description_key: None,
+                                description_params: None,
+                                cwd: None,
+                                root_command: None,
+                                cwd_outside_workspace: None,
+                                is_generic_tool: true,
+                            });
+                        }
+
+                        // Flush queued deltas before showing the confirmation dialog
+                        blade_event_scheduler::flush_now_async().await;
+
                         // UNIFIED BLOCKING SYSTEM
-                        // 1. Store the full batch in AppState so approval commands can update it
-                        {
-                            let mut batch_guard = state.pending_batch.lock().unwrap();
-                            *batch_guard = Some(batch.clone());
-                        }
-
-                        // 2. Emit UI events
-                        // Handle Commands and Confirms
-                        if !batch.commands.is_empty() || !batch.confirms.is_empty() {
-                            let mut actions = Vec::new();
-                            for cmd in &batch.commands {
-                                if batch.file_results.iter().any(|(c, _)| c.id == cmd.call.id) {
-                                    continue;
-                                }
-                                let root_command = extract_root_command(&cmd.command);
-                                let cwd_outside_workspace = is_cwd_outside_workspace(
-                                    ws_root.as_deref(),
-                                    cmd.cwd.as_deref(),
-                                );
-                                actions.push(crate::events::StructuredAction {
-                                    id: cmd.call.id.clone(),
-                                    command: cmd.command.clone(),
-                                    description: format!("Run command: {}", cmd.command),
-                                    action_kind: crate::events::StructuredActionKind::Command,
-                                    description_key: Some(
-                                        "approval.runCommandDescription".to_string(),
-                                    ),
-                                    description_params: Some(std::collections::BTreeMap::from([(
-                                        "command".to_string(),
-                                        cmd.command.clone(),
-                                    )])),
-                                    cwd: cmd.cwd.clone(),
-                                    root_command,
-                                    cwd_outside_workspace,
-                                    is_generic_tool: false,
-                                });
-                            }
-                            for conf in &batch.confirms {
-                                if batch.file_results.iter().any(|(c, _)| c.id == conf.call.id) {
-                                    continue;
-                                }
-                                actions.push(crate::events::StructuredAction {
-                                    id: conf.call.id.clone(),
-                                    command: conf.tool_name.clone(),
-                                    description: conf.description.clone(),
-                                    action_kind: crate::events::StructuredActionKind::GenericTool,
-                                    description_key: None,
-                                    description_params: None,
-                                    cwd: None,
-                                    root_command: None,
-                                    cwd_outside_workspace: None,
-                                    is_generic_tool: true,
-                                });
-                            }
-                            if !actions.is_empty() {
-                                eprintln!(
-                                    "[ORCHESTRATOR] Emitting request-confirmation with {} actions",
-                                    actions.len()
-                                );
-                                for action in &actions {
-                                    eprintln!(
-                                        "[ORCHESTRATOR]   - action: {} (id={})",
-                                        action.command, action.id
-                                    );
-                                }
-                                blade_event_scheduler::flush_now();
-                                window
-                                    .emit(
-                                        crate::events::event_names::REQUEST_CONFIRMATION,
-                                        crate::events::RequestConfirmationPayload { actions },
-                                    )
-                                    .unwrap_or_default();
-                            }
-                        }
-
-                        // 3. Block until user addresses ALL items in this batch
+                        // 1. Atomically verify this turn is still active, then install
+                        //    generation-tagged pending_batch and pending_approval BEFORE
+                        //    emitting REQUEST_CONFIRMATION so fast approvals never race.
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         {
-                            let mut guard = state.pending_approval.lock().unwrap();
-                            *guard = Some(tx);
+                            let mgr = state.chat_manager.lock().unwrap();
+                            if mgr.turn_generation != orchestration_generation
+                                || mgr.stop_requested()
+                            {
+                                break;
+                            }
+                            {
+                                let mut batch_guard = state.pending_batch.lock().unwrap();
+                                *batch_guard = Some(crate::app_state::PendingToolBatchState {
+                                    turn_generation: orchestration_generation,
+                                    batch: batch.clone(),
+                                });
+                            }
+                            {
+                                let mut guard = state.pending_approval.lock().unwrap();
+                                *guard = Some(crate::app_state::PendingApprovalState {
+                                    turn_generation: orchestration_generation,
+                                    tx,
+                                });
+                            }
                         }
 
-                        // Wait for the signal (sent by approve_change, approve_tool, or approve_all_changes)
+                        // 2. Emit UI confirmation event
+                        if !actions.is_empty() {
+                            eprintln!(
+                                "[ORCHESTRATOR] Emitting request-confirmation with {} actions",
+                                actions.len()
+                            );
+                            for action in &actions {
+                                eprintln!(
+                                    "[ORCHESTRATOR]   - action: {} (id={})",
+                                    action.command, action.id
+                                );
+                            }
+                            window
+                                .emit(
+                                    crate::events::event_names::REQUEST_CONFIRMATION,
+                                    crate::events::RequestConfirmationPayload { actions },
+                                )
+                                .unwrap_or_default();
+                        }
+
+                        // 3. Block until user addresses ALL items in this batch (or turn stops)
                         let _ = rx.await.unwrap_or(false);
 
-                        // 4. Retrieve the updated batch with all results
+                        // 4. Re-verify generation + stop_requested before taking the batch,
+                        //    and only take a batch tagged with our own orchestration_generation.
+                        if !is_turn_active(&state, orchestration_generation) {
+                            let mut batch_guard = state.pending_batch.lock().unwrap();
+                            if batch_guard
+                                .as_ref()
+                                .is_some_and(|e| e.turn_generation == orchestration_generation)
+                            {
+                                batch_guard.take();
+                            }
+                            break;
+                        }
+
                         let updated_batch = {
                             let mut batch_guard = state.pending_batch.lock().unwrap();
-                            batch_guard.take()
+                            if batch_guard
+                                .as_ref()
+                                .is_some_and(|e| e.turn_generation == orchestration_generation)
+                            {
+                                batch_guard.take().map(|e| e.batch)
+                            } else {
+                                None
+                            }
                         };
 
-                        if let Some(final_batch) = updated_batch {
-                            batch_to_run = Some(final_batch);
-                        } else {
-                            // This shouldn't happen unless something went wrong with the state
-                            batch_to_run = None;
-                        }
+                        batch_to_run = updated_batch;
                     }
                 }
 
                 if let Some(mut batch) = batch_to_run {
+                    if !is_turn_active(&state, orchestration_generation) {
+                        break;
+                    }
+
                     post_edit_validation::augment_batch_with_validation_feedback(
                         &app_handle,
                         &mut batch,
                     )
                     .await;
+
+                    if !is_turn_active(&state, orchestration_generation) {
+                        break;
+                    }
 
                     // Auto-open files in editor when file-modifying tools are called
                     // (read_file operations don't auto-open to avoid disruptive UX)
@@ -1716,47 +1781,69 @@ pub async fn handle_send_message<R: Runtime>(
                         }
                     }
 
-                    // Check if user requested stop — if so, don't start a new stream.
-                    // Use the explicit stop flag instead of inferring from rx/streaming:
-                    // local providers may legitimately close their channel after emitting tool calls.
-                    let user_stopped = {
+                    // Check if user requested stop or turn was replaced — if so, don't start a new stream.
+                    let (user_stopped, stale_turn) = {
                         let mgr = state.chat_manager.lock().unwrap();
-                        mgr.stop_requested()
+                        (
+                            mgr.stop_requested(),
+                            mgr.turn_generation != orchestration_generation,
+                        )
                     };
-                    if user_stopped {
+                    if stale_turn {
+                        break;
+                    } else if user_stopped {
                         eprintln!(
                             "[ORCHESTRATOR] User requested stop — skipping continue_tool_batch"
                         );
                         // Fall through to let the loop break naturally on next iteration
-                    } else if batch.loop_detected {
-                        // Check if loop was detected - if so, stop the agentic loop
-                        eprintln!("[AGENTIC LOOP] Stopping due to loop detection");
-                        let continued = resume_after_tool_batch(
-                            &state,
-                            batch,
-                            orchestration_generation,
-                            true,
-                        )
-                        .await;
-                        if !continued {
-                            break;
-                        }
-
-                        // Don't continue the loop - let it finish naturally
                     } else {
-                        let continued = resume_after_tool_batch(
+                        let stop_loop = batch.loop_detected;
+                        if stop_loop {
+                            eprintln!("[AGENTIC LOOP] Stopping due to loop detection");
+                        }
+                        match resume_after_tool_batch(
                             &state,
                             batch,
                             orchestration_generation,
-                            false,
+                            stop_loop,
                         )
-                        .await;
-                        if !continued {
-                            break;
+                        .await
+                        {
+                            Ok(true) => {
+                                if !stop_loop {
+                                    continue;
+                                }
+                            }
+                            Ok(false) => break,
+                            Err(err) => {
+                                eprintln!("[ORCHESTRATOR] continue_tool_batch failed: {}", err);
+                                crate::telegram_service::cancel_telegram_interaction();
+                                save_conversation_if_generation_matches(
+                                    &app_handle,
+                                    orchestration_generation,
+                                )
+                                .await;
+                                blade_event_scheduler::flush_now_async().await;
+                                if is_turn_active(&state, orchestration_generation) {
+                                    window
+                                        .emit(
+                                            crate::events::event_names::CHAT_ERROR,
+                                            crate::events::ChatErrorPayload {
+                                                code: "request_failed".to_string(),
+                                                error: Some("Request failed".to_string()),
+                                                message: Some(err.clone()),
+                                                detail: Some(err),
+                                                i18n_key: Some(
+                                                    "chat.system.requestFailed".to_string(),
+                                                ),
+                                                i18n_params: None,
+                                            },
+                                        )
+                                        .unwrap_or_default();
+                                }
+                                break;
+                            }
                         }
-
-                        // Continue polling for the new response
-                        continue;
                     }
                 }
             }
@@ -1766,45 +1853,124 @@ pub async fn handle_send_message<R: Runtime>(
     Ok(())
 }
 
+fn is_turn_active(state: &AppState, orchestration_generation: uuid::Uuid) -> bool {
+    let mgr = state.chat_manager.lock().unwrap();
+    mgr.turn_generation == orchestration_generation && !mgr.stop_requested()
+}
+
+async fn save_conversation_if_generation_matches<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    orchestration_generation: uuid::Uuid,
+) {
+    let expected_id = {
+        let state = app_handle.state::<AppState>();
+        let mgr = state.chat_manager.lock().unwrap();
+        if mgr.turn_generation != orchestration_generation {
+            return;
+        }
+        let conversation = state.conversation.lock().unwrap();
+        conversation.metadata.id.clone()
+    };
+    let app_for_save = app_handle.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let state = app_for_save.state::<AppState>();
+        let _ = state.with_conversation_store(|store| {
+            let (delta, saved_dirty, saved_len) = {
+                let conversation = state.conversation.lock().unwrap();
+                if conversation.metadata.id != expected_id {
+                    return Ok(());
+                }
+                if conversation.is_empty() && conversation.dirty_from_sequence().is_none() {
+                    return Ok(());
+                }
+                let start = store.changed_tail_start_for_history(&conversation);
+                (
+                    crate::conversation_store::ConversationDelta::from_history(
+                        &conversation,
+                        start,
+                    ),
+                    conversation.dirty_from_sequence(),
+                    conversation.absolute_len(),
+                )
+            };
+            let id = delta.conversation_id().to_string();
+            store.save_delta(delta)?;
+            if let Ok(mut conversation) = state.conversation.lock() {
+                if conversation.metadata.id == id
+                    && conversation.dirty_from_sequence() == saved_dirty
+                    && conversation.absolute_len() == saved_len
+                {
+                    conversation.mark_saved();
+                }
+            }
+            Ok(())
+        });
+    })
+    .await;
+}
+
 async fn resume_after_tool_batch(
     state: &State<'_, AppState>,
     batch: crate::ai_workflow::PendingToolBatch,
     orchestration_generation: uuid::Uuid,
     stop_loop: bool,
-) -> bool {
+) -> Result<bool, String> {
     let workspace_path = state.workspace_root();
-    let is_local_mode = tokio::task::spawn_blocking({
+    let pre_selection = state.selected_model.lock().unwrap().clone();
+    let active_file = state.active_file.lock().unwrap().clone();
+    let open_files = state.open_files.lock().unwrap().clone();
+
+    let (is_local_mode, staged_turn_io) = tokio::task::spawn_blocking({
         let workspace_path = workspace_path.clone();
+        let pre_selection = pre_selection.clone();
         move || {
-            workspace_path
+            let is_local = workspace_path
                 .as_ref()
                 .map(|ws| {
                     let settings = project_settings::load_project_settings_or_default(ws);
                     matches!(settings.storage.mode, project_settings::StorageMode::Local)
                 })
-                .unwrap_or(true)
+                .unwrap_or(true);
+            let turn_io = pre_selection.as_ref().and_then(|sel| {
+                matches!(
+                    sel.provider,
+                    crate::providers::ProviderId::Ollama
+                        | crate::providers::ProviderId::OpenAiCompat
+                )
+                .then(|| {
+                    crate::chat_manager::preload_turn_io(
+                        sel.provider,
+                        &sel.model_id_for_request,
+                        workspace_path.as_ref(),
+                        active_file.as_deref(),
+                        Some(&open_files),
+                    )
+                })
+            });
+            (is_local, turn_io)
         }
     })
     .await
     .unwrap_or_else(|error| {
         eprintln!("[CHAT] continue batch mode task failed: {}", error);
-        true
+        (true, None)
     });
 
     let http = state.http_client.clone();
     {
         let mut mgr = state.chat_manager.lock().unwrap();
+        if mgr.turn_generation != orchestration_generation || mgr.stop_requested() {
+            return Ok(false);
+        }
         if stop_loop {
             mgr.agentic_loop.stop("loop detected");
-        }
-        if mgr.turn_generation != orchestration_generation {
-            return false;
         }
         let mut conversation = state.conversation.lock().unwrap();
         let config = state.config.lock().unwrap();
         let selection = state.selected_model.lock().unwrap().clone();
         if let Some(selected) = selection {
-            mgr.continue_tool_batch(
+            mgr.stage_turn_io(staged_turn_io);
+            if let Err(err) = mgr.continue_tool_batch(
                 batch,
                 &mut conversation,
                 &config,
@@ -1812,8 +1978,10 @@ async fn resume_after_tool_batch(
                 workspace_path.as_ref(),
                 is_local_mode,
                 http,
-            )
-            .unwrap_or_else(|e| eprintln!("Continue batch failed: {}", e));
+            ) {
+                mgr.abort_and_clear_turn_on_error();
+                return Err(err);
+            }
         } else {
             // Discovery lost every model. Let the event loop finish the turn normally.
             mgr.request_stop();
@@ -1826,7 +1994,7 @@ async fn resume_after_tool_batch(
         cache.clear();
     }
 
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

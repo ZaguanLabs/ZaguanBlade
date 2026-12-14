@@ -87,8 +87,6 @@ pub struct ReasoningParser {
     tag_buffer: String,
     /// Whether we're currently inside a reasoning block
     in_reasoning: bool,
-    /// Buffer for incomplete reasoning when interrupted by tool calls
-    interrupted_reasoning: Option<String>,
 }
 
 impl Default for ReasoningParser {
@@ -109,7 +107,6 @@ impl ReasoningParser {
             current_format: None,
             tag_buffer: String::new(),
             in_reasoning: false,
-            interrupted_reasoning: None,
         }
     }
 
@@ -118,7 +115,6 @@ impl ReasoningParser {
         self.current_format = None;
         self.tag_buffer.clear();
         self.in_reasoning = false;
-        self.interrupted_reasoning = None;
     }
 
     /// Flush any buffered content when the stream ends
@@ -142,13 +138,6 @@ impl ReasoningParser {
     /// Check if currently inside a reasoning block
     pub fn is_in_reasoning(&self) -> bool {
         self.in_reasoning
-    }
-
-    /// Call when a tool call interrupts the stream
-    ///
-    /// Returns any accumulated reasoning that should be emitted before the tool call
-    pub fn interrupt_for_tool(&mut self) -> Option<String> {
-        self.interrupted_reasoning.take()
     }
 
     /// Call when resuming after tool completion
@@ -235,13 +224,6 @@ impl ReasoningParser {
                     segments.push(ReasoningSegment::Reasoning(remaining.to_string()));
                     break;
                 }
-            }
-        }
-
-        for segment in &segments {
-            if let ReasoningSegment::Reasoning(reasoning) = segment {
-                let existing = self.interrupted_reasoning.get_or_insert_with(String::new);
-                existing.push_str(reasoning);
             }
         }
 
@@ -408,17 +390,5 @@ mod tests {
 
         parser.reset();
         assert!(!parser.is_in_reasoning());
-    }
-
-    #[test]
-    fn test_interrupt_for_tool() {
-        let mut parser = ReasoningParser::new();
-        let _ = parser.process("<think>Let me search</think>");
-
-        let interrupted = parser.interrupt_for_tool();
-        assert_eq!(interrupted, Some("Let me search".to_string()));
-
-        // Second call should return None
-        assert_eq!(parser.interrupt_for_tool(), None);
     }
 }

@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
@@ -38,6 +42,7 @@ pub struct BladeWsClient {
 
 struct WsConnection {
     tx: mpsc::UnboundedSender<WsMessage>,
+    cancel: CancellationToken,
     session_id: Option<String>,
     active_request_id: Option<String>,
     storage_mode: Option<String>,
@@ -582,19 +587,26 @@ impl BladeWsClient {
         // Create channels
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
 
-        // Store connection
-        {
+        // Store connection (replacing and cleanly closing any prior connection on this client)
+        let previous_conn = {
             let mut conn = self.connection.lock().await;
-            *conn = Some(WsConnection {
+            conn.replace(WsConnection {
                 tx: msg_tx.clone(),
+                cancel: cancel.clone(),
                 session_id: None,
                 active_request_id: None,
                 storage_mode: None,
-            });
+            })
+        };
+        if let Some(prev) = previous_conn {
+            prev.cancel.cancel();
+            let _ = prev.tx.send(WsMessage::Close);
         }
 
         // Spawn write task
+        let write_cancel = cancel.clone();
         let _write_task = tokio::spawn(async move {
             while let Some(msg) = msg_rx.recv().await {
                 match msg {
@@ -624,18 +636,23 @@ impl BladeWsClient {
                     }
                 }
             }
+            write_cancel.cancel();
         });
 
         // Heartbeat: send websocket ping periodically to keep connection alive
         // Use 10-second interval for aggressive keep-alive during long-running operations
         {
             let hb_tx = msg_tx.clone();
+            let hb_cancel = cancel.clone();
             tokio::spawn(async move {
-                let interval = std::time::Duration::from_secs(10);
                 loop {
-                    tokio::time::sleep(interval).await;
-                    if hb_tx.send(WsMessage::Ping).is_err() {
-                        break;
+                    tokio::select! {
+                        _ = hb_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(WS_HEARTBEAT_INTERVAL) => {
+                            if hb_tx.send(WsMessage::Ping).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             });
@@ -644,8 +661,30 @@ impl BladeWsClient {
         // Spawn read task
         let event_tx_clone = event_tx.clone();
         let msg_tx_clone = msg_tx.clone();
+        let read_cancel = cancel.clone();
+        let connection_ref = self.connection.clone();
+        let connected_role_ref = self.connected_role.clone();
 
         tokio::spawn(async move {
+            async fn cleanup_connection(
+                connection_ref: &Arc<Mutex<Option<WsConnection>>>,
+                connected_role_ref: &Arc<RwLock<Option<crate::blade_endpoint::BladeEndpointRole>>>,
+                msg_tx: &mpsc::UnboundedSender<WsMessage>,
+                cancel: &CancellationToken,
+            ) {
+                cancel.cancel();
+                let _ = msg_tx.send(WsMessage::Close);
+                let mut conn = connection_ref.lock().await;
+                if conn
+                    .as_ref()
+                    .is_some_and(|active| active.tx.same_channel(msg_tx))
+                {
+                    *conn = None;
+                    let mut role = connected_role_ref.write().await;
+                    *role = None;
+                }
+            }
+
             // Collect environment information for the system prompt
             let mut environment = tokio::task::spawn_blocking(EnvironmentInfo::collect)
                 .await
@@ -719,20 +758,41 @@ impl BladeWsClient {
                     recoverable: Some(false),
                     recovery_hint: Some("Check your API key and try again".to_string()),
                 });
+                cleanup_connection(
+                    &connection_ref,
+                    &connected_role_ref,
+                    &msg_tx_clone,
+                    &read_cancel,
+                )
+                .await;
+                let _ = event_tx_clone.send(BladeWsEvent::Disconnected);
                 return;
             }
 
             let mut connected_event_sent = false;
+            let mut disconnected_sent = false;
 
-            // Read messages
-            while let Some(msg_result) = read.next().await {
+            // Read messages with an idle/pong timeout so half-open connections fail promptly.
+            loop {
+                let next_msg = tokio::select! {
+                    _ = read_cancel.cancelled() => break,
+                    res = tokio::time::timeout(WS_READ_IDLE_TIMEOUT, read.next()) => res,
+                };
+                let Some(msg_result) = (match next_msg {
+                    Ok(item) => item,
+                    Err(_) => {
+                        eprintln!(
+                            "[BLADE WS] Read timed out after {:?} without frames or pong",
+                            WS_READ_IDLE_TIMEOUT
+                        );
+                        break;
+                    }
+                }) else {
+                    break;
+                };
+
                 match msg_result {
                     Ok(Message::Text(text)) => {
-                        if text.len() > 500 {
-                            // eprintln!("[BLADE WS] Received: {}... ({} bytes)", &text[..200], text.len());
-                        } else {
-                            // eprintln!("[BLADE WS] Received: {}", text);
-                        }
                         if let Err(_e) = Self::parse_message_with_auth_gate(
                             text.as_ref(),
                             &event_tx_clone,
@@ -744,10 +804,12 @@ impl BladeWsClient {
                     Ok(Message::Close(_)) => {
                         // eprintln!("[BLADE WS] Connection closed by server");
                         let _ = event_tx_clone.send(BladeWsEvent::Disconnected);
+                        disconnected_sent = true;
                         break;
                     }
-                    Ok(Message::Ping(_)) => {
-                        // Pong is handled automatically by tungstenite
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                        // Pong is handled automatically by tungstenite; receiving either
+                        // frame proves liveness and resets WS_READ_IDLE_TIMEOUT.
                     }
                     Err(e) => {
                         // eprintln!("[BLADE WS] Read error: {}", e);
@@ -757,6 +819,7 @@ impl BladeWsClient {
                         if msg.contains("Connection reset by peer") {
                             // Treat connection reset as a disconnect so upstream can finish gracefully
                             let _ = event_tx_clone.send(BladeWsEvent::Disconnected);
+                            disconnected_sent = true;
                         } else if msg.contains("Space limit exceeded")
                             || msg.contains("Message too long")
                         {
@@ -792,7 +855,16 @@ impl BladeWsClient {
                 }
             }
 
-            let _ = event_tx_clone.send(BladeWsEvent::Disconnected);
+            cleanup_connection(
+                &connection_ref,
+                &connected_role_ref,
+                &msg_tx_clone,
+                &read_cancel,
+            )
+            .await;
+            if !disconnected_sent {
+                let _ = event_tx_clone.send(BladeWsEvent::Disconnected);
+            }
         });
 
         Ok(event_rx)
@@ -1226,8 +1298,12 @@ impl BladeWsClient {
 
     /// Close the WebSocket connection
     pub async fn close(&self) {
-        let conn = self.connection.lock().await;
-        if let Some(ref c) = *conn {
+        let conn = {
+            let mut guard = self.connection.lock().await;
+            guard.take()
+        };
+        if let Some(c) = conn {
+            c.cancel.cancel();
             let _ = c.tx.send(WsMessage::Close);
         }
         let mut role = self.connected_role.write().await;

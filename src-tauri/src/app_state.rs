@@ -53,6 +53,16 @@ fn get_or_try_init_arc<T>(
     Ok(value)
 }
 
+pub struct PendingToolBatchState {
+    pub turn_generation: uuid::Uuid,
+    pub batch: crate::ai_workflow::PendingToolBatch,
+}
+
+pub struct PendingApprovalState {
+    pub turn_generation: uuid::Uuid,
+    pub tx: tokio::sync::oneshot::Sender<bool>,
+}
+
 pub struct AppState {
     pub integrations: Arc<crate::integrations::runtime::IntegrationRuntime>,
     pub http_client: reqwest::Client,
@@ -65,10 +75,10 @@ pub struct AppState {
     pub api_key_from_env: AtomicBool,
     pub workflow: Mutex<AiWorkflow>,
 
-    pub pending_approval: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    pub pending_approval: Mutex<Option<PendingApprovalState>>,
     pub sso_cancel: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     pub sso_generation: AtomicU64,
-    pub pending_batch: Mutex<Option<crate::ai_workflow::PendingToolBatch>>,
+    pub pending_batch: Mutex<Option<PendingToolBatchState>>,
     pub selected_model: Mutex<Option<crate::providers::ModelSelection>>,
     pub ephemeral_docs: ephemeral_documents::EphemeralDocumentStore,
     pub active_file: Mutex<Option<String>>,

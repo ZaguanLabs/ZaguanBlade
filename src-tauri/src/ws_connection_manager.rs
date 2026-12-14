@@ -5,6 +5,7 @@
 
 use crate::blade_ws_client::{BladeWsClient, BladeWsEvent, ToolResult, WorkspaceInfo};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -27,15 +28,22 @@ struct AuthState {
     capabilities: Vec<String>,
 }
 
+#[derive(Default)]
+struct SubscriberState {
+    auth_state: Option<AuthState>,
+    subscribers: Vec<mpsc::UnboundedSender<BladeWsEvent>>,
+}
+
 /// Manages a persistent WebSocket connection to zcoderd
 pub struct WsConnectionManager {
     blade_url: RwLock<String>,
     api_key: RwLock<String>,
-    client: Mutex<Option<BladeWsClient>>,
+    connect_lock: Mutex<()>,
+    active_connection_id: AtomicU64,
+    client: Mutex<Option<(u64, BladeWsClient)>>,
     state: RwLock<ConnectionState>,
-    event_subscribers: Mutex<Vec<mpsc::UnboundedSender<BladeWsEvent>>>,
+    subscribers: Mutex<SubscriberState>,
     session_id: RwLock<Option<String>>,
-    auth_state: RwLock<Option<AuthState>>,
     storage_mode: RwLock<Option<String>>,
     /// Latched when the server rejects our credentials (HTTP 401/403 on the
     /// websocket upgrade). Redialing with the same key cannot succeed, so
@@ -49,18 +57,24 @@ impl WsConnectionManager {
         Self {
             blade_url: RwLock::new(blade_url),
             api_key: RwLock::new(api_key),
+            connect_lock: Mutex::new(()),
+            active_connection_id: AtomicU64::new(0),
             client: Mutex::new(None),
             state: RwLock::new(ConnectionState::Disconnected),
-            event_subscribers: Mutex::new(Vec::new()),
+            subscribers: Mutex::new(SubscriberState::default()),
             session_id: RwLock::new(None),
-            auth_state: RwLock::new(None),
             storage_mode: RwLock::new(None),
             auth_rejected: RwLock::new(false),
         }
     }
 
+    fn is_active_connection(&self, connection_id: u64) -> bool {
+        self.active_connection_id.load(Ordering::SeqCst) == connection_id
+    }
+
     /// Update credentials (e.g., when user changes API key in settings)
     pub async fn update_credentials(&self, blade_url: String, api_key: String) {
+        let _connect_guard = self.connect_lock.lock().await;
         {
             let mut url = self.blade_url.write().await;
             *url = blade_url;
@@ -74,7 +88,7 @@ impl WsConnectionManager {
             *auth_rejected = false;
         }
         // Force reconnect with new credentials
-        self.disconnect().await;
+        self.disconnect_locked().await;
     }
 
     /// Get current session ID
@@ -93,12 +107,13 @@ impl WsConnectionManager {
     pub async fn ensure_connected(
         self: &Arc<Self>,
     ) -> Result<mpsc::UnboundedReceiver<BladeWsEvent>, String> {
+        let _connect_guard = self.connect_lock.lock().await;
         if *self.auth_rejected.read().await {
             return Err(crate::blade_ws_client::WS_AUTH_REJECTED_MESSAGE.to_string());
         }
         let current_client = {
             let client_lock = self.client.lock().await;
-            client_lock.as_ref().cloned()
+            client_lock.as_ref().map(|(_, client)| client.clone())
         };
         let has_client = current_client.is_some();
 
@@ -118,14 +133,19 @@ impl WsConnectionManager {
 
         if !has_client || matches!(state, ConnectionState::Disconnected) || should_return_to_primary
         {
-            self.connect().await?;
+            self.connect_locked().await?;
         }
 
         Ok(self.add_subscriber().await)
     }
 
-    /// Connect to the WebSocket server
-    async fn connect(self: &Arc<Self>) -> Result<(), String> {
+    /// Connect to the WebSocket server (caller must hold `self.connect_lock`).
+    async fn connect_locked(self: &Arc<Self>) -> Result<(), String> {
+        // Advance the active connection ID before closing the prior socket so the
+        // old fanout task cannot overwrite state or broadcast Disconnected onto
+        // this new connection.
+        let connection_id = self.active_connection_id.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Set state to connecting
         {
             let mut state = self.state.write().await;
@@ -137,8 +157,22 @@ impl WsConnectionManager {
         let previous_session_id = self.get_session_id().await;
         let previous_client = {
             let mut client_lock = self.client.lock().await;
-            client_lock.take()
+            client_lock.take().map(|(_, client)| client)
         };
+        {
+            let mut sub_state = self.subscribers.lock().await;
+            sub_state.auth_state = None;
+            sub_state.subscribers.clear();
+        }
+        {
+            let mut session_id = self.session_id.write().await;
+            *session_id = None;
+        }
+        {
+            let mut storage_mode = self.storage_mode.write().await;
+            *storage_mode = None;
+        }
+
         if let Some(client) = previous_client {
             if let Err(error) = client
                 .close_with_session_disconnect(previous_session_id, DISCONNECT_FLUSH_WINDOW)
@@ -151,21 +185,6 @@ impl WsConnectionManager {
             }
         }
 
-        {
-            let mut auth_state = self.auth_state.write().await;
-            *auth_state = None;
-        }
-
-        {
-            let mut session_id = self.session_id.write().await;
-            *session_id = None;
-        }
-
-        {
-            let mut storage_mode = self.storage_mode.write().await;
-            *storage_mode = None;
-        }
-
         let blade_url = self.blade_url.read().await.clone();
         let api_key = self.api_key.read().await.clone();
 
@@ -175,17 +194,17 @@ impl WsConnectionManager {
 
         match client.connect(None).await {
             Ok(event_rx) => {
-                // Store the client
+                // Store the client tagged with this connection's monotonic ID
                 {
                     let mut client_lock = self.client.lock().await;
-                    *client_lock = Some(client.clone());
+                    *client_lock = Some((connection_id, client.clone()));
                 }
 
                 eprintln!("[WS MANAGER] Connected successfully");
 
                 let manager = Arc::clone(self);
                 tokio::spawn(async move {
-                    manager.run_event_fanout(event_rx).await;
+                    manager.run_event_fanout(connection_id, event_rx).await;
                 });
 
                 Ok(())
@@ -208,87 +227,56 @@ impl WsConnectionManager {
     async fn add_subscriber(&self) -> mpsc::UnboundedReceiver<BladeWsEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
 
-        if let Some(auth_state) = self.auth_state.read().await.clone() {
+        // Atomically inspect auth_state and register the subscriber so a
+        // concurrent Connected event can neither be missed nor delivered twice.
+        let mut sub_state = self.subscribers.lock().await;
+        if let Some(auth_state) = sub_state.auth_state.as_ref() {
             let _ = tx.send(BladeWsEvent::Connected {
-                user_id: auth_state.user_id,
-                server_version: auth_state.server_version,
-                capabilities: auth_state.capabilities,
+                user_id: auth_state.user_id.clone(),
+                server_version: auth_state.server_version.clone(),
+                capabilities: auth_state.capabilities.clone(),
             });
         }
-
-        let mut subscribers = self.event_subscribers.lock().await;
-        subscribers.push(tx);
+        sub_state.subscribers.push(tx);
         rx
     }
 
-    async fn broadcast_event(&self, event: BladeWsEvent) {
-        let mut subscribers = self.event_subscribers.lock().await;
-        subscribers.retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    async fn broadcast_event(&self, connection_id: u64, event: BladeWsEvent) {
+        let mut sub_state = self.subscribers.lock().await;
+        if !self.is_active_connection(connection_id) {
+            return;
+        }
+        sub_state
+            .subscribers
+            .retain(|subscriber| subscriber.send(event.clone()).is_ok());
     }
 
-    async fn run_event_fanout(
-        self: Arc<Self>,
-        mut event_rx: mpsc::UnboundedReceiver<BladeWsEvent>,
-    ) {
-        while let Some(event) = event_rx.recv().await {
-            match &event {
-                BladeWsEvent::Connected {
-                    user_id,
-                    server_version,
-                    capabilities,
-                } => {
-                    {
-                        let mut auth_state = self.auth_state.write().await;
-                        *auth_state = Some(AuthState {
-                            user_id: user_id.clone(),
-                            server_version: server_version.clone(),
-                            capabilities: capabilities.clone(),
-                        });
-                    }
-                    {
-                        let mut state = self.state.write().await;
-                        *state = ConnectionState::Connected;
-                    }
-                }
-                BladeWsEvent::Session { session_id, .. } => {
-                    let mut current_session = self.session_id.write().await;
-                    *current_session = Some(session_id.clone());
-                }
-                BladeWsEvent::Disconnected => {
-                    {
-                        let mut state = self.state.write().await;
-                        *state = ConnectionState::Disconnected;
-                    }
-                    {
-                        let mut auth_state = self.auth_state.write().await;
-                        *auth_state = None;
-                    }
-                    {
-                        let mut session_id = self.session_id.write().await;
-                        *session_id = None;
-                    }
-                    {
-                        let mut storage_mode = self.storage_mode.write().await;
-                        *storage_mode = None;
-                    }
-                    {
-                        let mut client_lock = self.client.lock().await;
-                        client_lock.take();
-                    }
-                }
-                _ => {}
-            }
-
-            self.broadcast_event(event).await;
+    async fn clear_connection_if_active(&self, connection_id: u64) -> bool {
+        let mut client_lock = self.client.lock().await;
+        if !self.is_active_connection(connection_id) {
+            return false;
         }
+        if client_lock
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == connection_id)
+        {
+            client_lock.take();
+        }
+        drop(client_lock);
 
+        {
+            let mut sub_state = self.subscribers.lock().await;
+            if !self.is_active_connection(connection_id) {
+                return false;
+            }
+            sub_state.auth_state = None;
+        }
         {
             let mut state = self.state.write().await;
+            if !self.is_active_connection(connection_id) {
+                return false;
+            }
             *state = ConnectionState::Disconnected;
-        }
-        {
-            let mut auth_state = self.auth_state.write().await;
-            *auth_state = None;
         }
         {
             let mut session_id = self.session_id.write().await;
@@ -298,9 +286,69 @@ impl WsConnectionManager {
             let mut storage_mode = self.storage_mode.write().await;
             *storage_mode = None;
         }
-        {
-            let mut client_lock = self.client.lock().await;
-            client_lock.take();
+        true
+    }
+
+    async fn run_event_fanout(
+        self: Arc<Self>,
+        connection_id: u64,
+        mut event_rx: mpsc::UnboundedReceiver<BladeWsEvent>,
+    ) {
+        let mut disconnected_broadcast = false;
+        while let Some(event) = event_rx.recv().await {
+            if !self.is_active_connection(connection_id) {
+                return;
+            }
+
+            match &event {
+                BladeWsEvent::Connected {
+                    user_id,
+                    server_version,
+                    capabilities,
+                } => {
+                    // Hold subscribers lock while setting auth_state and broadcasting
+                    // Connected so add_subscriber() sees a consistent atomic snapshot.
+                    let mut sub_state = self.subscribers.lock().await;
+                    if !self.is_active_connection(connection_id) {
+                        return;
+                    }
+                    sub_state.auth_state = Some(AuthState {
+                        user_id: user_id.clone(),
+                        server_version: server_version.clone(),
+                        capabilities: capabilities.clone(),
+                    });
+                    {
+                        let mut state = self.state.write().await;
+                        *state = ConnectionState::Connected;
+                    }
+                    sub_state
+                        .subscribers
+                        .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+                    continue;
+                }
+                BladeWsEvent::Session { session_id, .. } => {
+                    if self.is_active_connection(connection_id) {
+                        let mut current_session = self.session_id.write().await;
+                        *current_session = Some(session_id.clone());
+                    }
+                }
+                BladeWsEvent::Disconnected => {
+                    if self.clear_connection_if_active(connection_id).await {
+                        self.broadcast_event(connection_id, BladeWsEvent::Disconnected)
+                            .await;
+                        disconnected_broadcast = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+
+            self.broadcast_event(connection_id, event).await;
+        }
+
+        if !disconnected_broadcast && self.clear_connection_if_active(connection_id).await {
+            self.broadcast_event(connection_id, BladeWsEvent::Disconnected)
+                .await;
         }
     }
 
@@ -308,10 +356,6 @@ impl WsConnectionManager {
         &self,
         event_rx: &mut mpsc::UnboundedReceiver<BladeWsEvent>,
     ) -> Result<(), String> {
-        if self.auth_state.read().await.is_some() {
-            return Ok(());
-        }
-
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match event_rx.recv().await {
@@ -335,7 +379,7 @@ impl WsConnectionManager {
         let client_lock = self.client.lock().await;
         client_lock
             .as_ref()
-            .cloned()
+            .map(|(_, client)| client.clone())
             .ok_or_else(|| "Not connected".to_string())
     }
 
@@ -531,8 +575,7 @@ impl WsConnectionManager {
         result: ToolResult,
         model_id: Option<String>,
     ) -> Result<(), String> {
-        let client_lock = self.client.lock().await;
-        let client = client_lock.as_ref().ok_or("Not connected")?;
+        let client = self.get_client().await?;
         client
             .send_tool_result(session_id, tool_call_id, result, model_id)
             .await
@@ -545,8 +588,7 @@ impl WsConnectionManager {
         tool_call_id: String,
         approved: bool,
     ) -> Result<(), String> {
-        let client_lock = self.client.lock().await;
-        let client = client_lock.as_ref().ok_or("Not connected")?;
+        let client = self.get_client().await?;
         client
             .send_approval_response(session_id, approval_id, tool_call_id, approved)
             .await
@@ -557,8 +599,7 @@ impl WsConnectionManager {
         request_id: Option<String>,
         session_id: Option<String>,
     ) -> Result<(), String> {
-        let client_lock = self.client.lock().await;
-        let client = client_lock.as_ref().ok_or("Not connected")?;
+        let client = self.get_client().await?;
         client.send_cancel_request(request_id, session_id).await
     }
 
@@ -569,8 +610,7 @@ impl WsConnectionManager {
         session_id: String,
         messages: Vec<serde_json::Value>,
     ) -> Result<(), String> {
-        let client_lock = self.client.lock().await;
-        let client = client_lock.as_ref().ok_or("Not connected")?;
+        let client = self.get_client().await?;
         client
             .send_conversation_context(request_id, session_id, messages)
             .await
@@ -582,8 +622,7 @@ impl WsConnectionManager {
         response_type: String,
         payload: crate::blade_protocol::ContextPackPayload,
     ) -> Result<(), String> {
-        let client_lock = self.client.lock().await;
-        let client = client_lock.as_ref().ok_or("Not connected")?;
+        let client = self.get_client().await?;
         client
             .send_context_pack_response(request_id, response_type, payload)
             .await
@@ -591,6 +630,14 @@ impl WsConnectionManager {
 
     /// Disconnect the WebSocket
     pub async fn disconnect(&self) {
+        let _connect_guard = self.connect_lock.lock().await;
+        self.disconnect_locked().await;
+    }
+
+    async fn disconnect_locked(&self) {
+        // Invalidate any running fanout task before tearing down the socket.
+        self.active_connection_id.fetch_add(1, Ordering::SeqCst);
+
         {
             let mut state = self.state.write().await;
             *state = ConnectionState::Disconnected;
@@ -599,10 +646,29 @@ impl WsConnectionManager {
         // Close the client first, then drop it.
         let client_to_close = {
             let mut client_lock = self.client.lock().await;
-            client_lock.take()
+            client_lock.take().map(|(_, client)| client)
         };
+        let session_id = self.get_session_id().await;
+
+        // Clear subscribers and auth_state atomically
+        {
+            let mut sub_state = self.subscribers.lock().await;
+            sub_state.auth_state = None;
+            sub_state.subscribers.clear();
+        }
+
+        // Clear session
+        {
+            let mut session = self.session_id.write().await;
+            *session = None;
+        }
+
+        {
+            let mut storage_mode = self.storage_mode.write().await;
+            *storage_mode = None;
+        }
+
         if let Some(client) = client_to_close {
-            let session_id = self.get_session_id().await;
             if let Err(error) = client
                 .close_with_session_disconnect(session_id, DISCONNECT_FLUSH_WINDOW)
                 .await
@@ -611,22 +677,97 @@ impl WsConnectionManager {
             }
         }
 
-        // Clear subscribers
-        let mut subscribers = self.event_subscribers.lock().await;
-        subscribers.clear();
-
-        {
-            let mut auth_state = self.auth_state.write().await;
-            *auth_state = None;
-        }
-
-        // Clear session
-        let mut session = self.session_id.write().await;
-        *session = None;
-
-        let mut storage_mode = self.storage_mode.write().await;
-        *storage_mode = None;
-
         eprintln!("[WS MANAGER] Disconnected");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_fanout_disconnect_does_not_wipe_newer_connection() {
+        let manager = Arc::new(WsConnectionManager::new(
+            "https://example.invalid".to_string(),
+            "key".to_string(),
+        ));
+
+        // Simulate connection #1 becoming active, then replaced by connection #2.
+        manager.active_connection_id.store(2, Ordering::SeqCst);
+        {
+            let mut client_lock = manager.client.lock().await;
+            *client_lock = Some((
+                2,
+                BladeWsClient::new("https://example.invalid".to_string(), "key".to_string()),
+            ));
+        }
+        {
+            let mut state = manager.state.write().await;
+            *state = ConnectionState::Connected;
+        }
+        {
+            let mut sub = manager.subscribers.lock().await;
+            sub.auth_state = Some(AuthState {
+                user_id: "u2".to_string(),
+                server_version: "1.0".to_string(),
+                capabilities: vec![],
+            });
+        }
+        let mut sub_rx = manager.add_subscriber().await;
+        // Consume replayed Connected for connection #2.
+        assert!(matches!(
+            sub_rx.try_recv(),
+            Ok(BladeWsEvent::Connected { user_id, .. }) if user_id == "u2"
+        ));
+
+        // Old fanout task for connection #1 receives Disconnected and exits.
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        old_tx.send(BladeWsEvent::Disconnected).unwrap();
+        drop(old_tx);
+        Arc::clone(&manager).run_event_fanout(1, old_rx).await;
+
+        // Connection #2 must remain intact and subscriber must NOT get a spurious Disconnected.
+        assert_eq!(*manager.state.read().await, ConnectionState::Connected);
+        assert!(manager.get_client().await.is_ok());
+        assert!(sub_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn add_subscriber_receives_connected_once_without_race() {
+        let manager = Arc::new(WsConnectionManager::new(
+            "https://example.invalid".to_string(),
+            "key".to_string(),
+        ));
+        manager.active_connection_id.store(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let mut early_sub = manager.add_subscriber().await;
+        tx.send(BladeWsEvent::Connected {
+            user_id: "u1".to_string(),
+            server_version: "1.0".to_string(),
+            capabilities: vec!["cap".to_string()],
+        })
+        .unwrap();
+
+        let fanout = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.run_event_fanout(1, rx).await }
+        });
+
+        assert!(matches!(
+            early_sub.recv().await,
+            Some(BladeWsEvent::Connected { user_id, .. }) if user_id == "u1"
+        ));
+
+        // Late subscriber added after Connected gets replayed Connected immediately.
+        let mut late_sub = manager.add_subscriber().await;
+        assert!(matches!(
+            late_sub.try_recv(),
+            Ok(BladeWsEvent::Connected { user_id, .. }) if user_id == "u1"
+        ));
+        assert!(late_sub.try_recv().is_err());
+
+        drop(tx);
+        let _ = fanout.await;
     }
 }

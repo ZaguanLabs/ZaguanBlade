@@ -270,6 +270,9 @@ enum SchedulerCommand {
     Flush {
         reply: mpsc::SyncSender<()>,
     },
+    FlushAsync {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     QueueChatDelta {
         emit: EmitFn,
         causality_id: Option<String>,
@@ -688,6 +691,10 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
             flush(state, FlushReason::Manual);
             let _ = reply.send(());
         }
+        SchedulerCommand::FlushAsync { reply } => {
+            flush(state, FlushReason::Manual);
+            let _ = reply.send(());
+        }
         SchedulerCommand::QueueChatDelta {
             emit,
             causality_id,
@@ -1056,6 +1063,20 @@ pub fn flush_now() {
     let (tx, rx) = mpsc::sync_channel(0);
     if sender().send(SchedulerCommand::Flush { reply: tx }).is_ok() {
         let _ = rx.recv_timeout(Duration::from_millis(250));
+    }
+}
+
+/// Asynchronously flushes all queued scheduler events without blocking a Tokio
+/// worker thread, waiting up to 5 seconds so terminal events (`chat-done`,
+/// `request-confirmation`, `chat-error`) never overtake trailing queued deltas
+/// even under heavy IPC bursts.
+pub async fn flush_now_async() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if sender()
+        .send(SchedulerCommand::FlushAsync { reply: tx })
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
     }
 }
 

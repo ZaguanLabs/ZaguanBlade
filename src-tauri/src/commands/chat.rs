@@ -19,14 +19,23 @@ const SHUTDOWN_DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fr
 pub(crate) async fn graceful_close_active_chat_session(state: &AppState) {
     let (close_target, was_active) = {
         let mut mgr = state.chat_manager.lock().unwrap();
-        let close_target = mgr.stop_signal_target();
+        let close_target = mgr.take_ws_client_for_session_close();
         let was_active = mgr.begin_stop();
         mgr.invalidate_turn();
-        if was_active {
-            mgr.abort_stream_task();
-        }
+        mgr.abort_stream_task();
         (close_target, was_active)
     };
+
+    {
+        let mut batch_guard = state.pending_batch.lock().unwrap();
+        *batch_guard = None;
+    }
+    {
+        let mut approval_guard = state.pending_approval.lock().unwrap();
+        if let Some(approval) = approval_guard.take() {
+            let _ = approval.tx.send(false);
+        }
+    }
 
     let Some((ws_client, request_id, session_id)) = close_target else {
         return;
@@ -398,13 +407,17 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
     crate::telegram_service::cancel_telegram_interaction();
     let (stop_signal_target, stopped, stopped_generation) = {
         let mut mgr = state.chat_manager.lock().unwrap();
-        let stop_signal_target = mgr.stop_signal_target();
+        let stop_signal_target = mgr.take_zaguan_stop_target();
         let stopped = mgr.begin_stop();
         let generation = mgr.turn_generation;
+        if stop_signal_target.is_none() {
+            // Local providers (Ollama / OpenAI-compat) and idle states abort immediately.
+            mgr.abort_stream_task();
+        }
         (stop_signal_target, stopped, generation)
     };
 
-    if let Some((ws_client, request_id_hint, session_id_hint)) = stop_signal_target {
+    if let Some((ws_client, request_id_hint, session_id_hint, abort_handle)) = stop_signal_target {
         let app_for_stop = app_handle.clone();
         tauri::async_runtime::spawn(async move {
             let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -414,6 +427,13 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
             let mut last_error: Option<String> = None;
 
             while std::time::Instant::now() < cancel_deadline {
+                {
+                    let state = app_for_stop.state::<AppState>();
+                    let mgr = state.chat_manager.lock().unwrap();
+                    if mgr.turn_generation != stopped_generation {
+                        break;
+                    }
+                }
                 if request_id.is_none() {
                     request_id = ws_client.get_active_request_id().await;
                 }
@@ -431,6 +451,11 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
                             break;
                         }
                         Err(error) => {
+                            if crate::blade_ws_client::BladeWsClient::is_already_closed_error(
+                                &error,
+                            ) {
+                                break;
+                            }
                             last_error = Some(error);
                         }
                     }
@@ -440,35 +465,27 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
             }
 
             if sent_cancel {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            } else {
-                let error = last_error.unwrap_or_else(|| {
-                    "no request or session ID available for remote cancel".to_string()
-                });
+                tokio::time::sleep(DISCONNECT_FLUSH_WINDOW).await;
+            } else if let Some(error) = last_error {
                 if !crate::blade_ws_client::BladeWsClient::is_already_closed_error(&error) {
                     eprintln!("[STOP] Failed to send cancel_request to zcoderd: {}", error);
                 }
             }
 
-            if let Err(error) = ws_client
-                .close_with_session_disconnect(session_id.clone(), DISCONNECT_FLUSH_WINDOW)
-                .await
-            {
-                eprintln!(
-                    "[STOP] Failed to send disconnect after cancel_request: {}",
-                    error
-                );
-            }
+            // Close only the stopped transport socket without sending a server-side
+            // `disconnect { session_id }` frame, so a rapid follow-up message in the
+            // same conversation session cannot race with a delayed session disconnect.
+            ws_client.close().await;
 
+            if let Some(handle) = abort_handle {
+                handle.abort();
+            }
             let state = app_for_stop.state::<AppState>();
             let mut mgr = state.chat_manager.lock().unwrap();
             if mgr.turn_generation == stopped_generation {
                 mgr.abort_stream_task();
             }
         });
-    } else {
-        let mut mgr = state.chat_manager.lock().unwrap();
-        mgr.abort_stream_task();
     }
 
     // Clear any pending command batch when stopping
@@ -479,9 +496,9 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
     // from command approval waits (e.g. waiting for user to approve a command)
     {
         let mut approval_guard = state.pending_approval.lock().unwrap();
-        if let Some(tx) = approval_guard.take() {
+        if let Some(approval) = approval_guard.take() {
             eprintln!("[STOP] Signalling pending_approval oneshot to unblock orchestrator");
-            let _ = tx.send(false); // false = not approved, just unblocking
+            let _ = approval.tx.send(false); // false = not approved, just unblocking
         }
     }
 
