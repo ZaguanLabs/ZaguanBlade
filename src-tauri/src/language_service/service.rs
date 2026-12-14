@@ -41,6 +41,12 @@ const ANCHOR_ONLY_EXTRACTOR_VERSION: u32 = 1;
 // semantic-anchor behavior, so a rationale/link extraction change invalidates
 // every affected file exactly once without rewriting each language capability.
 const SEMANTIC_CONTEXT_EXTRACTOR_VERSION: u32 = 3;
+/// Cap `file_cache` so long sessions editing many files do not accumulate
+/// unbounded per-file symbol vectors in RAM.
+const MAX_FILE_CACHE_ENTRIES: usize = 256;
+/// Iterative AST walkers run on the heap, so worker/committer threads only need
+/// a modest stack (avoiding 256 MiB per-thread virtual-memory reservations).
+const INDEX_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Unified language service
 pub struct LanguageService {
@@ -306,15 +312,15 @@ pub struct SymbolSearchOutcome {
     pub healing: SymbolSearchHealingReport,
 }
 
-/// Cached file data
+/// Cached file data (bounded to `MAX_FILE_CACHE_ENTRIES`; overlays use separate authority).
 #[derive(Clone)]
-#[allow(dead_code)] // Retained for indexed-file cache accounting; overlays use separate authority.
 struct CachedFile {
     /// Content hash for change detection
     hash: String,
-    _snapshot: Arc<BufferSnapshot>,
     /// Extracted symbols
     symbols: Vec<Symbol>,
+    /// Monotonic access tick for LRU eviction
+    last_used: u64,
 }
 
 #[derive(Clone)]
@@ -485,7 +491,10 @@ impl std::fmt::Display for LanguageError {
 }
 
 fn symbol_line_text(content: &str, byte_offset: usize) -> &str {
-    let safe_offset = byte_offset.min(content.len());
+    let mut safe_offset = byte_offset.min(content.len());
+    while safe_offset > 0 && !content.is_char_boundary(safe_offset) {
+        safe_offset -= 1;
+    }
     let before = &content[..safe_offset];
     let line_start = before.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
     let line_end = content[safe_offset..]
@@ -1064,6 +1073,10 @@ impl LanguageService {
         lifetime: Arc<crate::index_policy::IndexLifetime>,
     ) -> Result<Self, LanguageError> {
         lifetime.check()?;
+        let store_for_interrupt = Arc::clone(&symbol_store);
+        lifetime.register_interrupter(Arc::new(move || {
+            store_for_interrupt.interrupt();
+        }));
         let service = Self {
             lifetime,
             workspace_root: documents.workspace_root().to_path_buf(),
@@ -1089,6 +1102,29 @@ impl LanguageService {
 
     pub(crate) fn uses_documents(&self, documents: &Arc<DocumentService>) -> bool {
         Arc::ptr_eq(&self.documents, documents)
+    }
+
+    fn insert_file_cache(&self, file_path: String, hash: String, symbols: Vec<Symbol>) {
+        static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let tick = CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = self.file_cache.write().unwrap();
+        if cache.len() >= MAX_FILE_CACHE_ENTRIES && !cache.contains_key(&file_path) {
+            if let Some(evict_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                cache.remove(&evict_key);
+            }
+        }
+        cache.insert(
+            file_path,
+            CachedFile {
+                hash,
+                symbols,
+                last_used: tick,
+            },
+        );
     }
 
     pub fn set_worktree_store(&self, store: Arc<WorktreeStore>) {
@@ -1549,12 +1585,8 @@ impl LanguageService {
                 |commit_scope| -> Result<usize, LanguageError> {
                     let (commit_tx, commit_rx) =
                         std::sync::mpsc::sync_channel::<Vec<StagedFileIndex>>(1);
-                    // Large stack like the extraction workers: commit-time enrichment
-                    // resolves module re-exports by recursively indexing target files
-                    // (bounded by the M5.11 re-entrancy guard, but still deep on big
-                    // re-export chains), which the default ~2 MB thread stack can't hold.
                     let committer = std::thread::Builder::new()
-                        .stack_size(256 * 1024 * 1024)
+                        .stack_size(INDEX_WORKER_STACK_BYTES)
                         .spawn_scoped(commit_scope, move || -> Result<usize, LanguageError> {
                             let mut suppressed = 0usize;
                             while let Ok(staged) = commit_rx.recv() {
@@ -1563,143 +1595,148 @@ impl LanguageService {
                             }
                             Ok(suppressed)
                         })
-                        .expect("spawn index committer thread");
+                        .map_err(LanguageError::Io)?;
 
-                    for (batch_start, batch_end) in self.size_bounded_batch_ranges(&queued_files) {
-                        self.lifetime.check()?;
-                        let batch = &queued_files[batch_start..batch_end];
-                        let worker_count = indexing_worker_count(batch.len());
-                        let (tx, rx) = mpsc::channel::<IndexWorkerEvent>();
-                        let mut active_files = HashSet::new();
-                        let mut staged_files = Vec::with_capacity(batch.len());
-                        let mut batch_completed = 0usize;
-                        // M5.4 — throttle the IPC progress emits (reset per batch so each
-                        // batch's first event paints immediately).
-                        let mut last_emit: Option<std::time::Instant> = None;
+                    // Spawn a single persistent scoped worker pool reused across all
+                    // size-bounded batches so we avoid repeated thread allocation and
+                    // propagate OS thread-spawn errors cleanly instead of panicking.
+                    let batch_ranges = self.size_bounded_batch_ranges(&queued_files);
+                    let pool_worker_count = indexing_worker_count(queued_files.len());
+                    let (job_tx, job_rx) = mpsc::channel::<String>();
+                    let job_rx = std::sync::Mutex::new(job_rx);
+                    let (event_tx, event_rx) = mpsc::channel::<IndexWorkerEvent>();
 
-                        // Shared work cursor instead of a static skip/step_by
-                        // split: a worker that draws several unusually
-                        // expensive files no longer strands its pre-assigned
-                        // tail while the rest of the pool sits idle. Declared
-                        // outside the scope so scoped workers may borrow it.
-                        let next_file = std::sync::atomic::AtomicUsize::new(0);
-                        std::thread::scope(|scope| {
-                            let next_file = &next_file;
-                            for _ in 0..worker_count {
-                                let tx = tx.clone();
-                                // M5.7 — index workers get a large (virtual, lazily-committed)
-                                // stack: symbol/relationship extraction walks the AST
-                                // recursively, and real C files (e.g. the kernel's deeply
-                                // nested generated tables / macro expansions) can be deep
-                                // enough to overflow the default 2 MB thread stack and abort
-                                // the process.
+                    let worker_spawn_result: Result<(), LanguageError> =
+                        std::thread::scope(|worker_scope| {
+                            for _ in 0..pool_worker_count {
+                                let job_rx = &job_rx;
+                                let event_tx = event_tx.clone();
                                 std::thread::Builder::new()
-                                    .stack_size(256 * 1024 * 1024)
-                                    .spawn_scoped(scope, move || loop {
+                                    .stack_size(INDEX_WORKER_STACK_BYTES)
+                                    .spawn_scoped(worker_scope, move || loop {
                                         if self.lifetime.is_cancelled() {
                                             break;
                                         }
-                                        let index = next_file
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        let Some(file_path) = batch.get(index) else {
+                                        let next_path = {
+                                            let Ok(rx) = job_rx.lock() else {
+                                                break;
+                                            };
+                                            rx.recv().ok()
+                                        };
+                                        let Some(file_path) = next_path else {
                                             break;
                                         };
-                                        let _ =
-                                            tx.send(IndexWorkerEvent::Started(file_path.clone()));
+                                        if self.lifetime.is_cancelled() {
+                                            break;
+                                        }
+                                        let _ = event_tx
+                                            .send(IndexWorkerEvent::Started(file_path.clone()));
                                         let result = self
-                                            .stage_file_index(file_path)
+                                            .stage_file_index(&file_path)
                                             .map_err(|error| error.to_string());
-                                        let _ = tx.send(IndexWorkerEvent::Finished(
-                                            file_path.clone(),
-                                            result,
+                                        let _ = event_tx.send(IndexWorkerEvent::Finished(
+                                            file_path, result,
                                         ));
                                     })
-                                    .expect("spawn index worker thread");
+                                    .map_err(LanguageError::Io)?;
                             }
-                            drop(tx);
+                            drop(event_tx);
 
-                            while batch_completed < batch.len() {
-                                let Ok(event) = rx.recv() else {
+                            for (batch_start, batch_end) in batch_ranges {
+                                if self.lifetime.is_cancelled() {
                                     break;
-                                };
-                                // Keep the drain loop LEAN. With the pool saturating every
-                                // core this thread must keep up with the event firehose, so
-                                // per-event work is just cheap bookkeeping — no string
-                                // formatting, no IPC. The expensive status build + emit is
-                                // throttled below (UI_EMIT_INTERVAL).
-                                match event {
-                                    IndexWorkerEvent::Started(file_path) => {
-                                        active_files.insert(file_path.clone());
-                                        health.current_file = Some(file_path);
-                                    }
-                                    IndexWorkerEvent::Finished(file_path, result) => {
-                                        active_files.remove(&file_path);
-                                        batch_completed += 1;
-                                        match result {
-                                            Ok(staged_file) => {
-                                                staged_files.push(staged_file);
-                                                files_indexed += 1;
-                                            }
-                                            Err(error) => {
-                                                eprintln!(
-                                            "[LanguageService] Failed to index {} (parallel pass): {}",
-                                            file_path, error
-                                        );
-                                                // Defer for the sequential second pass.
-                                                failed_files.push(file_path.clone());
-                                            }
-                                        }
-                                        health.current_file = active_files.iter().next().cloned();
+                                }
+                                let batch = &queued_files[batch_start..batch_end];
+                                let worker_count = pool_worker_count.min(batch.len()).max(1);
+                                let mut active_files = HashSet::new();
+                                let mut staged_files = Vec::with_capacity(batch.len());
+                                let mut batch_completed = 0usize;
+                                let mut last_emit: Option<std::time::Instant> = None;
+
+                                for file_path in batch {
+                                    if job_tx.send(file_path.clone()).is_err() {
+                                        break;
                                     }
                                 }
 
-                                // Throttled UI update (~10/s) — plus an unconditional emit on
-                                // the batch's final event so the bar lands exactly on N/N.
-                                let final_event = batch_completed == batch.len();
-                                let should_emit = final_event
-                                    || last_emit
-                                        .is_none_or(|at| at.elapsed() >= UI_EMIT_INTERVAL);
-                                if should_emit {
-                                    let done = completed_files + batch_completed;
-                                    health.queued_files = total_queued.saturating_sub(done);
-                                    health.active_workers = active_files.len();
-                                    health.message = match &health.current_file {
-                                        Some(current_file) => format!(
-                                            "Indexing {}... {}/{} files ({} workers)",
-                                            current_file, done, total_queued, worker_count
-                                        ),
-                                        None => format!(
-                                            "Building symbol index... {}/{} files",
-                                            done, total_queued
-                                        ),
+                                while batch_completed < batch.len() {
+                                    if self.lifetime.is_cancelled() {
+                                        break;
+                                    }
+                                    let Ok(event) = event_rx.recv() else {
+                                        break;
                                     };
-                                    self.set_index_health(health.clone());
-                                    progress(&health);
-                                    last_emit = Some(std::time::Instant::now());
+                                    match event {
+                                        IndexWorkerEvent::Started(file_path) => {
+                                            active_files.insert(file_path.clone());
+                                            health.current_file = Some(file_path);
+                                        }
+                                        IndexWorkerEvent::Finished(file_path, result) => {
+                                            active_files.remove(&file_path);
+                                            batch_completed += 1;
+                                            match result {
+                                                Ok(staged_file) => {
+                                                    staged_files.push(staged_file);
+                                                    files_indexed += 1;
+                                                }
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "[LanguageService] Failed to index {} (parallel pass): {}",
+                                                        file_path, error
+                                                    );
+                                                    failed_files.push(file_path.clone());
+                                                }
+                                            }
+                                            health.current_file =
+                                                active_files.iter().next().cloned();
+                                        }
+                                    }
+
+                                    let final_event = batch_completed == batch.len();
+                                    let should_emit = final_event
+                                        || last_emit
+                                            .is_none_or(|at| at.elapsed() >= UI_EMIT_INTERVAL);
+                                    if should_emit {
+                                        let done = completed_files + batch_completed;
+                                        health.queued_files = total_queued.saturating_sub(done);
+                                        health.active_workers = active_files.len();
+                                        health.message = match &health.current_file {
+                                            Some(current_file) => format!(
+                                                "Indexing {}... {}/{} files ({} workers)",
+                                                current_file, done, total_queued, worker_count
+                                            ),
+                                            None => format!(
+                                                "Building symbol index... {}/{} files",
+                                                done, total_queued
+                                            ),
+                                        };
+                                        self.set_index_health(health.clone());
+                                        progress(&health);
+                                        last_emit = Some(std::time::Instant::now());
+                                    }
+                                }
+
+                                completed_files += batch_completed;
+
+                                if !staged_files.is_empty() {
+                                    if commit_tx.send(staged_files).is_err() {
+                                        break;
+                                    }
+                                    committed_any = true;
                                 }
                             }
+
+                            drop(job_tx);
+                            Ok(())
                         });
 
-                        completed_files += batch_completed;
-
-                        if !staged_files.is_empty() {
-                            // Hand this batch to the background committer and immediately
-                            // begin staging the next. `send` blocks ONLY while the committer
-                            // is still writing the previous batch (bounded channel =
-                            // backpressure, capping staged memory). A send error means the
-                            // committer stopped on a DB error — surfaced at `join` below.
-                            if commit_tx.send(staged_files).is_err() {
-                                break;
-                            }
-                            committed_any = true;
-                        }
-                    }
-
-                    // Close the queue and wait for the committer to drain it; its
-                    // Result (total suppressed edges, or the first DB error) is the
-                    // scope's value.
+                    // Close the queue and wait for the committer to drain it.
                     drop(commit_tx);
-                    committer.join().expect("index committer thread panicked")
+                    let commit_result = committer.join().map_err(|_| {
+                        LanguageError::Index("index committer thread panicked".to_string())
+                    })?;
+                    worker_spawn_result?;
+                    commit_result
                 },
             );
             suppressed_external_relationships += commit_outcome?;
@@ -1773,7 +1810,9 @@ impl LanguageService {
                 let rust_stats = rust_project::resolve_qualified_calls(
                     &self.workspace_root,
                     &self.symbol_store,
+                    &self.lifetime,
                 )?;
+                self.lifetime.check()?;
                 if rust_stats.observations > 0 {
                     eprintln!(
                         "[SYMBOLS][RUST_QUALIFIED] observations={} resolved={} unresolved={} candidates_examined={} candidate_p50={} candidate_p95={} candidate_p99={} max_candidates={} comparisons_avoided={} duration_ms={} forms={:?} strategies={:?} unresolved_reasons={:?}",
@@ -1835,8 +1874,12 @@ impl LanguageService {
         // files can change targets without making an individual Rust file stale.
         if !derived_relationships_refreshed {
             self.lifetime.check()?;
-            let rust_stats =
-                rust_project::resolve_qualified_calls(&self.workspace_root, &self.symbol_store)?;
+            let rust_stats = rust_project::resolve_qualified_calls(
+                &self.workspace_root,
+                &self.symbol_store,
+                &self.lifetime,
+            )?;
+            self.lifetime.check()?;
             if rust_stats.observations > 0 {
                 eprintln!(
                     "[SYMBOLS][RUST_QUALIFIED] observations={} resolved={} unresolved={} candidates_examined={} candidate_p50={} candidate_p95={} candidate_p99={} max_candidates={} comparisons_avoided={} duration_ms={} forms={:?} strategies={:?} unresolved_reasons={:?}",
@@ -1884,6 +1927,17 @@ impl LanguageService {
         final_health.queued_files = final_health.stale_files + final_health.missing_files;
         let mut graph_quality = self.audit_index_graph_quality()?;
         graph_quality.suppressed_external_relationships = suppressed_external_relationships;
+        if graph_quality.missing_target_symbols > 0
+            && graph_quality.missing_source_symbols == 0
+            && graph_quality.indexed_files_missing_root_symbol == 0
+        {
+            self.lifetime.check()?;
+            let repaired = self.symbol_store.repair_dangling_relationship_targets()?;
+            if repaired > 0 {
+                graph_quality = self.audit_index_graph_quality()?;
+                graph_quality.suppressed_external_relationships = suppressed_external_relationships;
+            }
+        }
         let has_hard_graph_issues = graph_quality.missing_source_symbols > 0
             || graph_quality.missing_target_symbols > 0
             || graph_quality.indexed_files_missing_root_symbol > 0;
@@ -2621,10 +2675,10 @@ impl LanguageService {
         }
         let freshness_ms = freshness_start.elapsed().as_millis() as u64;
 
-        // Detect language and parse
+        // Detect language (including extensionless shebang scripts) and parse
         let Some(language) = snapshot
             .language()
-            .or_else(|| Language::from_path(file_path))
+            .or_else(|| Language::detect_with_head(file_path, content.as_bytes()))
         else {
             if is_anchor_only_index_file(file_path) {
                 let metrics = IndexFileMetrics {
@@ -2636,7 +2690,6 @@ impl LanguageService {
                     file_path,
                     &hash,
                     index_metadata,
-                    snapshot.clone(),
                     content,
                     total_start,
                     metrics,
@@ -2649,26 +2702,38 @@ impl LanguageService {
         };
 
         let parse_extract_start = std::time::Instant::now();
-        let SymbolExtraction {
-            symbols: extracted_symbols,
-            mut relationships,
-            content: extraction_content,
-            language: extraction_language,
-        } = self.extract_file_symbols_and_relationships(file_path, content, language)?;
-        // M5.7 — cap pathological files before adding the file-root symbol (so the
-        // root is always retained). Truncated symbols simply aren't indexed; any
-        // relationship pointing at a dropped symbol stays unresolved (handled).
-        let mut extracted_symbols = extracted_symbols;
-        if extracted_symbols.len() > MAX_SYMBOLS_PER_FILE {
-            eprintln!(
-                "[LanguageService] {} produced {} symbols; capping to {} (pathological/generated file)",
-                file_path,
-                extracted_symbols.len(),
-                MAX_SYMBOLS_PER_FILE
-            );
-            extracted_symbols.truncate(MAX_SYMBOLS_PER_FILE);
-        }
-        let symbols = self.with_file_root_symbol(file_path, content, extracted_symbols);
+        let skip_extraction = content.len() > MAX_EXTRACT_BYTES || is_generated_path(file_path);
+        let (symbols, mut relationships, extraction_content, extraction_language) =
+            if skip_extraction {
+                (
+                    self.with_file_root_symbol(file_path, content, Vec::new()),
+                    Vec::new(),
+                    Cow::Borrowed(content),
+                    language,
+                )
+            } else {
+                let SymbolExtraction {
+                    symbols: mut extracted_symbols,
+                    relationships,
+                    content: extraction_content,
+                    language: extraction_language,
+                } = self.extract_file_symbols_and_relationships(file_path, content, language)?;
+                if extracted_symbols.len() > MAX_SYMBOLS_PER_FILE {
+                    eprintln!(
+                        "[LanguageService] {} produced {} symbols; capping to {} (pathological/generated file)",
+                        file_path,
+                        extracted_symbols.len(),
+                        MAX_SYMBOLS_PER_FILE
+                    );
+                    extracted_symbols.truncate(MAX_SYMBOLS_PER_FILE);
+                }
+                (
+                    self.with_file_root_symbol(file_path, content, extracted_symbols),
+                    relationships,
+                    extraction_content,
+                    extraction_language,
+                )
+            };
         let parse_extract_ms = parse_extract_start.elapsed().as_millis() as u64;
 
         let relationship_start = std::time::Instant::now();
@@ -2703,7 +2768,12 @@ impl LanguageService {
         self.symbol_store
             .resolve_semantic_anchor_targets(Some(file_path))?;
         if is_rust_project_resolution_input(file_path) {
-            rust_project::resolve_qualified_calls(&self.workspace_root, &self.symbol_store)?;
+            rust_project::resolve_qualified_calls(
+                &self.workspace_root,
+                &self.symbol_store,
+                &self.lifetime,
+            )?;
+            self.lifetime.check()?;
         }
         // M2.4 — incremental single-file reindex resolves edges same-file/imported
         // only; the global-unique back-fill is deferred to the next full reindex
@@ -2716,19 +2786,9 @@ impl LanguageService {
         self.remine_go_interface_implementations_after_single_file_index(file_path);
         let db_write_ms = db_write_start.elapsed().as_millis() as u64;
 
-        // Update cache
+        // Update bounded cache (without retaining full-file snapshots)
         let cache_start = std::time::Instant::now();
-        {
-            let mut cache = self.file_cache.write().unwrap();
-            cache.insert(
-                file_path.to_string(),
-                CachedFile {
-                    hash,
-                    _snapshot: snapshot,
-                    symbols: symbols.clone(),
-                },
-            );
-        }
+        self.insert_file_cache(file_path.to_string(), hash, symbols.clone());
         let cache_update_ms = cache_start.elapsed().as_millis() as u64;
         self.update_index_timings(|timings| {
             timings.last_file_path = Some(file_path.to_string());
@@ -2750,7 +2810,6 @@ impl LanguageService {
         file_path: &str,
         hash: &str,
         index_metadata: Option<FileIndexMetadata>,
-        snapshot: Arc<BufferSnapshot>,
         content: &str,
         total_start: std::time::Instant,
         mut metrics: IndexFileMetrics,
@@ -2771,20 +2830,17 @@ impl LanguageService {
             &[],
         )?;
         if is_rust_project_resolution_input(file_path) {
-            rust_project::resolve_qualified_calls(&self.workspace_root, &self.symbol_store)?;
+            rust_project::resolve_qualified_calls(
+                &self.workspace_root,
+                &self.symbol_store,
+                &self.lifetime,
+            )?;
+            self.lifetime.check()?;
         }
         metrics.db_write_ms = db_write_start.elapsed().as_millis() as u64;
 
         let cache_start = std::time::Instant::now();
-        let mut cache = self.file_cache.write().unwrap();
-        cache.insert(
-            file_path.to_string(),
-            CachedFile {
-                hash: hash.to_string(),
-                _snapshot: snapshot,
-                symbols: Vec::new(),
-            },
-        );
+        self.insert_file_cache(file_path.to_string(), hash.to_string(), Vec::new());
         metrics.cache_update_ms = cache_start.elapsed().as_millis() as u64;
         metrics.anchors = anchors.len();
         metrics.total_ms = total_start.elapsed().as_millis() as u64;
@@ -2857,7 +2913,7 @@ impl LanguageService {
 
         let Some(language) = snapshot
             .language()
-            .or_else(|| Language::from_path(file_path))
+            .or_else(|| Language::detect_with_head(file_path, content.as_bytes()))
         else {
             if is_anchor_only_index_file(file_path) {
                 let parse_extract_start = std::time::Instant::now();
@@ -3155,12 +3211,12 @@ impl LanguageService {
             // Shared work cursor instead of a static skip/step_by split (same
             // rationale as the reconcile pool above).
             let next_file = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
+            let spawn_result: Result<(), LanguageError> = std::thread::scope(|scope| {
                 let next_file = &next_file;
                 for _ in 0..worker_count {
                     let tx = tx.clone();
                     std::thread::Builder::new()
-                        .stack_size(256 * 1024 * 1024)
+                        .stack_size(INDEX_WORKER_STACK_BYTES)
                         .spawn_scoped(scope, move || loop {
                             if self.lifetime.is_cancelled() {
                                 break;
@@ -3178,11 +3234,14 @@ impl LanguageService {
                                 result,
                             ));
                         })
-                        .expect("spawn index worker thread");
+                        .map_err(LanguageError::Io)?;
                 }
                 drop(tx);
 
                 while completed_files < batch.len() {
+                    if self.lifetime.is_cancelled() {
+                        break;
+                    }
                     let Ok(event) = rx.recv() else {
                         break;
                     };
@@ -3210,7 +3269,10 @@ impl LanguageService {
                         }
                     }
                 }
+                Ok(())
             });
+            spawn_result?;
+            self.lifetime.check()?;
 
             if !staged_files.is_empty() {
                 let commit_metrics = self.commit_staged_file_indexes_with_metrics(&staged_files)?;
@@ -3226,8 +3288,12 @@ impl LanguageService {
 
         if committed_any {
             self.lifetime.check()?;
-            let rust_stats =
-                rust_project::resolve_qualified_calls(&self.workspace_root, &self.symbol_store)?;
+            let rust_stats = rust_project::resolve_qualified_calls(
+                &self.workspace_root,
+                &self.symbol_store,
+                &self.lifetime,
+            )?;
+            self.lifetime.check()?;
             if rust_stats.observations > 0 {
                 eprintln!(
                     "[SYMBOLS][RUST_QUALIFIED] observations={} resolved={} unresolved={} candidates_examined={} candidate_p50={} candidate_p95={} candidate_p99={} max_candidates={} comparisons_avoided={} duration_ms={}",
@@ -3734,16 +3800,30 @@ impl LanguageService {
 
     pub fn get_symbol(&self, id: &str) -> Result<Option<Symbol>, LanguageError> {
         let _work = self.lifetime.enter()?;
-        let overlays = self.overlays.read().unwrap();
-        if let Some(symbol) = overlays
-            .values()
-            .flat_map(|document| &document.symbols)
-            .find(|symbol| symbol.id == id)
         {
-            return Ok(Some(symbol.clone()));
+            let overlays = self.overlays.read().unwrap();
+            if let Some(symbol) = overlays
+                .values()
+                .flat_map(|document| &document.symbols)
+                .find(|symbol| symbol.id == id)
+            {
+                return Ok(Some(symbol.clone()));
+            }
         }
+        // Query SQLite WITHOUT holding `overlays.read()` so a busy store never
+        // chains a lock convoy onto editor sync / `overlays.write()`.
         let persisted = self.symbol_store.get_symbol(id)?;
-        Ok(persisted.filter(|symbol| !overlays.contains_key(&symbol.file_path)))
+        let Some(symbol) = persisted else {
+            return Ok(None);
+        };
+        let overlays = self.overlays.read().unwrap();
+        if overlays.contains_key(&symbol.file_path) {
+            return Ok(overlays
+                .get(&symbol.file_path)
+                .and_then(|doc| doc.symbols.iter().find(|candidate| candidate.id == id))
+                .cloned());
+        }
+        Ok(Some(symbol))
     }
 
     pub fn get_file_module_symbol(&self, file_path: &str) -> Result<Option<Symbol>, LanguageError> {
@@ -3769,74 +3849,86 @@ impl LanguageService {
         relationship_type: SymbolRelationshipType,
         incoming: bool,
     ) -> Vec<SymbolReference> {
-        let overlays = self.overlays.read().unwrap();
-        let find_symbol = |id: &str| {
-            overlays
-                .values()
-                .flat_map(|document| &document.symbols)
-                .find(|candidate| candidate.id == id)
-                .cloned()
-                .or_else(|| {
-                    self.symbol_store
-                        .get_symbol(id)
-                        .ok()
-                        .flatten()
-                        .filter(|candidate| !overlays.contains_key(&candidate.file_path))
-                })
-        };
-        let mut references = Vec::new();
-        for document in overlays.values() {
-            for relationship in &document.relationships {
-                if relationship.relationship_type != relationship_type {
-                    continue;
+        // Snapshot matching overlay relationships and symbols under a brief read
+        // lock, then release `self.overlays` BEFORE touching `self.symbol_store`
+        // to eliminate lock convoys with `overlays.write()`.
+        let (matching_relationships, overlay_symbols, overlay_files) = {
+            let overlays = self.overlays.read().unwrap();
+            let mut overlay_symbols = HashMap::<String, Symbol>::new();
+            let overlay_files: HashSet<String> = overlays.keys().cloned().collect();
+            let mut matching_relationships = Vec::new();
+
+            for document in overlays.values() {
+                for candidate in &document.symbols {
+                    overlay_symbols.insert(candidate.id.clone(), candidate.clone());
                 }
-                let matches = if incoming {
-                    relationship.target_symbol_id.as_deref() == Some(symbol.id.as_str())
-                        || (relationship.target_symbol_id.is_none()
-                            && relationship.target_name == symbol.name)
-                        || (relationship_type == SymbolRelationshipType::Import
-                            && relationship.target_name == symbol.file_path)
-                } else {
-                    relationship.source_symbol_id == symbol.id
-                };
-                if !matches {
-                    continue;
+                for relationship in &document.relationships {
+                    if relationship.relationship_type != relationship_type {
+                        continue;
+                    }
+                    let matches = if incoming {
+                        relationship.target_symbol_id.as_deref() == Some(symbol.id.as_str())
+                            || (relationship.target_symbol_id.is_none()
+                                && relationship.target_name == symbol.name)
+                            || (relationship_type == SymbolRelationshipType::Import
+                                && relationship.target_name == symbol.file_path)
+                    } else {
+                        relationship.source_symbol_id == symbol.id
+                    };
+                    if matches {
+                        matching_relationships.push(relationship.clone());
+                    }
                 }
-                let Some(source_symbol) = find_symbol(&relationship.source_symbol_id) else {
-                    continue;
-                };
-                let target_symbol = relationship
-                    .target_symbol_id
-                    .as_deref()
-                    .and_then(&find_symbol)
-                    .or_else(|| incoming.then(|| symbol.clone()));
-                let target_symbol_id = target_symbol
-                    .as_ref()
-                    .map(|target| target.id.clone())
-                    .or_else(|| relationship.target_symbol_id.clone());
-                references.push(SymbolReference {
-                    source_symbol,
-                    relationship_type,
-                    target_name: relationship.target_name.clone(),
-                    target_symbol_id,
-                    target_symbol,
-                    line: relationship.line,
-                    observation_kind: RelationshipObservationKind::SyntaxExtracted,
-                    resolution_strategy: relationship
-                        .resolution_strategy
-                        .clone()
-                        .or_else(|| Some("overlay".to_string())),
-                    resolution_confidence: relationship.confidence.or(Some(0.9)),
-                    receiver_type: relationship.recv_type.clone(),
-                    receiver_is_self: relationship.recv_self,
-                    import_path: relationship.import_path.clone(),
-                    imported_name: relationship.imported_name.clone(),
-                    byte_offset: relationship.byte_offset,
-                    qualifier_segments: relationship.qualifier_segments.clone(),
-                    call_form: relationship.call_form.clone(),
-                    unresolved_reason: relationship.unresolved_reason.clone(),
-                });
             }
+            (matching_relationships, overlay_symbols, overlay_files)
+        };
+
+        let find_symbol = |id: &str| {
+            overlay_symbols.get(id).cloned().or_else(|| {
+                self.symbol_store
+                    .get_symbol(id)
+                    .ok()
+                    .flatten()
+                    .filter(|candidate| !overlay_files.contains(&candidate.file_path))
+            })
+        };
+
+        let mut references = Vec::with_capacity(matching_relationships.len());
+        for relationship in matching_relationships {
+            let Some(source_symbol) = find_symbol(&relationship.source_symbol_id) else {
+                continue;
+            };
+            let target_symbol = relationship
+                .target_symbol_id
+                .as_deref()
+                .and_then(&find_symbol)
+                .or_else(|| incoming.then(|| symbol.clone()));
+            let target_symbol_id = target_symbol
+                .as_ref()
+                .map(|target| target.id.clone())
+                .or_else(|| relationship.target_symbol_id.clone());
+            references.push(SymbolReference {
+                source_symbol,
+                relationship_type,
+                target_name: relationship.target_name.clone(),
+                target_symbol_id,
+                target_symbol,
+                line: relationship.line,
+                observation_kind: RelationshipObservationKind::SyntaxExtracted,
+                resolution_strategy: relationship
+                    .resolution_strategy
+                    .clone()
+                    .or_else(|| Some("overlay".to_string())),
+                resolution_confidence: relationship.confidence.or(Some(0.9)),
+                receiver_type: relationship.recv_type.clone(),
+                receiver_is_self: relationship.recv_self,
+                import_path: relationship.import_path.clone(),
+                imported_name: relationship.imported_name.clone(),
+                byte_offset: relationship.byte_offset,
+                qualifier_segments: relationship.qualifier_segments.clone(),
+                call_form: relationship.call_form.clone(),
+                unresolved_reason: relationship.unresolved_reason.clone(),
+            });
         }
         references
     }
@@ -4118,16 +4210,38 @@ impl LanguageService {
         snapshot: &Arc<BufferSnapshot>,
     ) -> Result<(), LanguageError> {
         let content = snapshot.content();
-        let language = Language::from_path(file_path).ok_or_else(|| {
-            LanguageError::NotSupported(format!("Unknown language for: {file_path}"))
-        })?;
-        let SymbolExtraction {
-            symbols: extracted_symbols,
-            mut relationships,
-            content: extraction_content,
-            language: extraction_language,
-        } = self.extract_file_symbols_and_relationships(file_path, content, language)?;
-        let symbols = self.with_file_root_symbol(file_path, content, extracted_symbols);
+        let language = snapshot
+            .language()
+            .or_else(|| Language::detect_with_head(file_path, content.as_bytes()))
+            .ok_or_else(|| {
+                LanguageError::NotSupported(format!("Unknown language for: {file_path}"))
+            })?;
+        let skip_extraction = content.len() > MAX_EXTRACT_BYTES || is_generated_path(file_path);
+        let (symbols, mut relationships, extraction_content, extraction_language) =
+            if skip_extraction {
+                (
+                    self.with_file_root_symbol(file_path, content, Vec::new()),
+                    Vec::new(),
+                    Cow::Borrowed(content),
+                    language,
+                )
+            } else {
+                let SymbolExtraction {
+                    symbols: mut extracted_symbols,
+                    relationships,
+                    content: extraction_content,
+                    language: extraction_language,
+                } = self.extract_file_symbols_and_relationships(file_path, content, language)?;
+                if extracted_symbols.len() > MAX_SYMBOLS_PER_FILE {
+                    extracted_symbols.truncate(MAX_SYMBOLS_PER_FILE);
+                }
+                (
+                    self.with_file_root_symbol(file_path, content, extracted_symbols),
+                    relationships,
+                    extraction_content,
+                    extraction_language,
+                )
+            };
         self.enrich_symbol_relationships(
             file_path,
             extraction_content.as_ref(),
@@ -4136,22 +4250,42 @@ impl LanguageService {
             &symbols,
             &mut relationships,
         )?;
-        let anchors = extract_semantic_anchors(file_path, content);
+        let mut anchors = extract_semantic_anchors(file_path, content);
+        attach_semantic_anchor_context(&mut anchors, &symbols);
 
-        self.documents.with_live_snapshot(file_path, |current| {
-            if current.is_some_and(|current| Arc::ptr_eq(current, snapshot)) {
-                self.overlays.write().unwrap().insert(
-                    file_path.to_string(),
-                    OverlayDocument {
-                        _version: snapshot.version(),
-                        content_hash: snapshot.hash().to_string(),
-                        symbols,
-                        relationships,
-                        anchors,
-                    },
-                );
+        // Never hold `DocumentService.live` locks across `self.overlays.write()`:
+        // verify snapshot currency before and after inserting so editor sync is never stalled.
+        if !self
+            .documents
+            .live_snapshot(file_path)?
+            .is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+        {
+            return Ok(());
+        }
+        let expected_hash = snapshot.hash().to_string();
+        self.overlays.write().unwrap().insert(
+            file_path.to_string(),
+            OverlayDocument {
+                _version: snapshot.version(),
+                content_hash: expected_hash.clone(),
+                symbols,
+                relationships,
+                anchors,
+            },
+        );
+        if !self
+            .documents
+            .live_snapshot(file_path)?
+            .is_some_and(|current| Arc::ptr_eq(&current, snapshot))
+        {
+            let mut overlays = self.overlays.write().unwrap();
+            if overlays
+                .get(file_path)
+                .is_some_and(|doc| doc.content_hash == expected_hash)
+            {
+                overlays.remove(file_path);
             }
-        })?;
+        }
         Ok(())
     }
 
@@ -4200,12 +4334,11 @@ impl LanguageService {
     pub(crate) fn retire_closed_overlay(&self, file_path: &str) -> Result<(), LanguageError> {
         let _work = self.lifetime.enter()?;
         let key = self.snapshot_key(file_path);
-        self.documents.with_live_snapshot(file_path, |current| {
-            if current.is_none() {
-                self.file_cache.write().unwrap().remove(&key);
-                self.overlays.write().unwrap().remove(&key);
-            }
-        })?;
+        // Never hold `DocumentService.live` locks across `file_cache`/`overlays` write locks.
+        if self.documents.live_snapshot(file_path)?.is_none() {
+            self.file_cache.write().unwrap().remove(&key);
+            self.overlays.write().unwrap().remove(&key);
+        }
         Ok(())
     }
 
@@ -4513,7 +4646,10 @@ impl LanguageService {
             return Ok(());
         }
 
-        if resolved.is_file() && is_supported_index_file(file_path) {
+        if resolved.is_file()
+            && (is_supported_index_file(file_path)
+                || extensionless_shebang_is_supported(&resolved, file_path))
+        {
             if let Some(record) = self.symbol_store.indexed_file_record(file_path)? {
                 if !self.indexed_file_needs_refresh(file_path, &record, true)? {
                     return Ok(());
@@ -4619,13 +4755,26 @@ impl LanguageService {
             if self.lifetime.is_cancelled() {
                 return;
             }
+            // Use `entry.file_type()` (does NOT follow symlinks) and skip symlinks
+            // so directory cycles cannot stack-overflow and external symlinks cannot
+            // crawl or index outside the workspace.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                *report
+                    .skipped_by_reason
+                    .entry("symlink".to_string())
+                    .or_default() += 1;
+                continue;
+            }
             let path = entry.path();
             let file_name = entry.file_name().to_string_lossy().to_string();
             // M6.2 — dotenv files (`.env`, `.env.local`, …) start with `.` but are
             // valid key/value config we index; let them through while still ignoring
             // every other dotfile/dot-dir.
             let is_dotenv_file =
-                path.is_file() && (file_name == ".env" || file_name.starts_with(".env."));
+                file_type.is_file() && (file_name == ".env" || file_name.starts_with(".env."));
             if (file_name.starts_with('.') && !is_dotenv_file)
                 || matches!(
                     file_name.as_str(),
@@ -4654,7 +4803,7 @@ impl LanguageService {
                 format!("{}/{}", relative_path, file_name)
             };
 
-            if path.is_dir() {
+            if file_type.is_dir() {
                 self.collect_supported_language_files_recursive(
                     &path,
                     &relative,
@@ -4662,7 +4811,7 @@ impl LanguageService {
                     files,
                     report,
                 );
-            } else if path.is_file() {
+            } else if file_type.is_file() {
                 report.discovered_files += 1;
                 if is_supported_index_file(&relative)
                     || extensionless_shebang_is_supported(&path, &relative)
@@ -4689,7 +4838,10 @@ impl LanguageService {
                 self.remove_file(&record.file_path)?;
                 continue;
             }
-            if !resolved.is_file() || !is_supported_index_file(&record.file_path) {
+            if !resolved.is_file()
+                || (!is_supported_index_file(&record.file_path)
+                    && !extensionless_shebang_is_supported(&resolved, &record.file_path))
+            {
                 continue;
             }
 
@@ -5748,21 +5900,45 @@ impl LanguageService {
             }
         }
 
-        // Detect language and parse
+        // Detect language (including extensionless shebang scripts) and parse
         let language = snapshot
             .language()
-            .or_else(|| Language::from_path(file_path))
+            .or_else(|| Language::detect_with_head(file_path, snapshot.content().as_bytes()))
             .ok_or_else(|| {
                 LanguageError::NotSupported(format!("Unknown language for: {}", file_path))
             })?;
 
-        let SymbolExtraction {
-            symbols: extracted_symbols,
-            mut relationships,
-            content: extraction_content,
-            language: extraction_language,
-        } = self.extract_file_symbols_and_relationships(file_path, snapshot.content(), language)?;
-        let symbols = self.with_file_root_symbol(file_path, snapshot.content(), extracted_symbols);
+        let skip_extraction =
+            snapshot.content().len() > MAX_EXTRACT_BYTES || is_generated_path(file_path);
+        let (symbols, mut relationships, extraction_content, extraction_language) =
+            if skip_extraction {
+                (
+                    self.with_file_root_symbol(file_path, snapshot.content(), Vec::new()),
+                    Vec::new(),
+                    Cow::Borrowed(snapshot.content()),
+                    language,
+                )
+            } else {
+                let SymbolExtraction {
+                    symbols: mut extracted_symbols,
+                    relationships,
+                    content: extraction_content,
+                    language: extraction_language,
+                } = self.extract_file_symbols_and_relationships(
+                    file_path,
+                    snapshot.content(),
+                    language,
+                )?;
+                if extracted_symbols.len() > MAX_SYMBOLS_PER_FILE {
+                    extracted_symbols.truncate(MAX_SYMBOLS_PER_FILE);
+                }
+                (
+                    self.with_file_root_symbol(file_path, snapshot.content(), extracted_symbols),
+                    relationships,
+                    extraction_content,
+                    extraction_language,
+                )
+            };
         self.enrich_symbol_relationships(
             file_path,
             extraction_content.as_ref(),
@@ -5772,45 +5948,32 @@ impl LanguageService {
             &mut relationships,
         )?;
 
+        let mut semantic_anchors = extract_semantic_anchors(file_path, snapshot.content());
+        attach_semantic_anchor_context(&mut semantic_anchors, &symbols);
+        let disk_metadata = file_index_metadata(&self.resolve_path(file_path)).ok();
+
         self.lifetime.check()?;
-        // Delete old symbols and insert new ones
-        self.symbol_store.delete_file_symbols(file_path)?;
-        self.symbol_store.upsert_symbols(&symbols)?;
+        // Commit symbols, semantic anchors, relationships, and indexed metadata atomically
+        // so `did_save` never wipes semantic anchors or leaves partial index state.
+        self.symbol_store.replace_file_index(
+            file_path,
+            &hash,
+            disk_metadata.map(|metadata| metadata.file_size),
+            Some(source_line_count(snapshot.content())),
+            disk_metadata.map(|metadata| metadata.modified_at),
+            Self::extractor_version_for_index_file(file_path),
+            &symbols,
+            &semantic_anchors,
+            &relationships,
+        )?;
         self.symbol_store
-            .replace_relationships_for_file(file_path, &relationships)?;
-        // M2.4 — incremental single-file path: no global-unique back-fill here;
-        // edges resolve same-file/imported and are globally back-filled on the
-        // next full reindex (keeps the back-fill's COUNT(*) truly global).
-        //
-        // Track C — mined Go `implements` edges are re-derived, though: the
-        // replace above deletes them by source_file_path (see
-        // `remine_go_interface_implementations_after_single_file_index`).
+            .resolve_semantic_anchor_targets(Some(file_path))?;
         self.remine_go_interface_implementations_after_single_file_index(file_path);
-        self.symbol_store
-            .mark_file_indexed_with_metadata_and_extractor_version(
-                file_path,
-                &hash,
-                symbols.len(),
-                None,
-                Some(source_line_count(snapshot.content())),
-                None,
-                Self::extractor_version_for_index_file(file_path),
-            )?;
 
-        // Update cache
-        {
-            let mut cache = self.file_cache.write().unwrap();
-            cache.insert(
-                file_path.to_string(),
-                CachedFile {
-                    hash,
-                    _snapshot: snapshot,
-                    symbols: symbols.clone(),
-                },
-            );
-        }
+        // Update bounded cache (without retaining full-file snapshots)
+        self.insert_file_cache(file_path.to_string(), hash, symbols.clone());
 
-        Ok(symbols)
+        Ok(self.filter_visible_symbols(file_path, symbols))
     }
 
     /// Track C — re-mine Go implicit-interface `implements` edges after a
@@ -10657,7 +10820,9 @@ fn extract_markdown_header_symbols(file_path: &str, content: &str) -> Vec<Symbol
         };
 
         let line_number = line_index as u32;
-        let character_count = line.chars().count() as u32;
+        // Use UTF-8 byte length so Position::character aligns with tree-sitter
+        // byte columns and BufferSnapshot::byte_range never splits multi-byte chars.
+        let character_count = line.len() as u32;
         let qualified_name = format!("h{}:{}:{}", level, line_number + 1, name);
 
         symbols.push(Symbol {
@@ -14311,11 +14476,8 @@ fn css_font_family_in_line(line: &str) -> Option<(String, usize, usize)> {
 fn css_keyframes_in_line(line: &str) -> Option<(String, usize, usize)> {
     let trimmed_start = line.find("@keyframes")?;
     let after = trimmed_start + "@keyframes".len();
-    let name_start = after
-        + line[after..]
-            .chars()
-            .take_while(|ch| ch.is_whitespace())
-            .count();
+    let trimmed = line[after..].trim_start();
+    let name_start = line.len() - trimmed.len();
     let mut name_end = name_start;
     for ch in line[name_start..].chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' {
@@ -22562,5 +22724,104 @@ func helper() {}
             reindexed.extractor_version,
             LanguageService::extractor_version_for_index_file("v.ts")
         );
+    }
+
+    #[test]
+    fn css_keyframes_handles_non_ascii_whitespace_without_panicking() {
+        let parsed = css_keyframes_in_line("@keyframes\u{00A0}fadeIn { from {} to {} }");
+        assert_eq!(parsed.map(|(name, _, _)| name), Some("fadeIn".to_string()));
+    }
+
+    #[test]
+    fn symbol_line_text_handles_mid_utf8_byte_offset_without_panicking() {
+        let content = "let café = 1;\nlet next = 2;\n";
+        // Byte 5 is inside the 2-byte `é` (bytes 4..6).
+        let line = symbol_line_text(content, 5);
+        assert_eq!(line, "let café = 1;");
+    }
+
+    #[test]
+    fn extensionless_shebang_script_reconciles_to_fresh_and_caches_fast_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let scripts_dir = temp_dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(
+            scripts_dir.join("run"),
+            "#!/usr/bin/env python3\ndef deploy():\n    return 1\n",
+        )
+        .unwrap();
+
+        let db_path = temp_dir.path().join("symbols.db");
+        let store = Arc::new(SymbolStore::new(&db_path).unwrap());
+        let service = LanguageService::new(temp_dir.path().to_path_buf(), store).unwrap();
+
+        let report = service.reconcile_index().unwrap();
+        assert_eq!(
+            report.health.status,
+            IndexHealthStatus::Fresh,
+            "extensionless shebang script must index cleanly to Fresh: {:?}",
+            report.health
+        );
+        let symbols = service.get_file_symbols("scripts/run").unwrap();
+        assert!(symbols.iter().any(|s| s.name == "deploy"));
+    }
+
+    #[test]
+    fn did_save_preserves_semantic_anchors_and_filters_hidden_file_root() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("notes.rs");
+        let initial = "// WHY: preserve architectural decision\npub fn run() {}\n";
+        std::fs::write(&file, initial).unwrap();
+
+        let db_path = temp_dir.path().join("symbols.db");
+        let store = Arc::new(SymbolStore::new(&db_path).unwrap());
+        let service = LanguageService::new(temp_dir.path().to_path_buf(), store.clone()).unwrap();
+        service.index_file("notes.rs").unwrap();
+        assert!(
+            !store
+                .get_semantic_anchors_in_file("notes.rs", 10)
+                .unwrap()
+                .is_empty(),
+            "initial index should extract WHY semantic anchor"
+        );
+
+        let updated = "// WHY: updated architectural decision\npub fn run_v2() {}\n";
+        std::fs::write(&file, updated).unwrap();
+        service.did_save("notes.rs", updated).unwrap();
+
+        let anchors = store.get_semantic_anchors_in_file("notes.rs", 10).unwrap();
+        assert!(
+            !anchors.is_empty(),
+            "did_save must regenerate and persist semantic anchors"
+        );
+        let symbols = service.get_file_symbols("notes.rs").unwrap();
+        assert!(symbols.iter().any(|s| s.name == "run_v2"));
+        assert!(!symbols.iter().any(|s| s.qualified_name == "__file__"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cycle_does_not_overflow_stack_or_index_external_files() {
+        use std::os::unix::fs::symlink;
+
+        let outer = TempDir::new().unwrap();
+        let workspace = outer.path().join("ws");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workspace.join("main.rs"), "pub fn inside() {}\n").unwrap();
+        std::fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+        symlink(&workspace, workspace.join("loop_dir")).unwrap();
+        symlink(&outside, workspace.join("ext_dir")).unwrap();
+
+        let db_path = workspace.join("symbols.db");
+        let store = Arc::new(SymbolStore::new(&db_path).unwrap());
+        let service = LanguageService::new(workspace.clone(), store).unwrap();
+
+        let report = service.reconcile_index().unwrap();
+        assert_eq!(report.health.status, IndexHealthStatus::Fresh);
+        let indexed = service.symbol_store.list_all_indexed_files().unwrap();
+        assert!(indexed.iter().any(|r| r.file_path == "main.rs"));
+        assert!(!indexed.iter().any(|r| r.file_path.contains("secret")));
     }
 }

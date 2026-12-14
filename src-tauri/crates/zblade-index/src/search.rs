@@ -266,10 +266,15 @@ pub fn symbol_matches_query_filters(symbol: &Symbol, query: &SearchQuery) -> boo
     }
 
     if let Some(ref file_path) = query.file_path {
+        let trimmed = file_path.trim_end_matches('/');
         let matches_file = if query.recursive {
-            symbol.file_path.starts_with(file_path)
+            symbol.file_path == trimmed
+                || symbol
+                    .file_path
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
         } else {
-            &symbol.file_path == file_path
+            symbol.file_path == trimmed
         };
         if !matches_file {
             return false;
@@ -350,8 +355,9 @@ fn search_symbol_candidates(
     // Balanced identifier lanes keep one common query term from filling the
     // entire candidate window before a concise entry point is considered.
     if query.len() > 1 {
-        let per_term_limit = candidate_limit.div_ceil(query.len()).max(8);
-        for term in query.tokens() {
+        let capped_terms: Vec<&str> = query.tokens().take(4).collect();
+        let per_term_limit = candidate_limit.div_ceil(capped_terms.len()).max(8);
+        for term in capped_terms {
             for symbol in store.search_by_name_like(term, per_term_limit)? {
                 if seen.insert(symbol.id.clone()) {
                     symbols.push(symbol);
@@ -1453,5 +1459,56 @@ mod tests {
             token_score, 0.0,
             "token relevance for top_venues vs the full query should be 0 (coverage < 0.5)"
         );
+    }
+
+    #[test]
+    fn test_file_path_filter_does_not_match_sibling_paths() {
+        let make_symbol = |file_path: &str| Symbol {
+            id: format!("{file_path}::run#function"),
+            name: "run".to_string(),
+            qualified_name: "run".to_string(),
+            symbol_type: SymbolType::Function,
+            file_path: file_path.to_string(),
+            range: zblade_ast::tree_sitter::Range {
+                start: zblade_ast::tree_sitter::Position::new(0, 0),
+                end: zblade_ast::tree_sitter::Position::new(0, 10),
+            },
+            byte_offset: 0,
+            byte_length: 10,
+            parent_id: None,
+            docstring: None,
+            signature: None,
+            content_hash: "h".to_string(),
+        };
+
+        let mut dir_query = SearchQuery::text("run").with_file("src/app");
+        dir_query.recursive = true;
+        assert!(symbol_matches_query_filters(
+            &make_symbol("src/app/main.rs"),
+            &dir_query
+        ));
+        assert!(symbol_matches_query_filters(
+            &make_symbol("src/app"),
+            &dir_query
+        ));
+        assert!(!symbol_matches_query_filters(
+            &make_symbol("src/app_state.rs"),
+            &dir_query
+        ));
+        assert!(!symbol_matches_query_filters(
+            &make_symbol("src/application/mod.rs"),
+            &dir_query
+        ));
+
+        let mut file_query = SearchQuery::text("run").with_file("src/foo.ts");
+        file_query.recursive = true;
+        assert!(symbol_matches_query_filters(
+            &make_symbol("src/foo.ts"),
+            &file_query
+        ));
+        assert!(!symbol_matches_query_filters(
+            &make_symbol("src/foo.tsx"),
+            &file_query
+        ));
     }
 }

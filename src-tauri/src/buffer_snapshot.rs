@@ -33,7 +33,7 @@ impl BufferSnapshot {
     ) -> Self {
         let path = path.into();
         let content = content.into();
-        let language = Language::from_path(&path);
+        let language = Language::detect_with_head(&path, content.as_bytes());
         let hash = compute_hash(&content);
         let line_starts = compute_line_starts(&content);
         Self {

@@ -212,8 +212,12 @@ pub async fn save_integration_settings(
     })
     .await
     .map_err(|_| ConfigError::WriteFailed)??;
-    crate::index_policy::refresh();
-    crate::startup::refresh_symbols_index(window.app_handle());
+    let app_handle = window.app_handle().clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::index_policy::refresh();
+        crate::startup::refresh_symbols_index(&app_handle);
+    })
+    .await;
     Ok(saved)
 }
 

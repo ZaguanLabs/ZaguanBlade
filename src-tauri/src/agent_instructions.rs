@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 
 const AGENTS_FILE_NAME: &str = "AGENTS.md";
 const MAX_AGENT_INSTRUCTIONS_CHARS: usize = 32_000;
+/// Cap raw file reads so a huge AGENTS.md or `@include` target cannot consume
+/// unbounded RAM before the 32,000-char instruction budget is applied.
+const MAX_AGENT_INSTRUCTION_FILE_BYTES: u64 = (MAX_AGENT_INSTRUCTIONS_CHARS as u64) * 4 + 4096;
 const INCLUDE_EXTENSIONS: &[&str] = &["md", "txt", "rst", "adoc"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub struct AgentInstructions {
 struct LoadState {
     agent_files: HashSet<PathBuf>,
     include_files: HashSet<PathBuf>,
+    budget_exhausted: bool,
 }
 
 pub fn load_agent_instructions(
@@ -71,6 +75,10 @@ pub fn load_agent_instructions(
         content.push_str(&relative);
         content.push_str("\n\n");
         content.push_str(expanded.trim());
+        if content.chars().count() > MAX_AGENT_INSTRUCTIONS_CHARS {
+            state.budget_exhausted = true;
+            break;
+        }
     }
 
     let (content, truncated) =
@@ -152,6 +160,12 @@ fn push_agent_file(
     paths.push(canonical_path);
 }
 
+enum IncludeOutcome {
+    Included(String),
+    RejectedEscape,
+    Unresolved,
+}
+
 fn expand_includes(
     workspace_root: &Path,
     source_path: &Path,
@@ -159,16 +173,43 @@ fn expand_includes(
     state: &mut LoadState,
     includes: &mut Vec<String>,
 ) -> String {
-    include_regex()
-        .replace_all(content, |captures: &regex::Captures<'_>| {
+    let mut out = String::with_capacity(content.len());
+    let mut in_code_fence = false;
+
+    for segment in content.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            out.push_str(segment);
+            continue;
+        }
+        if in_code_fence || state.budget_exhausted {
+            out.push_str(segment);
+            continue;
+        }
+
+        let replaced = include_regex().replace_all(segment, |captures: &regex::Captures<'_>| {
+            let full_match = captures.get(0).map(|m| m.as_str()).unwrap_or_default();
+            if state.budget_exhausted {
+                return full_match.to_string();
+            }
             let prefix = captures.get(1).map(|m| m.as_str()).unwrap_or_default();
             let include_ref = captures.get(2).map(|m| m.as_str()).unwrap_or_default();
-            let replacement =
-                load_include(workspace_root, source_path, include_ref, state, includes)
-                    .unwrap_or_default();
-            format!("{prefix}{replacement}")
-        })
-        .into_owned()
+            match load_include(workspace_root, source_path, include_ref, state, includes) {
+                IncludeOutcome::Included(replacement) => format!("{prefix}{replacement}"),
+                IncludeOutcome::RejectedEscape => prefix.to_string(),
+                // Preserve literal `@docs/example.md` or repeated `@rules.md`
+                // references instead of silently erasing prompt text.
+                IncludeOutcome::Unresolved => full_match.to_string(),
+            }
+        });
+        out.push_str(&replaced);
+        if out.chars().count() > MAX_AGENT_INSTRUCTIONS_CHARS {
+            state.budget_exhausted = true;
+        }
+    }
+
+    out
 }
 
 fn load_include(
@@ -177,24 +218,35 @@ fn load_include(
     include_ref: &str,
     state: &mut LoadState,
     includes: &mut Vec<String>,
-) -> Option<String> {
-    let include_path = resolve_include_path(workspace_root, source_path, include_ref)?;
-    let canonical_path = canonical_file(&include_path)?;
-    if !canonical_path.starts_with(workspace_root)
-        || !state.include_files.insert(canonical_path.clone())
-    {
-        return None;
+) -> IncludeOutcome {
+    let ref_path = Path::new(include_ref);
+    if !is_allowed_include_extension(ref_path) {
+        return IncludeOutcome::Unresolved;
+    }
+    let Some(include_path) = resolve_include_path(workspace_root, source_path, include_ref) else {
+        return IncludeOutcome::RejectedEscape;
+    };
+    let Some(canonical_path) = canonical_file(&include_path) else {
+        return IncludeOutcome::Unresolved;
+    };
+    if !canonical_path.starts_with(workspace_root) {
+        return IncludeOutcome::RejectedEscape;
+    }
+    if !state.include_files.insert(canonical_path.clone()) {
+        return IncludeOutcome::Unresolved;
     }
 
-    let raw = read_text_file(&canonical_path)?;
+    let Some(raw) = read_text_file(&canonical_path) else {
+        return IncludeOutcome::Unresolved;
+    };
     let expanded = expand_includes(workspace_root, &canonical_path, &raw, state, includes);
     if expanded.trim().is_empty() {
-        return None;
+        return IncludeOutcome::Unresolved;
     }
 
     let relative = display_path(workspace_root, &canonical_path);
     includes.push(relative.clone());
-    Some(format!(
+    IncludeOutcome::Included(format!(
         "\n\n### Included from {}\n\n{}\n",
         relative,
         expanded.trim()
@@ -266,12 +318,24 @@ fn canonical_file(path: &Path) -> Option<PathBuf> {
 }
 
 fn read_text_file(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    if content.contains('\0') {
-        None
-    } else {
-        Some(content)
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_AGENT_INSTRUCTION_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
     }
+    // If truncated mid-UTF-8 codepoint at the hard byte cap, trim trailing incomplete bytes.
+    while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
+        if bytes.len() <= 4 {
+            return None;
+        }
+        bytes.pop();
+    }
+    let content = String::from_utf8(bytes).ok()?;
+    Some(content)
 }
 
 fn is_allowed_include_extension(path: &Path) -> bool {
@@ -426,5 +490,22 @@ mod tests {
 
         assert!(loaded.content.is_none());
         assert!(loaded.files.is_empty());
+    }
+
+    #[test]
+    fn preserves_unresolved_and_code_fenced_include_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("AGENTS.md"),
+            "See example @docs/example.md and real @rules.md plus repeated @rules.md.\n```md\n@rules.md\n```\n",
+        );
+        write(&dir.path().join("rules.md"), "Always test.");
+
+        let loaded = load_agent_instructions(dir.path(), &[]);
+        let content = loaded.content.unwrap();
+        assert!(content.contains("@docs/example.md"));
+        assert!(content.contains("Always test."));
+        assert!(content.contains("plus repeated @rules.md."));
+        assert!(content.contains("```md\n@rules.md\n```"));
     }
 }

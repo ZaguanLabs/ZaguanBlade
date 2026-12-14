@@ -3,6 +3,14 @@ use ignore::Match;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
+
+type GitignoreStamp = Option<(u64, Option<SystemTime>)>;
+
+struct CachedDirGitignore {
+    stamp: GitignoreStamp,
+    matcher: Option<Arc<Gitignore>>,
+}
 
 /// Thread-safe `.gitignore` matcher with CORRECT per-directory anchoring.
 ///
@@ -29,10 +37,9 @@ pub struct GitignoreFilter {
     /// anchored at the workspace root and applied (lowest priority) to every
     /// path. `None` when absent.
     global: Option<Arc<Gitignore>>,
-    /// Lazily-built, cached per-directory matcher: absolute directory -> its
-    /// compiled `.gitignore` (anchored to that directory), or `None` if the
-    /// directory has no `.gitignore`.
-    per_dir: Arc<RwLock<HashMap<PathBuf, Option<Arc<Gitignore>>>>>,
+    /// Lazily-built, mtime-validated per-directory matcher: absolute directory ->
+    /// its `.gitignore` stamp + compiled matcher (anchored to that directory).
+    per_dir: Arc<RwLock<HashMap<PathBuf, CachedDirGitignore>>>,
 }
 
 impl GitignoreFilter {
@@ -73,14 +80,24 @@ impl GitignoreFilter {
         None
     }
 
-    /// The compiled `.gitignore` for `dir` (anchored to `dir`), built once and
-    /// cached. `None` when the directory has no `.gitignore` (also cached).
+    fn gitignore_stamp(gi_path: &Path) -> GitignoreStamp {
+        std::fs::metadata(gi_path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    }
+
+    /// The compiled `.gitignore` for `dir` (anchored to `dir`), built lazily and
+    /// automatically refreshed when `.gitignore` is added, modified, or removed.
     fn gitignore_for_dir(&self, dir: &Path) -> Option<Arc<Gitignore>> {
-        if let Some(hit) = self.per_dir.read().unwrap().get(dir) {
-            return hit.clone();
-        }
         let gi_path = dir.join(".gitignore");
-        let built = if gi_path.is_file() {
+        let current_stamp = Self::gitignore_stamp(&gi_path);
+        if let Some(hit) = self.per_dir.read().unwrap().get(dir) {
+            if hit.stamp == current_stamp {
+                return hit.matcher.clone();
+            }
+        }
+        let built = if current_stamp.is_some() {
             let mut builder = GitignoreBuilder::new(dir);
             if builder.add(&gi_path).is_none() {
                 builder.build().ok().map(Arc::new)
@@ -90,10 +107,13 @@ impl GitignoreFilter {
         } else {
             None
         };
-        self.per_dir
-            .write()
-            .unwrap()
-            .insert(dir.to_path_buf(), built.clone());
+        self.per_dir.write().unwrap().insert(
+            dir.to_path_buf(),
+            CachedDirGitignore {
+                stamp: current_stamp,
+                matcher: built.clone(),
+            },
+        );
         built
     }
 
@@ -267,5 +287,22 @@ build/
 
         // But it MUST apply within its own subtree.
         assert!(filter.should_ignore(&deep.join("vgettimeofday.c")));
+    }
+
+    #[test]
+    fn test_gitignore_cache_refreshes_when_file_changes() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("generated.log");
+        fs::write(&target, "hi").unwrap();
+
+        let filter = GitignoreFilter::new(root);
+        assert!(!filter.should_ignore(&target));
+
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        assert!(filter.should_ignore(&target));
+
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        assert!(!filter.should_ignore(&target));
     }
 }

@@ -114,16 +114,17 @@ pub async fn save_project_settings(
 ) -> Result<(), String> {
     let path = std::path::PathBuf::from(project_path);
     let integrations = app.state::<AppState>().integrations.clone();
+    let blocking_app = app.clone();
     tokio::task::spawn_blocking(move || {
         project_settings::save_project_settings(&path, &settings)?;
         integrations.reconcile_connections();
         crate::agent_skills::invalidate_skill_cache(Some(&path));
+        crate::index_policy::refresh();
+        crate::startup::refresh_symbols_index(&blocking_app);
         Ok::<(), String>(())
     })
     .await
     .map_err(|e| format!("save project settings task failed: {}", e))??;
-    crate::index_policy::refresh();
-    crate::startup::refresh_symbols_index(&app);
     Ok(())
 }
 

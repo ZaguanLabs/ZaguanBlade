@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -67,7 +67,10 @@ pub(crate) fn read_catalog_metadata(
     directory_name: &str,
 ) -> Result<CatalogMetadata, String> {
     let file = File::open(path).map_err(|error| format!("open frontmatter: {error}"))?;
-    let yaml = read_frontmatter(BufReader::new(file))?;
+    // Cap the underlying reader BEFORE BufReader::read_line so an adversarial file
+    // without newlines cannot allocate unbounded memory before the size check.
+    let bounded = file.take((MAX_FRONTMATTER_BYTES + 1) as u64);
+    let yaml = read_frontmatter(BufReader::new(bounded))?;
     let parsed = serde_yaml::from_str::<SkillFrontmatter>(&yaml)
         .map_err(|error| format!("parse frontmatter YAML: {error}"))?;
 
@@ -143,6 +146,11 @@ fn read_frontmatter(mut reader: impl BufRead) -> Result<String, String> {
             .read_line(&mut line)
             .map_err(|error| format!("read frontmatter: {error}"))?;
         if line_bytes == 0 {
+            if bytes_read > MAX_FRONTMATTER_BYTES {
+                return Err(format!(
+                    "skill frontmatter exceeds {MAX_FRONTMATTER_BYTES} bytes"
+                ));
+            }
             return Err("skill frontmatter is missing its closing --- delimiter".to_string());
         }
         bytes_read = bytes_read.saturating_add(line_bytes);

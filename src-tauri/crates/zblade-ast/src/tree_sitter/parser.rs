@@ -502,8 +502,13 @@ impl Language {
             return Some(language);
         }
 
-        // 3. Plain last-extension fallback.
-        let ext = path.rsplit('.').next()?;
+        // 3. Plain last-extension fallback: require a real `.` in the basename
+        //    so extensionless files like `go`, `sh`, or `c` and bare dotfiles
+        //    like `.rs` are not misclassified as extensions.
+        let (stem, ext) = file_name.rsplit_once('.')?;
+        if stem.is_empty() || ext.is_empty() {
+            return None;
+        }
         Self::from_extension(ext)
     }
 
@@ -717,6 +722,20 @@ impl TreeSitterParser {
             );
         }
 
+        Ok(Self { parsers })
+    }
+
+    /// Create a parser manager initialized with only a single tree-sitter grammar.
+    pub fn new_for_language(language: Language) -> Result<Self, TreeSitterError> {
+        let capability = language.capability();
+        let ParserKind::TreeSitter(grammar) = capability.parser else {
+            return Err(TreeSitterError::UnsupportedLanguage);
+        };
+        let parser = Self::new_parser(grammar).map_err(|e| {
+            TreeSitterError::LanguageInitFailed(format!("{}: {}", capability.display_name, e))
+        })?;
+        let mut parsers = HashMap::with_capacity(1);
+        parsers.insert(language, parser);
         Ok(Self { parsers })
     }
 
@@ -1170,5 +1189,26 @@ mod tests {
             .unwrap();
 
         assert!(!tree2.root_node().has_error());
+    }
+
+    #[test]
+    fn test_from_path_does_not_misclassify_extensionless_names_or_bare_dotfiles() {
+        assert_eq!(Language::from_path("go"), None);
+        assert_eq!(Language::from_path("bin/sh"), None);
+        assert_eq!(Language::from_path("src/c"), None);
+        assert_eq!(Language::from_path("py"), None);
+        assert_eq!(Language::from_path(".rs"), None);
+        assert_eq!(Language::from_path("main.go"), Some(Language::Go));
+        assert_eq!(Language::from_path("src/.env"), Some(Language::Toml));
+        assert_eq!(Language::from_path("src/.env.local"), Some(Language::Toml));
+    }
+
+    #[test]
+    fn test_new_for_language_initializes_single_grammar() {
+        let mut parser = TreeSitterParser::new_for_language(Language::Rust).unwrap();
+        assert!(parser.supports_language(Language::Rust));
+        assert!(!parser.supports_language(Language::TypeScript));
+        let tree = parser.parse("fn main() {}", Language::Rust).unwrap();
+        assert!(!tree.root_node().has_error());
     }
 }

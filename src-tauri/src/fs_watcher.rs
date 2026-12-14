@@ -122,10 +122,26 @@ fn reindex_changed_batch(
             continue;
         }
 
-        if crate::tree_sitter::Language::from_path(&relative_str).is_none() {
-            // A deleted directory (or renamed-away directory) has no source
-            // extension; purge all indexed files previously living beneath it.
+        let mut has_supported_language =
+            crate::tree_sitter::Language::from_path(&relative_str).is_some();
+        if !has_supported_language && !*is_delete && path.is_file() {
+            // Support extensionless shebang scripts (e.g. `#!/usr/bin/env python3`).
+            if let Ok(mut file) = std::fs::File::open(path) {
+                use std::io::Read;
+                let mut head = [0u8; 256];
+                if let Ok(n) = file.read(&mut head) {
+                    has_supported_language =
+                        crate::tree_sitter::Language::detect_with_head(&relative_str, &head[..n])
+                            .is_some();
+                }
+            }
+        }
+
+        if !has_supported_language {
+            // A deleted directory, renamed-away directory, or deleted extensionless
+            // script has no source extension; purge both exact file and directory prefix.
             if *is_delete || !path.exists() {
+                let _ = service.remove_file(&relative_str);
                 if let Err(error) = service.remove_directory(&relative_str) {
                     eprintln!(
                         "[WATCHER] Failed to remove directory {} from symbol index: {}",

@@ -18,6 +18,7 @@ pub struct IndexLifetime {
     cancelled: AtomicBool,
     active: AtomicUsize,
     background_refresh_started: AtomicBool,
+    interrupters: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub struct IndexWork<'a>(&'a IndexLifetime);
@@ -27,12 +28,39 @@ impl Drop for IndexWork<'_> {
     }
 }
 impl IndexLifetime {
+    /// Register a cancellation callback (e.g. SQLite `InterruptHandle`) to be
+    /// invoked immediately when this lifetime is cancelled.
+    pub fn register_interrupter(&self, interrupter: Arc<dyn Fn() + Send + Sync>) {
+        if self.is_cancelled() {
+            interrupter();
+            return;
+        }
+        if let Ok(mut list) = self.interrupters.lock() {
+            list.push(interrupter);
+        }
+        if self.is_cancelled() {
+            self.fire_interrupters();
+        }
+    }
+
+    fn fire_interrupters(&self) {
+        let callbacks = self
+            .interrupters
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        for callback in callbacks {
+            callback();
+        }
+    }
+
     /// A service generation needs at most one startup/settings reconciliation.
     pub fn claim_background_refresh(&self) -> bool {
         !self.is_cancelled() && !self.background_refresh_started.swap(true, Ordering::AcqRel)
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.fire_interrupters();
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
@@ -92,7 +120,10 @@ pub fn workspace_override(root: &Path) -> Result<Option<bool>, String> {
     Ok(settings.integrations.symbols_index_enabled)
 }
 pub fn enabled(root: &Path) -> Result<bool, String> {
-    Ok(workspace_override(root)?.unwrap_or(global_enabled()?))
+    match workspace_override(root)? {
+        Some(value) => Ok(value),
+        None => global_enabled(),
+    }
 }
 
 pub fn register(root: &Path) -> Result<Arc<IndexLifetime>, String> {

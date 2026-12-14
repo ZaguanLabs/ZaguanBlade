@@ -1,3 +1,4 @@
+use crate::index_policy::IndexLifetime;
 use crate::symbol_index::store::{
     RustQualifiedCallRecord, RustQualifiedCallUpdate, SymbolStore, SymbolStoreError,
 };
@@ -7,6 +8,12 @@ use crate::tree_sitter::{
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_RUST_AST_WALK_DEPTH: usize = 512;
+const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CARGO_METADATA_CACHE_ENTRIES: usize = 32;
 
 /// Bump whenever the derived Rust qualified-call projection changes without
 /// requiring a new parser observation shape.
@@ -29,13 +36,13 @@ pub(super) struct RustQualifiedResolutionStats {
     pub by_unresolved_reason: HashMap<&'static str, usize>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CargoMetadata {
     packages: Vec<CargoPackage>,
     workspace_members: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CargoPackage {
     id: String,
     manifest_path: PathBuf,
@@ -43,18 +50,30 @@ struct CargoPackage {
     dependencies: Vec<CargoDependency>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CargoTarget {
     name: String,
     kind: Vec<String>,
     src_path: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CargoDependency {
     name: String,
     rename: Option<String>,
     path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct CachedCargoMetadata {
+    manifest_hashes: Vec<(PathBuf, String)>,
+    metadata: CargoMetadata,
+}
+
+#[derive(Default)]
+struct ParsedRustFile {
+    modules: Vec<ExternalModule>,
+    uses: Vec<ParsedUse>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,18 +160,25 @@ struct ImplBlock {
 pub(super) fn resolve_qualified_calls(
     workspace_root: &Path,
     store: &SymbolStore,
+    lifetime: &IndexLifetime,
 ) -> Result<RustQualifiedResolutionStats, SymbolStoreError> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
+    if lifetime.is_cancelled() {
+        return Ok(RustQualifiedResolutionStats::default());
+    }
     let records = store.rust_qualified_call_records()?;
     let mut stats = RustQualifiedResolutionStats {
         observations: records.len(),
         ..RustQualifiedResolutionStats::default()
     };
-    if records.is_empty() {
+    if records.is_empty() || lifetime.is_cancelled() {
         return Ok(stats);
     }
 
-    let Some(context) = RustProjectContext::build(workspace_root, store)? else {
+    let Some(context) = RustProjectContext::build(workspace_root, store, lifetime)? else {
+        if lifetime.is_cancelled() {
+            return Ok(stats);
+        }
         let updates = records
             .iter()
             .map(|record| RustQualifiedCallUpdate {
@@ -164,6 +190,9 @@ pub(super) fn resolve_qualified_calls(
             })
             .collect::<Vec<_>>();
         store.apply_rust_qualified_call_updates(&updates)?;
+    if lifetime.is_cancelled() {
+        return Ok(stats);
+    }
         stats.unresolved = records.len();
         stats
             .by_unresolved_reason
@@ -208,6 +237,9 @@ pub(super) fn resolve_qualified_calls(
         })
         .collect::<Vec<_>>();
     store.apply_rust_qualified_call_updates(&updates)?;
+    if lifetime.is_cancelled() {
+        return Ok(stats);
+    }
     candidate_counts.sort_unstable();
     stats.candidate_p50 = percentile(&candidate_counts, 50);
     stats.candidate_p95 = percentile(&candidate_counts, 95);
@@ -219,14 +251,21 @@ pub(super) fn resolve_qualified_calls(
 }
 
 impl RustProjectContext {
-    fn build(workspace_root: &Path, store: &SymbolStore) -> Result<Option<Self>, SymbolStoreError> {
+    fn build(
+        workspace_root: &Path,
+        store: &SymbolStore,
+        lifetime: &IndexLifetime,
+    ) -> Result<Option<Self>, SymbolStoreError> {
+        if lifetime.is_cancelled() {
+            return Ok(None);
+        }
         let indexed_files = store.list_all_indexed_files()?;
         let rust_files = indexed_files
             .iter()
             .map(|record| record.file_path.clone())
             .filter(|path| path.to_ascii_lowercase().ends_with(".rs"))
             .collect::<HashSet<_>>();
-        if rust_files.is_empty() {
+        if rust_files.is_empty() || lifetime.is_cancelled() {
             return Ok(None);
         }
 
@@ -240,8 +279,8 @@ impl RustProjectContext {
             })
             .map(|path| workspace_root.join(path))
             .collect::<Vec<_>>();
-        let packages = cargo_packages(&manifests);
-        if packages.is_empty() {
+        let packages = cargo_packages(&manifests, lifetime);
+        if packages.is_empty() || lifetime.is_cancelled() {
             return Ok(None);
         }
 
@@ -303,19 +342,50 @@ impl RustProjectContext {
             return Ok(None);
         }
 
+        // Reuse ONE single-grammar Rust parser across the entire pass and parse
+        // each `.rs` file at most once for both external modules and `use` items.
+        let mut rust_parser = TreeSitterParser::new_for_language(Language::Rust).ok();
+        let mut parsed_files = HashMap::<String, ParsedRustFile>::new();
         let mut file_modules = HashMap::<String, Vec<ModuleLocation>>::new();
         for target in targets.values() {
-            discover_target_modules(workspace_root, target, &rust_files, &mut file_modules);
+            if lifetime.is_cancelled() {
+                return Ok(None);
+            }
+            discover_target_modules(
+                workspace_root,
+                target,
+                &rust_files,
+                rust_parser.as_mut(),
+                &mut parsed_files,
+                &mut file_modules,
+                lifetime,
+            );
+        }
+
+        if lifetime.is_cancelled() {
+            return Ok(None);
         }
 
         let mut symbols = HashMap::new();
         for file_path in &rust_files {
+            if lifetime.is_cancelled() {
+                return Ok(None);
+            }
             for symbol in store.get_symbols_in_file(file_path)? {
                 symbols.insert(symbol.id.clone(), symbol);
             }
         }
 
-        let bindings = build_import_bindings(workspace_root, &file_modules);
+        let bindings = build_import_bindings(
+            workspace_root,
+            &file_modules,
+            rust_parser.as_mut(),
+            &mut parsed_files,
+            lifetime,
+        );
+        if lifetime.is_cancelled() {
+            return Ok(None);
+        }
         let mut context = Self {
             targets,
             file_modules,
@@ -349,6 +419,18 @@ impl RustProjectContext {
         }
 
         let impl_blocks = self.impl_blocks();
+        // Pre-group Method symbols by file_path so matching methods inside each
+        // impl block is O(symbols + impls) instead of O(impls * symbols).
+        let mut methods_by_file = HashMap::<&str, Vec<Symbol>>::new();
+        for symbol in self.symbols.values() {
+            if symbol.symbol_type == SymbolType::Method {
+                methods_by_file
+                    .entry(symbol.file_path.as_str())
+                    .or_default()
+                    .push(symbol.clone());
+            }
+        }
+
         let mut impl_method_ids = HashSet::new();
         for block in impl_blocks {
             let owner_ids = self.resolve_owner_candidates(
@@ -380,10 +462,11 @@ impl RustProjectContext {
                 [trait_id] => Some(trait_id.clone()),
                 _ => None,
             };
-            for method in self.symbols.values().filter(|symbol| {
-                symbol.file_path == block.file_path
-                    && symbol.symbol_type == SymbolType::Method
-                    && symbol.range.start.line >= block.symbol.range.start.line
+            let Some(file_methods) = methods_by_file.get(block.file_path.as_str()) else {
+                continue;
+            };
+            for method in file_methods.iter().filter(|symbol| {
+                symbol.range.start.line >= block.symbol.range.start.line
                     && symbol.range.end.line <= block.symbol.range.end.line
             }) {
                 impl_method_ids.insert(method.id.clone());
@@ -835,24 +918,30 @@ fn module_ancestors(symbol: &Symbol, symbols: &HashMap<String, Symbol>) -> Vec<S
     names
 }
 
-fn cargo_packages(manifests: &[PathBuf]) -> Vec<CargoPackage> {
+fn cargo_metadata_cache() -> &'static Mutex<HashMap<PathBuf, CachedCargoMetadata>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCargoMetadata>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn manifest_content_hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(crate::stable_hash::stable_hash_hex(&bytes))
+}
+
+fn cargo_packages(manifests: &[PathBuf], lifetime: &IndexLifetime) -> Vec<CargoPackage> {
     let mut packages = HashMap::<String, CargoPackage>::new();
     let mut manifests = manifests.to_vec();
     manifests.sort_by_key(|path| path.components().count());
     let mut covered_manifests = HashSet::new();
     for manifest in &manifests {
+        if lifetime.is_cancelled() {
+            break;
+        }
         let manifest_key = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.clone());
         if covered_manifests.contains(&manifest_key) {
             continue;
         }
-        let output = cargo_metadata_output(manifest);
-        let Ok(output) = output else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let Ok(metadata) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+        let Some(metadata) = load_cargo_metadata_cached(&manifest_key, lifetime) else {
             continue;
         };
         for package in &metadata.packages {
@@ -876,32 +965,158 @@ fn cargo_packages(manifests: &[PathBuf]) -> Vec<CargoPackage> {
     packages.into_values().collect()
 }
 
-/// Cargo metadata is an intentional blocking probe in the service's existing
-/// synchronous indexing/reconciliation phase. It never runs on an async
-/// runtime task.
+fn load_cargo_metadata_cached(
+    manifest_key: &Path,
+    lifetime: &IndexLifetime,
+) -> Option<CargoMetadata> {
+    if let Ok(cache) = cargo_metadata_cache().lock() {
+        if let Some(entry) = cache.get(manifest_key) {
+            let still_fresh = entry
+                .manifest_hashes
+                .iter()
+                .all(|(path, expected_hash)| manifest_content_hash(path).as_deref() == Some(expected_hash.as_str()));
+            if still_fresh {
+                return Some(entry.metadata.clone());
+            }
+        }
+    }
+
+    let output = cargo_metadata_output(manifest_key, lifetime)?;
+    let metadata = serde_json::from_slice::<CargoMetadata>(&output).ok()?;
+
+    let mut manifest_paths = vec![manifest_key.to_path_buf()];
+    for package in &metadata.packages {
+        let path = std::fs::canonicalize(&package.manifest_path)
+            .unwrap_or_else(|_| package.manifest_path.clone());
+        if !manifest_paths.contains(&path) {
+            manifest_paths.push(path);
+        }
+    }
+    let manifest_hashes: Vec<(PathBuf, String)> = manifest_paths
+        .into_iter()
+        .filter_map(|path| manifest_content_hash(&path).map(|hash| (path, hash)))
+        .collect();
+
+    if let Ok(mut cache) = cargo_metadata_cache().lock() {
+        if cache.len() >= MAX_CARGO_METADATA_CACHE_ENTRIES && !cache.contains_key(manifest_key) {
+            if let Some(evict_key) = cache.keys().next().cloned() {
+                cache.remove(&evict_key);
+            }
+        }
+        cache.insert(
+            manifest_key.to_path_buf(),
+            CachedCargoMetadata {
+                manifest_hashes,
+                metadata: metadata.clone(),
+            },
+        );
+    }
+
+    Some(metadata)
+}
+
+/// Cargo metadata is an intentional blocking probe in the service's synchronous
+/// indexing/reconciliation phase. Runs with `--no-deps --offline`, bounded
+/// timeout, and cooperative cancellation so a stalled `cargo` never hangs indexing.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn cargo_metadata_output(manifest: &Path) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("cargo")
+fn cargo_metadata_output(manifest: &Path, lifetime: &IndexLifetime) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    if lifetime.is_cancelled() {
+        return None;
+    }
+
+    let mut child = Command::new("cargo")
         .args([
             "metadata",
             "--format-version",
             "1",
             "--no-deps",
+            "--offline",
             "--manifest-path",
         ])
         .arg(manifest)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut pipe = stdout_pipe;
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + CARGO_METADATA_TIMEOUT;
+    let status = loop {
+        if lifetime.is_cancelled() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+
+    let stdout = reader.join().ok()?;
+    status.success().then_some(stdout)
+}
+
+fn parse_rust_file_cached<'a>(
+    workspace_root: &Path,
+    file_path: &str,
+    parser: Option<&mut TreeSitterParser>,
+    parsed_files: &'a mut HashMap<String, ParsedRustFile>,
+) -> &'a ParsedRustFile {
+    if !parsed_files.contains_key(file_path) {
+        let parsed = std::fs::read_to_string(workspace_root.join(file_path))
+            .ok()
+            .and_then(|content| {
+                let parser = parser?;
+                let tree = parser.parse(&content, Language::Rust).ok()?;
+                if tree.root_node().has_error() {
+                    return None;
+                }
+                let mut modules = Vec::new();
+                let mut uses = Vec::new();
+                collect_rust_nodes_iterative(tree.root_node(), &content, &mut modules, &mut uses);
+                Some(ParsedRustFile { modules, uses })
+            })
+            .unwrap_or_default();
+        parsed_files.insert(file_path.to_string(), parsed);
+    }
+    parsed_files
+        .get(file_path)
+        .expect("parsed_files entry just inserted")
 }
 
 fn discover_target_modules(
     workspace_root: &Path,
     target: &ProjectTarget,
     rust_files: &HashSet<String>,
+    mut parser: Option<&mut TreeSitterParser>,
+    parsed_files: &mut HashMap<String, ParsedRustFile>,
     file_modules: &mut HashMap<String, Vec<ModuleLocation>>,
+    lifetime: &IndexLifetime,
 ) {
     let mut pending = vec![(target.root_file.clone(), Vec::<String>::new())];
     let mut visited = HashSet::new();
     while let Some((file_path, module_path)) = pending.pop() {
+        if lifetime.is_cancelled() {
+            return;
+        }
         if !visited.insert((file_path.clone(), module_path.clone())) {
             continue;
         }
@@ -913,10 +1128,13 @@ fn discover_target_modules(
                 module_path: module_path.clone(),
             });
         let absolute = workspace_root.join(&file_path);
-        let Ok(content) = std::fs::read_to_string(&absolute) else {
-            continue;
-        };
-        for declaration in external_modules(&content) {
+        let parsed = parse_rust_file_cached(
+            workspace_root,
+            &file_path,
+            parser.as_deref_mut(),
+            parsed_files,
+        );
+        for declaration in &parsed.modules {
             if matches!(&declaration.path_override, ModulePathOverride::Unsupported) {
                 continue;
             }
@@ -951,44 +1169,32 @@ fn discover_target_modules(
     }
 }
 
-fn external_modules(content: &str) -> Vec<ExternalModule> {
-    let Ok(mut parser) = TreeSitterParser::new() else {
-        return Vec::new();
-    };
-    let Ok(tree) = parser.parse(content, Language::Rust) else {
-        return Vec::new();
-    };
-    if tree.root_node().has_error() {
-        return Vec::new();
-    }
-    let mut modules = Vec::new();
-    collect_rust_nodes(
-        tree.root_node(),
-        content,
-        &mut Vec::new(),
-        &mut modules,
-        &mut Vec::new(),
-    );
-    modules
-}
-
 fn build_import_bindings(
     workspace_root: &Path,
     file_modules: &HashMap<String, Vec<ModuleLocation>>,
+    mut parser: Option<&mut TreeSitterParser>,
+    parsed_files: &mut HashMap<String, ParsedRustFile>,
+    lifetime: &IndexLifetime,
 ) -> ModuleBindings {
     let mut bindings = ModuleBindings::new();
     for (file_path, locations) in file_modules {
-        let Ok(content) = std::fs::read_to_string(workspace_root.join(file_path)) else {
-            continue;
-        };
-        for parsed in parsed_uses(&content) {
+        if lifetime.is_cancelled() {
+            return bindings;
+        }
+        let parsed = parse_rust_file_cached(
+            workspace_root,
+            file_path,
+            parser.as_deref_mut(),
+            parsed_files,
+        );
+        for parsed_use in &parsed.uses {
             for location in locations {
                 let mut module_path = location.module_path.clone();
-                module_path.extend(parsed.inline_prefix.iter().cloned());
+                module_path.extend(parsed_use.inline_prefix.iter().cloned());
                 let module_bindings = bindings
                     .entry((location.target_key.clone(), module_path))
                     .or_default();
-                for (local, path) in &parsed.bindings {
+                for (local, path) in &parsed_use.bindings {
                     let slot = module_bindings.entry(local.clone()).or_default();
                     if slot
                         .exact
@@ -1007,76 +1213,76 @@ fn build_import_bindings(
     bindings
 }
 
-fn parsed_uses(content: &str) -> Vec<ParsedUse> {
-    let Ok(mut parser) = TreeSitterParser::new() else {
-        return Vec::new();
-    };
-    let Ok(tree) = parser.parse(content, Language::Rust) else {
-        return Vec::new();
-    };
-    if tree.root_node().has_error() {
-        return Vec::new();
-    }
-    let mut uses = Vec::new();
-    collect_rust_nodes(
-        tree.root_node(),
-        content,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut uses,
-    );
-    uses
-}
-
-fn collect_rust_nodes(
-    node: tree_sitter::Node<'_>,
+fn collect_rust_nodes_iterative(
+    root: tree_sitter::Node<'_>,
     content: &str,
-    inline_prefix: &mut Vec<String>,
     modules: &mut Vec<ExternalModule>,
     uses: &mut Vec<ParsedUse>,
 ) {
-    if node.kind() == "mod_item" {
-        let name = node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(content.as_bytes()).ok())
-            .map(normalize_identifier);
-        let body = node.child_by_field_name("body");
-        if let Some(name) = name {
-            if let Some(body) = body {
-                inline_prefix.push(name);
-                let mut cursor = body.walk();
-                for child in body.named_children(&mut cursor) {
-                    collect_rust_nodes(child, content, inline_prefix, modules, uses);
-                }
+    enum Step<'a> {
+        Enter(tree_sitter::Node<'a>, usize),
+        PopPrefix,
+    }
+
+    let mut inline_prefix = Vec::<String>::new();
+    let mut stack = vec![Step::Enter(root, 0)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::PopPrefix => {
                 inline_prefix.pop();
-            } else {
-                modules.push(ExternalModule {
-                    inline_prefix: inline_prefix.clone(),
-                    name,
-                    path_override: module_path_override(node, content),
-                });
+            }
+            Step::Enter(node, depth) => {
+                if node.kind() == "mod_item" {
+                    let name = node
+                        .child_by_field_name("name")
+                        .and_then(|child| child.utf8_text(content.as_bytes()).ok())
+                        .map(normalize_identifier);
+                    let body = node.child_by_field_name("body");
+                    if let Some(name) = name {
+                        if let Some(body) = body {
+                            if depth < MAX_RUST_AST_WALK_DEPTH {
+                                inline_prefix.push(name);
+                                stack.push(Step::PopPrefix);
+                                let mut cursor = body.walk();
+                                let children: Vec<_> = body.named_children(&mut cursor).collect();
+                                for child in children.into_iter().rev() {
+                                    stack.push(Step::Enter(child, depth + 1));
+                                }
+                            }
+                        } else {
+                            modules.push(ExternalModule {
+                                inline_prefix: inline_prefix.clone(),
+                                name,
+                                path_override: module_path_override(node, content),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if node.kind() == "use_declaration" {
+                    if let Ok(text) = node.utf8_text(content.as_bytes()) {
+                        let Some(use_start) = text.find("use ") else {
+                            continue;
+                        };
+                        let tree = text[use_start + 4..].trim_end_matches(';').trim();
+                        let mut expanded = Vec::new();
+                        expand_use_tree(&[], tree, &mut expanded);
+                        uses.push(ParsedUse {
+                            inline_prefix: inline_prefix.clone(),
+                            bindings: expanded,
+                        });
+                    }
+                    continue;
+                }
+                if depth < MAX_RUST_AST_WALK_DEPTH {
+                    let mut cursor = node.walk();
+                    let children: Vec<_> = node.named_children(&mut cursor).collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter(child, depth + 1));
+                    }
+                }
             }
         }
-        return;
-    }
-    if node.kind() == "use_declaration" {
-        if let Ok(text) = node.utf8_text(content.as_bytes()) {
-            let Some(use_start) = text.find("use ") else {
-                return;
-            };
-            let tree = text[use_start + 4..].trim_end_matches(';').trim();
-            let mut expanded = Vec::new();
-            expand_use_tree(&[], tree, &mut expanded);
-            uses.push(ParsedUse {
-                inline_prefix: inline_prefix.clone(),
-                bindings: expanded,
-            });
-        }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_rust_nodes(child, content, inline_prefix, modules, uses);
     }
 }
 

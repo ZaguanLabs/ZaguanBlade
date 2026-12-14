@@ -98,6 +98,7 @@ pub struct AppState {
     pub history_service: RwLock<Option<std::sync::Arc<crate::history::HistoryService>>>, // File history service
     pub documents: RwLock<Option<Arc<crate::document_service::DocumentService>>>,
     pub language_service: RwLock<Option<std::sync::Arc<crate::language_service::LanguageService>>>, // v1.3: Unified Language Service
+    language_service_init: Mutex<()>,
     pub worktree: RwLock<Option<std::sync::Arc<WorktreeStore>>>, // Shared workspace snapshot/index
     pub uncommitted_changes: UncommittedChangeTracker, // Track AI changes pending accept/reject
     pub feature_flags: FeatureFlags,                   // Headless migration feature flags
@@ -193,6 +194,7 @@ impl AppState {
             history_service: RwLock::new(None),
             documents: RwLock::new(None),
             language_service: RwLock::new(None),
+            language_service_init: Mutex::new(()),
             worktree: RwLock::new(None),
             uncommitted_changes: UncommittedChangeTracker::new(),
             feature_flags: FeatureFlags::new(),
@@ -319,7 +321,7 @@ impl AppState {
         &self,
     ) -> Result<Arc<crate::language_service::LanguageService>, String> {
         // Fast path: allow concurrent read-only symbol/index callers to share the
-        // existing LanguageService without serializing on an exclusive write lock.
+        // existing LanguageService without taking any write or init lock.
         let documents = self.document_service()?;
         if let Ok(slot) = self.language_service.read() {
             if let Some(service) = slot.as_ref() {
@@ -332,28 +334,42 @@ impl AppState {
             }
         }
 
-        let mut slot = self
-            .language_service
-            .write()
-            .map_err(|_| "Symbols Index lock is unavailable")?;
+        // Serialize cold initialization with a dedicated init mutex so readers
+        // (get_symbols_index_status, SyncDocument) are NEVER blocked behind
+        // slow SymbolStore::new or WorktreeStore disk I/O.
+        let _init_guard = self
+            .language_service_init
+            .lock()
+            .map_err(|_| "Symbols Index init lock is unavailable")?;
+
         let documents = self.document_service()?;
         if !crate::index_policy::enabled(documents.workspace_root())? {
-            if let Some(service) = slot.take() {
-                service.lifetime.cancel();
+            if let Ok(mut slot) = self.language_service.write() {
+                if let Some(service) = slot.take() {
+                    service.lifetime.cancel();
+                }
             }
             crate::index_policy::refresh();
             return Err(crate::index_policy::DISABLED.into());
         }
-        if slot.as_ref().is_some_and(|service| {
-            service.lifetime.is_cancelled() || !service.uses_documents(&documents)
-        }) {
-            if let Some(service) = slot.take() {
-                service.lifetime.cancel();
+
+        {
+            let mut slot = self
+                .language_service
+                .write()
+                .map_err(|_| "Symbols Index lock is unavailable")?;
+            if slot.as_ref().is_some_and(|service| {
+                service.lifetime.is_cancelled() || !service.uses_documents(&documents)
+            }) {
+                if let Some(service) = slot.take() {
+                    service.lifetime.cancel();
+                }
+            }
+            if let Some(service) = slot.as_ref() {
+                return Ok(service.clone());
             }
         }
-        if let Some(service) = slot.as_ref() {
-            return Ok(service.clone());
-        }
+
         if crate::index_policy::stopping(documents.workspace_root()) {
             return Err(crate::index_policy::STOPPING.into());
         }
@@ -369,7 +385,7 @@ impl AppState {
         );
         let service = Arc::new(
             crate::language_service::LanguageService::with_lifetime(
-                documents,
+                documents.clone(),
                 symbol_store,
                 lifetime.clone(),
             )
@@ -378,6 +394,18 @@ impl AppState {
         if let Ok(worktree) = self.worktree() {
             service.set_worktree_store(worktree);
         }
+
+        // Publish only if the workspace documents did not switch while we were initializing.
+        if documents.cancellation().is_cancelled()
+            || !crate::index_policy::enabled(documents.workspace_root()).unwrap_or(false)
+        {
+            service.lifetime.cancel();
+            return Err(crate::index_policy::DISABLED.into());
+        }
+        let mut slot = self
+            .language_service
+            .write()
+            .map_err(|_| "Symbols Index lock is unavailable")?;
         *slot = Some(service.clone());
         Ok(service)
     }

@@ -143,8 +143,28 @@ impl LocalArtifactStore {
             .join("moments")
     }
 
-    fn conversation_path(&self, id: &str) -> PathBuf {
-        self.conversations_dir().join(format!("{}.json", id))
+    fn validate_artifact_id(id: &str) -> Result<(), String> {
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || id.contains("..")
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains('\0')
+        {
+            return Err(format!("Invalid artifact ID: {}", id));
+        }
+        Ok(())
+    }
+
+    fn conversation_path(&self, id: &str) -> Result<PathBuf, String> {
+        Self::validate_artifact_id(id)?;
+        let dir = self.conversations_dir();
+        let candidate = dir.join(format!("{}.json", id));
+        if candidate.parent() != Some(dir.as_path()) {
+            return Err(format!("Invalid conversation path for ID: {}", id));
+        }
+        Ok(candidate)
     }
 
     /// Test-only accessor for the conversations directory path.
@@ -153,8 +173,14 @@ impl LocalArtifactStore {
         self.conversations_dir()
     }
 
-    fn moment_path(&self, id: &str) -> PathBuf {
-        self.moments_dir().join(format!("{}.json", id))
+    fn moment_path(&self, id: &str) -> Result<PathBuf, String> {
+        Self::validate_artifact_id(id)?;
+        let dir = self.moments_dir();
+        let candidate = dir.join(format!("{}.json", id));
+        if candidate.parent() != Some(dir.as_path()) {
+            return Err(format!("Invalid moment path for ID: {}", id));
+        }
+        Ok(candidate)
     }
 
     /// Save a conversation artifact to disk and update the index
@@ -165,7 +191,7 @@ impl LocalArtifactStore {
             .map_err(|e| format!("Failed to create conversations directory: {}", e))?;
 
         // Write JSON file
-        let path = self.conversation_path(&artifact.conversation_id);
+        let path = self.conversation_path(&artifact.conversation_id)?;
         let json = serde_json::to_string(artifact)
             .map_err(|e| format!("Failed to serialize conversation: {}", e))?;
         crate::conversation_store::atomic_write(&path, json.as_bytes())?;
@@ -203,6 +229,7 @@ impl LocalArtifactStore {
 
         let mut moments = Vec::with_capacity(artifact.moments.len());
         for moment in &artifact.moments {
+            let moment_file_path = self.moment_path(&moment.id)?;
             moments.push(MomentIndex {
                 id: moment.id.clone(),
                 conversation_id: artifact.conversation_id.clone(),
@@ -212,7 +239,7 @@ impl LocalArtifactStore {
                 tags: moment.tags.clone(),
                 created_at: moment.timestamp.clone(),
                 relevance_score: moment.relevance_score,
-                artifact_path: self.moment_path(&moment.id).to_string_lossy().to_string(),
+                artifact_path: moment_file_path.to_string_lossy().to_string(),
             });
         }
 
@@ -225,7 +252,7 @@ impl LocalArtifactStore {
 
     /// Load a conversation artifact from disk
     pub fn load_conversation(&self, id: &str) -> Result<ConversationArtifact, String> {
-        let path = self.conversation_path(id);
+        let path = self.conversation_path(id)?;
 
         if !path.exists() {
             return Err(format!("Conversation not found: {}", id));
@@ -239,7 +266,7 @@ impl LocalArtifactStore {
 
     /// Delete a conversation artifact and remove from index
     pub fn delete_conversation(&self, id: &str) -> Result<(), String> {
-        let path = self.conversation_path(id);
+        let path = self.conversation_path(id)?;
 
         if path.exists() {
             fs::remove_file(&path)
@@ -293,11 +320,8 @@ pub fn resolve_code_reference(
     project_path: &Path,
     code_ref: &CodeReference,
 ) -> Result<String, String> {
-    let file_path = if Path::new(&code_ref.file).is_absolute() {
-        PathBuf::from(&code_ref.file)
-    } else {
-        project_path.join(&code_ref.file)
-    };
+    let file_path =
+        crate::tools::validate_path_under_workspace(project_path, Path::new(&code_ref.file))?;
 
     if !file_path.exists() {
         return Err(format!("File not found: {}", code_ref.file));
@@ -307,18 +331,28 @@ pub fn resolve_code_reference(
         fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {}", e))?;
 
     let lines: Vec<&str> = content.lines().collect();
-    let start = (code_ref.lines.0 - 1).max(0) as usize;
-    let end = (code_ref.lines.1).min(lines.len() as i32) as usize;
-
-    if start >= lines.len() {
+    if code_ref.lines.0 <= 0 || code_ref.lines.1 < code_ref.lines.0 {
         return Err(format!(
-            "Start line {} out of range (file has {} lines)",
+            "Invalid line range ({}, {}) for {}",
+            code_ref.lines.0, code_ref.lines.1, code_ref.file
+        ));
+    }
+    let start = code_ref.lines.0.saturating_sub(1).max(0) as usize;
+    let end = (code_ref.lines.1.max(0) as usize).min(lines.len());
+
+    if start >= lines.len() || start >= end {
+        return Err(format!(
+            "Line range ({}, {}) out of range (file has {} lines)",
             code_ref.lines.0,
+            code_ref.lines.1,
             lines.len()
         ));
     }
 
-    Ok(lines[start..end].join("\n"))
+    let slice = lines
+        .get(start..end)
+        .ok_or_else(|| format!("Invalid line slice {}..{}", start, end))?;
+    Ok(slice.join("\n"))
 }
 
 #[cfg(test)]
@@ -481,5 +515,55 @@ mod tests {
         let moments = index.search_moments("transaction", 10).unwrap();
         assert_eq!(moments.len(), 1);
         assert_eq!(moments[0].id, "mom_1");
+    }
+
+    #[test]
+    fn test_resolve_code_reference_rejects_invalid_ranges_and_escapes() {
+        let outer = tempdir().unwrap();
+        let workspace = outer.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("test.rs"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        fs::write(outer.path().join("outside.txt"), "secret\n").unwrap();
+
+        let inverted = CodeReference {
+            file: "test.rs".to_string(),
+            lines: (4, 2),
+            git_hash: None,
+            context: None,
+            diff: None,
+        };
+        assert!(resolve_code_reference(&workspace, &inverted).is_err());
+
+        let negative = CodeReference {
+            file: "test.rs".to_string(),
+            lines: (1, -1),
+            git_hash: None,
+            context: None,
+            diff: None,
+        };
+        assert!(resolve_code_reference(&workspace, &negative).is_err());
+
+        let escape_rel = CodeReference {
+            file: "../outside.txt".to_string(),
+            lines: (1, 1),
+            git_hash: None,
+            context: None,
+            diff: None,
+        };
+        assert!(resolve_code_reference(&workspace, &escape_rel).is_err());
+
+        let valid = CodeReference {
+            file: "test.rs".to_string(),
+            lines: (2, 3),
+            git_hash: None,
+            context: None,
+            diff: None,
+        };
+        assert_eq!(resolve_code_reference(&workspace, &valid).unwrap(), "l2\nl3");
+
+        let store = LocalArtifactStore::new(&workspace);
+        assert!(store.load_conversation("../other").is_err());
+        assert!(store.delete_conversation("../other").is_err());
+        assert!(store.load_conversation("nested/id").is_err());
     }
 }

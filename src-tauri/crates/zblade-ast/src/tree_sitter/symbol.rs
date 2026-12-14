@@ -148,6 +148,10 @@ struct ImportBinding {
     module_path: String,
 }
 
+/// Cap iterative AST walks at a generous depth so pathological generated files
+/// cannot exhaust memory or spin indefinitely while remaining safe on 2 MiB stacks.
+const MAX_AST_WALK_DEPTH: usize = 512;
+
 /// Collect unambiguous named ES-module imports keyed by the local identifier
 /// used at call sites. Ambiguous duplicate local bindings are dropped instead
 /// of guessing which module introduced the name.
@@ -167,12 +171,10 @@ fn js_ts_import_bindings(
         return HashMap::new();
     }
 
-    fn visit(
-        node: Node<'_>,
-        source: &str,
-        bindings: &mut HashMap<String, ImportBinding>,
-        ambiguous: &mut HashSet<String>,
-    ) {
+    let mut bindings = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(*root, 0)];
+    while let Some((node, depth)) = stack.pop() {
         if node.kind() == "import_statement" {
             if let Ok(statement) = node.safe_text(source) {
                 for (local_name, binding) in parse_js_ts_named_imports(statement) {
@@ -190,18 +192,19 @@ fn js_ts_import_bindings(
                     }
                 }
             }
-            return;
+            continue;
+        }
+
+        if depth >= MAX_AST_WALK_DEPTH {
+            continue;
         }
 
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            visit(child, source, bindings, ambiguous);
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
         }
     }
-
-    let mut bindings = HashMap::new();
-    let mut ambiguous = HashSet::new();
-    visit(*root, source, &mut bindings, &mut ambiguous);
     bindings
 }
 
@@ -800,19 +803,34 @@ impl SymbolExtractor {
         state.symbols
     }
 
-    /// One pre-order DFS that produces symbols, threading the scope stack.
-    /// (The relationship concerns are layered onto this same shape in
-    /// `extract_symbol_relationships`'s walk; this one carries only symbols.)
-    fn walk_symbols(&self, node: Node, source: &str, language: Language, state: &mut WalkState) {
-        let pushed = self.enter_symbol_scope(&node, source, language, state);
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_symbols(child, source, language, state);
+    /// One pre-order DFS (iterative on the heap, safe on 2 MiB stacks) that
+    /// produces symbols, threading the scope stack identically to recursive DFS.
+    fn walk_symbols(&self, root: Node, source: &str, language: Language, state: &mut WalkState) {
+        enum Step<'a> {
+            Enter(Node<'a>, usize),
+            ExitScope,
         }
 
-        if pushed {
-            state.scope.pop();
+        let mut stack = vec![Step::Enter(root, 0)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::ExitScope => {
+                    state.scope.pop();
+                }
+                Step::Enter(node, depth) => {
+                    let pushed = self.enter_symbol_scope(&node, source, language, state);
+                    if pushed {
+                        stack.push(Step::ExitScope);
+                    }
+                    if depth < MAX_AST_WALK_DEPTH {
+                        let mut cursor = node.walk();
+                        let children: Vec<_> = node.children(&mut cursor).collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter(child, depth + 1));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -949,71 +967,55 @@ impl SymbolExtractor {
         }
     }
 
-    /// One pre-order DFS that produces relationships. It rebuilds the SAME scope
-    /// stack as the symbol walk (via `enter_symbol_scope`, so the re-derived
-    /// symbol ids are byte-identical), then runs the relationship concerns per
-    /// node off that stack. The re-derived `state.symbols` is scratch here; the
-    /// returned edges live in `rel`.
+    /// One pre-order DFS (iterative on the heap, safe on 2 MiB stacks) that
+    /// produces relationships. Rebuilds the exact same scope stack as `walk_symbols`.
     fn walk_relationships(
         &self,
-        node: Node,
+        root: Node,
         source: &str,
         language: Language,
         state: &mut WalkState,
         rel: &mut RelState,
     ) {
-        let pushed = self.enter_symbol_scope(&node, source, language, state);
-        if pushed {
-            // M5.1: keep a per-scope local-variable type frame in lockstep with
-            // the scope stack (relationship walk only). Typed params for THIS
-            // node (if it is a function) land in the frame just pushed.
-            state.var_types.push(VarFrame::default());
-            // Track B: constant-shadow frame, same lifecycle.
-            state.const_shadows.push(Vec::new());
-        }
-        // M5.1: record typed params / constructor-bound locals into the current
-        // (innermost) frame BEFORE any receiver in this subtree is evaluated.
-        // Pre-order + source order means `x = B()` is recorded before a later
-        // `x.run()` reads it.
-        self.process_var_typing(&node, source, language, state);
-        // Track B: record lexical shadows of file-local Rust constant names for
-        // THIS binding node BEFORE its subtree's identifiers are visited (the
-        // activation byte, not walk order, decides which of them are affected).
-        self.process_const_shadow(&node, source, language, state, rel);
-
-        // Call / macro-call concern: attribute to the innermost enclosing symbol.
-        self.process_call_relationship(&node, source, language, state, rel);
-        // Track B: ordinary value references to file-local Rust constants emit
-        // resolved `usage` edges. Like calls, these live anywhere in a body, so
-        // this fires on EVERY node and attributes to the innermost enclosing
-        // symbol.
-        self.process_const_usage_relationship(&node, source, language, state, rel);
-        // `reads_env` concern (M4.2): body-level env accessors (`std::env::var`,
-        // `os.environ[...]`, `process.env.X`, `os.Getenv`, …). Like calls, these
-        // live anywhere in a body, so this fires on EVERY node (not gated on
-        // `pushed`) and attributes to the innermost enclosing symbol.
-        self.process_env_access_relationship(&node, source, language, state, rel);
-        // Structural concern: extends / implements / contains. Runs AFTER the
-        // scope push so a class node resolves to its own symbol (reproducing the
-        // old `find_enclosing_symbol(class_range)` self-match).
-        self.process_structural_relationship(node, source, language, state, rel);
-        // `uses_type` concern (M4.1): when this node just created a
-        // function/method symbol, emit an edge to each TYPE named in its
-        // signature (parameter + return types). Gated on `pushed` so we only fire
-        // for the symbol-creating node, and on symbol_type inside the handler.
-        if pushed {
-            self.process_uses_type_relationship(&node, source, language, state, rel);
+        enum Step<'a> {
+            Enter(Node<'a>, usize),
+            ExitScope,
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_relationships(child, source, language, state, rel);
-        }
+        let mut stack = vec![Step::Enter(root, 0)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::ExitScope => {
+                    state.scope.pop();
+                    state.var_types.pop();
+                    state.const_shadows.pop();
+                }
+                Step::Enter(node, depth) => {
+                    let pushed = self.enter_symbol_scope(&node, source, language, state);
+                    if pushed {
+                        state.var_types.push(VarFrame::default());
+                        state.const_shadows.push(Vec::new());
+                        stack.push(Step::ExitScope);
+                    }
+                    self.process_var_typing(&node, source, language, state);
+                    self.process_const_shadow(&node, source, language, state, rel);
+                    self.process_call_relationship(&node, source, language, state, rel);
+                    self.process_const_usage_relationship(&node, source, language, state, rel);
+                    self.process_env_access_relationship(&node, source, language, state, rel);
+                    self.process_structural_relationship(node, source, language, state, rel);
+                    if pushed {
+                        self.process_uses_type_relationship(&node, source, language, state, rel);
+                    }
 
-        if pushed {
-            state.scope.pop();
-            state.var_types.pop();
-            state.const_shadows.pop();
+                    if depth < MAX_AST_WALK_DEPTH {
+                        let mut cursor = node.walk();
+                        let children: Vec<_> = node.children(&mut cursor).collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter(child, depth + 1));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2282,13 +2284,19 @@ impl SymbolExtractor {
         true
     }
 
-    fn has_js_ts_function_descendant(&self, node: &Node, source: &str) -> bool {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if self.is_js_ts_function_value(&child, source)
-                || self.has_js_ts_function_descendant(&child, source)
-            {
-                return true;
+    fn has_js_ts_function_descendant(&self, root: &Node, source: &str) -> bool {
+        let mut stack = vec![(*root, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth >= MAX_AST_WALK_DEPTH {
+                continue;
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.named_children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                if self.is_js_ts_function_value(&child, source) {
+                    return true;
+                }
+                stack.push((child, depth + 1));
             }
         }
         false
@@ -2720,32 +2728,41 @@ fn append_route_symbols(routes: &[DetectedRoute], file_path: &str, symbols: &mut
 /// `identifier`, `field_identifier`, `qualified_identifier`, `type_identifier`,
 /// `destructor_name`, `operator_name` or `operator_cast`. Returns `None` for an
 /// abstract declarator that names nothing. (M5.3)
-fn cpp_innermost_declarator_name<'a>(node: &Node<'a>) -> Option<Node<'a>> {
-    match node.kind() {
-        "identifier"
-        | "field_identifier"
-        | "qualified_identifier"
-        | "type_identifier"
-        | "destructor_name"
-        | "operator_name"
-        | "operator_cast" => Some(*node),
-        "function_declarator"
-        | "pointer_declarator"
-        | "reference_declarator"
-        | "array_declarator"
-        | "init_declarator" => {
-            let child = node.child_by_field_name("declarator")?;
-            cpp_innermost_declarator_name(&child)
+fn cpp_innermost_declarator_name<'a>(root: &Node<'a>) -> Option<Node<'a>> {
+    let mut stack = vec![(*root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match node.kind() {
+            "identifier"
+            | "field_identifier"
+            | "qualified_identifier"
+            | "type_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "operator_cast" => return Some(node),
+            "function_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "array_declarator"
+            | "init_declarator" => {
+                if depth < MAX_AST_WALK_DEPTH {
+                    if let Some(child) = node.child_by_field_name("declarator") {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            "parenthesized_declarator" => {
+                if depth < MAX_AST_WALK_DEPTH {
+                    let mut cursor = node.walk();
+                    let children: Vec<_> = node.named_children(&mut cursor).collect();
+                    for child in children.into_iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            _ => {}
         }
-        "parenthesized_declarator" => {
-            let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .find_map(|child| cpp_innermost_declarator_name(&child));
-            found
-        }
-        _ => None,
     }
+    None
 }
 
 /// Whether a declarator subtree declares a function — it reaches a
@@ -2753,16 +2770,24 @@ fn cpp_innermost_declarator_name<'a>(node: &Node<'a>) -> Option<Node<'a>> {
 /// function POINTER (`(*fp)(int)`, i.e. via a `parenthesized_declarator`) is
 /// deliberately NOT a function here: it is a variable or typedef, not a callable
 /// definition. (M5.3)
-fn cpp_declarator_is_function(node: &Node) -> bool {
-    match node.kind() {
-        "function_declarator" => true,
-        "pointer_declarator" | "reference_declarator" | "array_declarator" | "init_declarator" => {
-            node.child_by_field_name("declarator")
-                .map(|child| cpp_declarator_is_function(&child))
-                .unwrap_or(false)
+fn cpp_declarator_is_function(root: &Node) -> bool {
+    let mut current = *root;
+    for _ in 0..=MAX_AST_WALK_DEPTH {
+        match current.kind() {
+            "function_declarator" => return true,
+            "pointer_declarator"
+            | "reference_declarator"
+            | "array_declarator"
+            | "init_declarator" => {
+                let Some(child) = current.child_by_field_name("declarator") else {
+                    return false;
+                };
+                current = child;
+            }
+            _ => return false,
         }
-        _ => false,
     }
+    false
 }
 
 /// A callable's symbol type. It is a Method when either its innermost name-node
@@ -3129,34 +3154,40 @@ const fn supports_route_detection(language: Language) -> bool {
 /// driven by `collect_extraction_facts`: visit each node and run the
 /// per-framework route extractors that apply to `language`.
 fn walk_routes(
-    node: &Node,
+    root: &Node,
     source: &str,
     language: Language,
     const_map: &HashMap<String, String>,
     out: &mut Vec<DetectedRoute>,
 ) {
-    match language {
-        Language::Python if node.kind() == "decorated_definition" => {
-            python_routes_from_decorated(node, source, const_map, out);
-        }
-        Language::Python => {}
-        Language::TypeScript
-        | Language::Tsx
-        | Language::Astro
-        | Language::JavaScript
-        | Language::Jsx => {
-            if matches!(node.kind(), "class_declaration" | "class") {
-                nest_routes_from_class(node, source, const_map, out);
+    let mut stack = vec![(*root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match language {
+            Language::Python if node.kind() == "decorated_definition" => {
+                python_routes_from_decorated(&node, source, const_map, out);
             }
-            if node.kind() == "call_expression" {
-                express_route_from_call(node, source, const_map, out);
+            Language::Python => {}
+            Language::TypeScript
+            | Language::Tsx
+            | Language::Astro
+            | Language::JavaScript
+            | Language::Jsx => {
+                if matches!(node.kind(), "class_declaration" | "class") {
+                    nest_routes_from_class(&node, source, const_map, out);
+                }
+                if node.kind() == "call_expression" {
+                    express_route_from_call(&node, source, const_map, out);
+                }
+            }
+            _ => {}
+        }
+        if depth < MAX_AST_WALK_DEPTH {
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.named_children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
             }
         }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_routes(&child, source, language, const_map, out);
     }
 }
 
@@ -8110,5 +8141,53 @@ func Cast(v any) bool {
         assert!(symbols
             .iter()
             .any(|s| s.name == "Cast" && s.symbol_type == SymbolType::Function));
+    }
+
+    #[test]
+    fn deeply_nested_expression_extracts_on_small_thread_stack_without_overflow() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                // 600 nested blocks in JS parse cleanly without tree-sitter errors
+                // and would previously overflow small stacks under recursive DFS.
+                let mut code = String::from("function deep() {\n");
+                for _ in 0..600 {
+                    code.push_str("{ ");
+                }
+                code.push_str("const leaf = 1;");
+                for _ in 0..600 {
+                    code.push_str(" }");
+                }
+                code.push_str("\n}\n");
+
+                let mut parser = TreeSitterParser::new_for_language(Language::JavaScript).unwrap();
+                let tree = parser.parse(&code, Language::JavaScript).unwrap();
+                let facts = collect_extraction_facts(&tree, &code, Language::JavaScript);
+                let symbols = extract_symbols_with_facts(
+                    &tree,
+                    &code,
+                    Language::JavaScript,
+                    "deep.js",
+                    &facts,
+                );
+                let _rels = extract_symbol_relationships_with_facts(
+                    &tree,
+                    &code,
+                    Language::JavaScript,
+                    "deep.js",
+                    &symbols,
+                    &facts,
+                );
+                assert!(
+                    symbols.iter().any(|s| s.name == "deep"),
+                    "expected `deep` symbol, root_has_error={}, symbols={:?}",
+                    tree.root_node().has_error(),
+                    symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+                );
+            })
+            .expect("spawn 2MiB stack thread");
+        handle
+            .join()
+            .expect("deeply nested AST walk must not overflow 2MiB stack");
     }
 }

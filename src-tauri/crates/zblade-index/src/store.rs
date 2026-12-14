@@ -3,7 +3,7 @@
 //! Persistent storage for extracted code symbols with efficient
 //! indexing and retrieval.
 
-use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -148,6 +148,28 @@ fn relationship_kind_allowlist_values_sql() -> String {
 /// `MIN(s.id)` is the single candidate the guard admits. `confidence = 0.5`:
 /// a name+kind heuristic (no scope analysis) — the uniqueness guard is what
 /// makes it safe, not the score.
+/// Shared exclusion predicate for global-unique relationship back-filling so
+/// `wanted_relationship_names` and `backfill_global_unique_sql` stay in lockstep.
+const GLOBAL_UNIQUE_EXCLUDED_EDGES_SQL: &str = r#"
+  AND NOT (
+        relationship_type = 'call'
+        AND lower(source_file_path) GLOB '*.rs'
+        AND COALESCE(metadata_json, '') LIKE '%"qualifier":%'
+      )
+  AND NOT (
+        relationship_type = 'call'
+        AND (
+            lower(source_file_path) GLOB '*.ts'
+            OR lower(source_file_path) GLOB '*.tsx'
+            OR lower(source_file_path) GLOB '*.astro'
+            OR lower(source_file_path) GLOB '*.js'
+            OR lower(source_file_path) GLOB '*.jsx'
+            OR lower(source_file_path) GLOB '*.mjs'
+            OR lower(source_file_path) GLOB '*.cjs'
+        )
+      )
+"#;
+
 fn build_unique_relationship_targets_sql() -> String {
     format!(
         r#"
@@ -167,23 +189,7 @@ FROM symbol_relationships
 WHERE target_symbol_id IS NULL
   AND relationship_type != 'import'
   AND target_name != ''
-  AND NOT (
-        relationship_type = 'call'
-        AND lower(source_file_path) GLOB '*.rs'
-        AND metadata_json LIKE '%"qualifier":%'
-      )
-  AND NOT (
-        relationship_type = 'call'
-        AND (
-            lower(source_file_path) GLOB '*.ts'
-            OR lower(source_file_path) GLOB '*.tsx'
-            OR lower(source_file_path) GLOB '*.astro'
-            OR lower(source_file_path) GLOB '*.js'
-            OR lower(source_file_path) GLOB '*.jsx'
-            OR lower(source_file_path) GLOB '*.mjs'
-            OR lower(source_file_path) GLOB '*.cjs'
-        )
-      );
+{excluded_edges};
 CREATE UNIQUE INDEX wanted_relationship_names_idx
     ON wanted_relationship_names(name, relationship_type);
 
@@ -203,11 +209,14 @@ HAVING COUNT(*) = 1;
 CREATE UNIQUE INDEX unique_relationship_targets_idx
     ON unique_relationship_targets(name, relationship_type);
 "#,
-        allowlist_rows = relationship_kind_allowlist_values_sql()
+        allowlist_rows = relationship_kind_allowlist_values_sql(),
+        excluded_edges = GLOBAL_UNIQUE_EXCLUDED_EDGES_SQL,
     )
 }
 
-const BACKFILL_GLOBAL_UNIQUE_SQL: &str = r#"
+fn backfill_global_unique_sql() -> String {
+    format!(
+        r#"
 UPDATE symbol_relationships
 SET target_symbol_id = (
         SELECT candidate.id
@@ -220,18 +229,17 @@ SET target_symbol_id = (
 WHERE target_symbol_id IS NULL
   AND relationship_type != 'import'
   AND target_name != ''
-  AND NOT (
-        relationship_type = 'call'
-        AND lower(source_file_path) GLOB '*.rs'
-        AND metadata_json LIKE '%"qualifier":%'
-      )
+{excluded_edges}
   AND EXISTS (
         SELECT 1
         FROM unique_relationship_targets AS candidate
         WHERE candidate.name = symbol_relationships.target_name
           AND candidate.relationship_type = symbol_relationships.relationship_type
       )
-"#;
+"#,
+        excluded_edges = GLOBAL_UNIQUE_EXCLUDED_EDGES_SQL,
+    )
+}
 
 const DROP_UNIQUE_RELATIONSHIP_TARGETS_SQL: &str = r#"
 DROP TABLE relationship_kind_allowlist;
@@ -1290,6 +1298,12 @@ struct GoNamedSymbol {
 /// SQLite-backed symbol store
 pub struct SymbolStore {
     conn: Mutex<Connection>,
+    /// Separate read-only connection under WAL mode so UI/symbol reads never
+    /// serialize behind long write transactions or mining passes.
+    read_conn: Option<Mutex<Connection>>,
+    /// Interrupt handles for both writer and reader connections so cancelling
+    /// the index lifetime immediately interrupts in-flight SQL statements.
+    interrupt_handles: Vec<rusqlite::InterruptHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1690,21 +1704,55 @@ impl SymbolStore {
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(INDEX_BUSY_TIMEOUT)?;
         configure_index_pragmas(&conn)?;
-        let store = Self {
+        let writer_interrupt = conn.get_interrupt_handle();
+        let mut store = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
+            interrupt_handles: vec![writer_interrupt],
         };
         store.create_schema()?;
+
+        // Open a dedicated read-only connection under WAL mode so interactive
+        // UI/editor queries do not block behind bulk write transactions.
+        if let Ok(reader) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = reader.busy_timeout(INDEX_BUSY_TIMEOUT);
+            let _ = reader.execute_batch("PRAGMA query_only = ON;\nPRAGMA temp_store = MEMORY;");
+            store.interrupt_handles.push(reader.get_interrupt_handle());
+            store.read_conn = Some(Mutex::new(reader));
+        }
+
         Ok(store)
     }
 
     /// Create an in-memory symbol store (for testing)
     pub fn in_memory() -> Result<Self, SymbolStoreError> {
         let conn = Connection::open_in_memory()?;
+        let writer_interrupt = conn.get_interrupt_handle();
         let store = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
+            interrupt_handles: vec![writer_interrupt],
         };
         store.create_schema()?;
         Ok(store)
+    }
+
+    /// Interrupt any currently executing SQLite statement on this store's connections.
+    pub fn interrupt(&self) {
+        for handle in &self.interrupt_handles {
+            handle.interrupt();
+        }
+    }
+
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.read_conn
+            .as_ref()
+            .unwrap_or(&self.conn)
+            .lock()
+            .unwrap()
     }
 
     /// M5.13 — collapse the write-ahead log back into the main database file and
@@ -2197,7 +2245,7 @@ impl SymbolStore {
         file_path: &str,
         limit: usize,
     ) -> Result<Vec<SemanticAnchor>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, file_path, kind, value, line, character, preview, confidence,
@@ -2276,10 +2324,27 @@ impl SymbolStore {
             .unwrap_or_default()
             .as_secs() as i64;
 
+        let new_symbol_ids: HashSet<&str> = symbols.iter().map(|s| s.id.as_str()).collect();
+        let removed_symbol_ids: Vec<String> = {
+            let mut stmt = tx.prepare_cached("SELECT id FROM symbols WHERE file_path = ?1")?;
+            let rows = stmt.query_map(params![file_path], |row| row.get::<_, String>(0))?;
+            rows.filter_map(Result::ok)
+                .filter(|id| !new_symbol_ids.contains(id.as_str()))
+                .collect()
+        };
+
         tx.execute(
             "DELETE FROM symbol_relationships WHERE source_file_path = ?1",
             params![file_path],
         )?;
+        if !removed_symbol_ids.is_empty() {
+            let mut clear_incoming_rel_targets = tx.prepare_cached(
+                "UPDATE symbol_relationships SET target_symbol_id = NULL, resolution_strategy = NULL, confidence = NULL WHERE target_symbol_id = ?1",
+            )?;
+            for removed_id in &removed_symbol_ids {
+                clear_incoming_rel_targets.execute(params![removed_id])?;
+            }
+        }
         tx.execute(
             "UPDATE semantic_anchors SET target_symbol_id = NULL WHERE target_file_path = ?1",
             params![file_path],
@@ -2407,6 +2472,11 @@ impl SymbolStore {
             .as_secs() as i64;
 
         {
+            let mut select_old_symbol_ids =
+                tx.prepare_cached("SELECT id FROM symbols WHERE file_path = ?1")?;
+            let mut clear_incoming_rel_targets = tx.prepare_cached(
+                "UPDATE symbol_relationships SET target_symbol_id = NULL, resolution_strategy = NULL, confidence = NULL WHERE target_symbol_id = ?1",
+            )?;
             let mut delete_relationships =
                 tx.prepare_cached("DELETE FROM symbol_relationships WHERE source_file_path = ?1")?;
             let mut delete_anchors =
@@ -2418,7 +2488,16 @@ impl SymbolStore {
             )?;
 
             for file in files {
+                let new_ids: HashSet<&str> = file.symbols.iter().map(|s| s.id.as_str()).collect();
+                let removed_ids: Vec<String> = select_old_symbol_ids
+                    .query_map(params![&file.file_path], |row| row.get::<_, String>(0))?
+                    .filter_map(Result::ok)
+                    .filter(|id| !new_ids.contains(id.as_str()))
+                    .collect();
                 delete_relationships.execute(params![&file.file_path])?;
+                for removed_id in &removed_ids {
+                    clear_incoming_rel_targets.execute(params![removed_id])?;
+                }
                 clear_incoming_anchor_targets.execute(params![&file.file_path])?;
                 delete_anchors.execute(params![&file.file_path])?;
                 delete_symbols.execute(params![&file.file_path])?;
@@ -2627,7 +2706,7 @@ impl SymbolStore {
         let tx = conn.transaction()?;
         let import_resolved = resolve_import_provenance(&tx)?;
         tx.execute_batch(&build_unique_relationship_targets_sql())?;
-        let resolved = tx.execute(BACKFILL_GLOBAL_UNIQUE_SQL, [])?;
+        let resolved = tx.execute(&backfill_global_unique_sql(), [])?;
         tx.execute_batch(DROP_UNIQUE_RELATIONSHIP_TARGETS_SQL)?;
         tx.commit()?;
         Ok(import_resolved.saturating_add(resolved))
@@ -3682,7 +3761,7 @@ impl SymbolStore {
         limit: usize,
     ) -> Result<Vec<SymbolReference>, SymbolStoreError> {
         let rows = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.reader();
             let mut stmt = conn.prepare(
                 r#"
                 SELECT s.id, s.name, s.qualified_name, s.symbol_type, s.file_path, s.start_line, s.start_char,
@@ -3732,7 +3811,7 @@ impl SymbolStore {
         limit: usize,
     ) -> Result<Vec<SymbolReference>, SymbolStoreError> {
         let rows = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.reader();
             let mut stmt = conn.prepare(
                 r#"
                 SELECT s.id, s.name, s.qualified_name, s.symbol_type, s.file_path, s.start_line, s.start_char,
@@ -3790,7 +3869,7 @@ impl SymbolStore {
         };
 
         let rows = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.reader();
             let mut stmt = conn.prepare(
                 r#"
                 SELECT relationship_type, target_name, target_symbol_id, line,
@@ -3836,7 +3915,7 @@ impl SymbolStore {
 
     /// Get a symbol by ID
     pub fn get_symbol(&self, id: &str) -> Result<Option<Symbol>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
@@ -3855,7 +3934,7 @@ impl SymbolStore {
 
     /// Get all symbols in a file
     pub fn get_symbols_in_file(&self, file_path: &str) -> Result<Vec<Symbol>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
@@ -3883,7 +3962,7 @@ impl SymbolStore {
             return Ok(Vec::new());
         }
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
 
         // Use FTS5 for searching
         let mut stmt = conn.prepare(
@@ -3905,18 +3984,20 @@ impl SymbolStore {
         Ok(symbols)
     }
 
-    /// Search symbols with LIKE pattern (fallback for simple queries)
+    /// Search symbols with LIKE pattern (fallback for exact/prefix/identifier queries).
+    /// Escapes LIKE wildcards (`\`, `%`, `_`) and avoids unindexed full-table scans
+    /// over `signature`/`docstring` (already indexed by `symbols_fts`).
     pub fn search_by_name_like(
         &self,
         pattern: &str,
         limit: usize,
     ) -> Result<Vec<Symbol>, SymbolStoreError> {
         let trimmed = pattern.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut symbols = Vec::new();
         let mut seen = HashSet::new();
 
@@ -3942,24 +4023,25 @@ impl SymbolStore {
             return Ok(symbols);
         }
 
-        let prefix_pattern = format!("{}%", trimmed);
+        let escaped_trimmed = escape_like_literal(trimmed);
+        let prefix_pattern = format!("{}%", escaped_trimmed);
         append_symbol_query_results(
             &conn,
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
                    end_line, end_char, byte_offset, byte_length, parent_id, docstring, signature, content_hash
             FROM symbols
-            WHERE name LIKE ?1 OR qualified_name LIKE ?1
+            WHERE name LIKE ?1 ESCAPE '\' OR qualified_name LIKE ?1 ESCAPE '\'
             ORDER BY CASE
-                WHEN name LIKE ?2 THEN 0
-                WHEN qualified_name LIKE ?2 THEN 1
+                WHEN name LIKE ?2 ESCAPE '\' THEN 0
+                WHEN qualified_name LIKE ?2 ESCAPE '\' THEN 1
                 ELSE 2
             END, length(name), name
             LIMIT ?3
             "#,
             vec![
                 Value::Text(prefix_pattern.clone()),
-                Value::Text(prefix_pattern),
+                Value::Text(prefix_pattern.clone()),
                 Value::Integer(limit as i64),
             ],
             &mut symbols,
@@ -3971,9 +4053,9 @@ impl SymbolStore {
         }
 
         let mut search_patterns = Vec::new();
-        search_patterns.push(format!("%{}%", trimmed));
+        search_patterns.push(format!("%{}%", escaped_trimmed));
         for term in symbol_search_terms(trimmed) {
-            let candidate = format!("%{}%", term);
+            let candidate = format!("%{}%", escape_like_literal(&term));
             if !search_patterns
                 .iter()
                 .any(|existing| existing == &candidate)
@@ -3982,42 +4064,39 @@ impl SymbolStore {
             }
         }
 
-        let where_clause = std::iter::repeat_n("(name LIKE ? OR qualified_name LIKE ? OR signature LIKE ? OR docstring LIKE ?)", search_patterns.len())
+        let where_clause = std::iter::repeat_n(
+            "(name LIKE ? ESCAPE '\\' OR qualified_name LIKE ? ESCAPE '\\')",
+            search_patterns.len(),
+        )
         .collect::<Vec<_>>()
         .join(" OR ");
         let sql = format!(
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
                    end_line, end_char, byte_offset, byte_length, parent_id, docstring, signature, content_hash
-            FROM symbols 
+            FROM symbols
             WHERE {}
             ORDER BY CASE
                 WHEN lower(qualified_name) = lower(?) THEN 0
                 WHEN lower(name) = lower(?) THEN 1
-                WHEN lower(qualified_name) LIKE lower(?) THEN 2
-                WHEN lower(name) LIKE lower(?) THEN 3
-                WHEN lower(signature) LIKE lower(?) THEN 4
-                WHEN lower(docstring) LIKE lower(?) THEN 5
-                ELSE 6
+                WHEN lower(qualified_name) LIKE lower(?) ESCAPE '\' THEN 2
+                WHEN lower(name) LIKE lower(?) ESCAPE '\' THEN 3
+                ELSE 4
             END, length(name), name
             LIMIT ?
             "#,
             where_clause
         );
 
-        let mut values = Vec::with_capacity(search_patterns.len() * 4 + 7);
+        let mut values = Vec::with_capacity(search_patterns.len() * 2 + 5);
         for search_pattern in search_patterns {
-            values.push(Value::Text(search_pattern.clone()));
-            values.push(Value::Text(search_pattern.clone()));
             values.push(Value::Text(search_pattern.clone()));
             values.push(Value::Text(search_pattern));
         }
         values.push(Value::Text(trimmed.to_string()));
         values.push(Value::Text(trimmed.to_string()));
-        values.push(Value::Text(format!("{}%", trimmed)));
-        values.push(Value::Text(format!("{}%", trimmed)));
-        values.push(Value::Text(format!("%{}%", trimmed)));
-        values.push(Value::Text(format!("%{}%", trimmed)));
+        values.push(Value::Text(prefix_pattern.clone()));
+        values.push(Value::Text(prefix_pattern));
         values.push(Value::Integer(limit as i64));
 
         append_symbol_query_results(&conn, &sql, values, &mut symbols, &mut seen, limit)?;
@@ -4031,7 +4110,7 @@ impl SymbolStore {
         line: u32,
         character: u32,
     ) -> Result<Option<Symbol>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
@@ -4060,7 +4139,7 @@ impl SymbolStore {
         symbol_type: SymbolType,
         limit: usize,
     ) -> Result<Vec<Symbol>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, qualified_name, symbol_type, file_path, start_line, start_char,
@@ -4081,26 +4160,59 @@ impl SymbolStore {
         Ok(symbols)
     }
 
-    /// Delete all symbols for a file
+    /// Delete all symbols for a file atomically, clearing incoming edges that
+    /// pointed to removed symbols so no dangling `target_symbol_id` remains.
     pub fn delete_file_symbols(&self, file_path: &str) -> Result<usize, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM symbol_relationships WHERE source_file_path = ?1",
             params![file_path],
         )?;
-        conn.execute(
+        tx.execute(
+            r#"
+            UPDATE symbol_relationships
+            SET target_symbol_id = NULL,
+                resolution_strategy = NULL,
+                confidence = NULL
+            WHERE target_symbol_id IN (SELECT id FROM symbols WHERE file_path = ?1)
+            "#,
+            params![file_path],
+        )?;
+        tx.execute(
             "UPDATE semantic_anchors SET target_symbol_id = NULL WHERE target_file_path = ?1",
             params![file_path],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM semantic_anchors WHERE file_path = ?1",
             params![file_path],
         )?;
-        let count = conn.execute(
+        let count = tx.execute(
             "DELETE FROM symbols WHERE file_path = ?1",
             params![file_path],
         )?;
+        tx.commit()?;
         Ok(count)
+    }
+
+    /// Clear any dangling `target_symbol_id` edges whose target symbol no longer
+    /// exists, repairing graph integrity without wiping the whole index.
+    pub fn repair_dangling_relationship_targets(&self) -> Result<usize, SymbolStoreError> {
+        let conn = self.conn.lock().unwrap();
+        let repaired = conn.execute(
+            r#"
+            UPDATE symbol_relationships
+            SET target_symbol_id = NULL,
+                resolution_strategy = NULL,
+                confidence = NULL
+            WHERE target_symbol_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM symbols s WHERE s.id = symbol_relationships.target_symbol_id
+              )
+            "#,
+            [],
+        )?;
+        Ok(repaired)
     }
 
     /// Delete indexing metadata for a file
@@ -4142,7 +4254,7 @@ impl SymbolStore {
 
     /// Get total symbol count
     pub fn count(&self) -> Result<usize, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM symbols", [], |row| row.get(0))?;
         Ok(count as usize)
     }
@@ -4151,7 +4263,7 @@ impl SymbolStore {
         &self,
         limit: usize,
     ) -> Result<Vec<IndexedFileRecord>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT file_path, file_hash, indexed_at, symbol_count, file_size, line_count, modified_at, extractor_version
@@ -4174,12 +4286,9 @@ impl SymbolStore {
         &self,
         prefix: &str,
     ) -> Result<Vec<String>, SymbolStoreError> {
-        let escaped = prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        let escaped = escape_like_literal(prefix);
         let pattern = format!("{escaped}%");
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT file_path
@@ -4197,7 +4306,7 @@ impl SymbolStore {
         &self,
         file_path: &str,
     ) -> Result<Option<IndexedFileRecord>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let record = conn
             .query_row(
                 r#"
@@ -4221,7 +4330,7 @@ impl SymbolStore {
         if unique_paths.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut records = HashMap::with_capacity(unique_paths.len());
         let unique_paths = unique_paths.into_iter().collect::<Vec<_>>();
         for chunk in unique_paths.chunks(900) {
@@ -4247,7 +4356,7 @@ impl SymbolStore {
     }
 
     pub fn list_all_indexed_files(&self) -> Result<Vec<IndexedFileRecord>, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT file_path, file_hash, indexed_at, symbol_count, file_size, line_count, modified_at, extractor_version
@@ -4265,7 +4374,7 @@ impl SymbolStore {
 
     /// Get count of indexed files
     pub fn file_count(&self) -> Result<usize, SymbolStoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let count: i64 =
             conn.query_row("SELECT COUNT(DISTINCT file_path) FROM symbols", [], |row| {
                 row.get(0)
@@ -4908,7 +5017,7 @@ impl SymbolStore {
             return Ok(Vec::new());
         }
         let unique_ids = symbol_ids.iter().cloned().collect::<BTreeSet<_>>();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut anchors = Vec::new();
         let unique_ids = unique_ids.into_iter().collect::<Vec<_>>();
         for chunk in unique_ids.chunks(900) {
@@ -5452,11 +5561,26 @@ fn migration_v6_relationship_byte_offset_pk(conn: &Connection) -> Result<(), Sym
     Ok(())
 }
 
+fn escape_like_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 fn symbol_search_terms(query: &str) -> Vec<String> {
     query
         .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .map(str::trim)
         .filter(|term| term.len() >= 2)
+        .take(6)
         .map(ToString::to_string)
         .collect()
 }
@@ -9254,5 +9378,154 @@ WHERE anchor.target_file_path IS NULL
             "Merge",
             "(m map[string]Config) error"
         )));
+    }
+
+    #[test]
+    fn delete_and_replace_file_clear_dangling_incoming_relationship_targets() {
+        let store = SymbolStore::in_memory().unwrap();
+        let make_sym = |id: &str, name: &str, file: &str| Symbol {
+            id: id.to_string(),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            symbol_type: SymbolType::Function,
+            file_path: file.to_string(),
+            range: zblade_ast::tree_sitter::Range {
+                start: zblade_ast::tree_sitter::Position::new(0, 0),
+                end: zblade_ast::tree_sitter::Position::new(0, 10),
+            },
+            byte_offset: 0,
+            byte_length: 10,
+            parent_id: None,
+            docstring: None,
+            signature: None,
+            content_hash: "h".to_string(),
+        };
+        let caller = make_sym("a.ts::caller#function", "caller", "a.ts");
+        let callee = make_sym("b.ts::foo#function", "foo", "b.ts");
+        let rel = SymbolRelationship {
+            source_symbol_id: caller.id.clone(),
+            source_file_path: "a.ts".to_string(),
+            target_name: "foo".to_string(),
+            target_symbol_id: Some(callee.id.clone()),
+            relationship_type: SymbolRelationshipType::Call,
+            line: 0,
+            ..Default::default()
+        };
+
+        store
+            .replace_file_index("b.ts", "hb", None, Some(1), None, Some(1), &[callee], &[], &[])
+            .unwrap();
+        store
+            .replace_file_index("a.ts", "ha", None, Some(1), None, Some(1), &[caller], &[], &[rel])
+            .unwrap();
+
+        // Renaming foo -> bar in b.ts clears the incoming edge from a.ts without leaving a dangling ID.
+        let renamed = make_sym("b.ts::bar#function", "bar", "b.ts");
+        store
+            .replace_file_index("b.ts", "hb2", None, Some(1), None, Some(1), &[renamed], &[], &[])
+            .unwrap();
+        let stats = store.relationship_integrity_stats().unwrap();
+        assert_eq!(stats.missing_target_symbols, 0);
+
+        // Deleting b.ts completely also leaves zero dangling targets.
+        store.delete_file_symbols("b.ts").unwrap();
+        let stats_after_del = store.relationship_integrity_stats().unwrap();
+        assert_eq!(stats_after_del.missing_target_symbols, 0);
+    }
+
+    #[test]
+    fn backfill_global_unique_excludes_js_ts_calls_even_in_polyglot_repo() {
+        let store = SymbolStore::in_memory().unwrap();
+        let make_sym = |id: &str, name: &str, file: &str| Symbol {
+            id: id.to_string(),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            symbol_type: SymbolType::Function,
+            file_path: file.to_string(),
+            range: zblade_ast::tree_sitter::Range {
+                start: zblade_ast::tree_sitter::Position::new(0, 0),
+                end: zblade_ast::tree_sitter::Position::new(0, 10),
+            },
+            byte_offset: 0,
+            byte_length: 10,
+            parent_id: None,
+            docstring: None,
+            signature: None,
+            content_hash: "h".to_string(),
+        };
+        let rust_def = make_sym("src/server.rs::register#function", "register", "src/server.rs");
+        let rust_caller = make_sym("src/other.rs::boot#function", "boot", "src/other.rs");
+        let ts_caller = make_sym("src/browser.ts::init#function", "init", "src/browser.ts");
+        let rust_call = SymbolRelationship {
+            source_symbol_id: rust_caller.id.clone(),
+            source_file_path: "src/other.rs".to_string(),
+            target_name: "register".to_string(),
+            target_symbol_id: None,
+            relationship_type: SymbolRelationshipType::Call,
+            line: 1,
+            ..Default::default()
+        };
+        let ts_call = SymbolRelationship {
+            source_symbol_id: ts_caller.id.clone(),
+            source_file_path: "src/browser.ts".to_string(),
+            target_name: "register".to_string(),
+            target_symbol_id: None,
+            relationship_type: SymbolRelationshipType::Call,
+            line: 1,
+            ..Default::default()
+        };
+
+        store
+            .replace_file_index("src/server.rs", "h1", None, Some(1), None, Some(1), &[rust_def.clone()], &[], &[])
+            .unwrap();
+        store
+            .replace_file_index("src/other.rs", "h2", None, Some(1), None, Some(1), &[rust_caller], &[], &[rust_call])
+            .unwrap();
+        store
+            .replace_file_index("src/browser.ts", "h3", None, Some(1), None, Some(1), &[ts_caller.clone()], &[], &[ts_call])
+            .unwrap();
+
+        let resolved = store.backfill_unresolved_relationship_targets().unwrap();
+        assert_eq!(resolved, 1, "only the Rust call should be backfilled, not the TS call");
+
+        let ts_outgoing = store
+            .get_relationship_edges_from_source(&ts_caller.id, SymbolRelationshipType::Call, 10)
+            .unwrap();
+        assert_eq!(ts_outgoing.len(), 1);
+        assert_eq!(
+            ts_outgoing[0].target_symbol_id, None,
+            "JS/TS call edge must NOT be linked to a Rust symbol via global_unique"
+        );
+    }
+
+    #[test]
+    fn search_by_name_like_escapes_underscore_and_percent_wildcards() {
+        let store = SymbolStore::in_memory().unwrap();
+        let make_sym = |id: &str, name: &str| Symbol {
+            id: id.to_string(),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            symbol_type: SymbolType::Function,
+            file_path: "src/lib.rs".to_string(),
+            range: zblade_ast::tree_sitter::Range {
+                start: zblade_ast::tree_sitter::Position::new(0, 0),
+                end: zblade_ast::tree_sitter::Position::new(0, 10),
+            },
+            byte_offset: 0,
+            byte_length: 10,
+            parent_id: None,
+            docstring: None,
+            signature: None,
+            content_hash: "h".to_string(),
+        };
+        let sym_x = make_sym("src/lib.rs::fooXbar#function", "fooXbar");
+        let sym_u = make_sym("src/lib.rs::foo_bar_baz#function", "foo_bar_baz");
+        store
+            .replace_file_index("src/lib.rs", "h1", None, Some(2), None, Some(1), &[sym_x, sym_u], &[], &[])
+            .unwrap();
+
+        let hits = store.search_by_name_like("foo_bar", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "foo_bar_baz");
     }
 }
