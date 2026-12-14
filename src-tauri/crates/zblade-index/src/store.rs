@@ -9476,13 +9476,13 @@ WHERE anchor.target_file_path IS NULL
         };
 
         store
-            .replace_file_index("src/server.rs", "h1", None, Some(1), None, Some(1), &[rust_def.clone()], &[], &[])
+            .replace_file_index("src/server.rs", "h1", None, Some(1), None, Some(1), std::slice::from_ref(&rust_def), &[], &[])
             .unwrap();
         store
             .replace_file_index("src/other.rs", "h2", None, Some(1), None, Some(1), &[rust_caller], &[], &[rust_call])
             .unwrap();
         store
-            .replace_file_index("src/browser.ts", "h3", None, Some(1), None, Some(1), &[ts_caller.clone()], &[], &[ts_call])
+            .replace_file_index("src/browser.ts", "h3", None, Some(1), None, Some(1), std::slice::from_ref(&ts_caller), &[], &[ts_call])
             .unwrap();
 
         let resolved = store.backfill_unresolved_relationship_targets().unwrap();

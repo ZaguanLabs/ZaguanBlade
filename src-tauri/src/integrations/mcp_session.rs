@@ -252,7 +252,7 @@ impl McpSession {
                         // error with `sent = false` so the healthy MCP connection is kept alive
                         // and other tools are not locked out.
                         let code = err.code.0;
-                        if matches!(code, -32602 | -32601 | -32600) {
+                        if matches!(code, -32602..=-32600) {
                             sent.store(false, Ordering::Release);
                             Err(RuntimeError::InvalidArguments)
                         } else {

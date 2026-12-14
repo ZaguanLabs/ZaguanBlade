@@ -10500,7 +10500,7 @@ fn find_files_glob(workspace_root: &Path, args: &HashMap<String, serde_json::Val
     if trimmed_pattern.is_empty() {
         return ToolResult::err("glob pattern cannot be empty");
     }
-    let has_drive_prefix = trimmed_pattern.as_bytes().len() >= 2
+    let has_drive_prefix = trimmed_pattern.len() >= 2
         && trimmed_pattern.as_bytes()[0].is_ascii_alphabetic()
         && trimmed_pattern.as_bytes()[1] == b':';
     if Path::new(trimmed_pattern).is_absolute()

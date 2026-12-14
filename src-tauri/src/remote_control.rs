@@ -11,12 +11,11 @@ use tokio::sync::RwLock;
 
 const PAIRING_TOKEN_TTL_SECS: i64 = 10 * 60;
 
-/// Generate a 128-bit URL-safe pairing token suitable for Telegram `/start <token>`.
+/// Generate a 122-bit URL-safe pairing token suitable for Telegram `/start <token>`.
 fn generate_pairing_token() -> String {
-    // Two v4 UUIDs give 244 bits of OS-CSPRNG entropy; hex is strictly
+    // A v4 UUID provides 122 bits of OS-CSPRNG entropy; hex is strictly
     // [a-f0-9] and fits cleanly under Telegram's 64-char deep-link payload limit.
-    let raw = uuid::Uuid::new_v4().simple().to_string();
-    raw
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

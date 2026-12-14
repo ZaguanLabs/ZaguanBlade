@@ -2743,20 +2743,18 @@ fn cpp_innermost_declarator_name<'a>(root: &Node<'a>) -> Option<Node<'a>> {
             | "pointer_declarator"
             | "reference_declarator"
             | "array_declarator"
-            | "init_declarator" => {
-                if depth < MAX_AST_WALK_DEPTH {
-                    if let Some(child) = node.child_by_field_name("declarator") {
-                        stack.push((child, depth + 1));
-                    }
+            | "init_declarator"
+                if depth < MAX_AST_WALK_DEPTH =>
+            {
+                if let Some(child) = node.child_by_field_name("declarator") {
+                    stack.push((child, depth + 1));
                 }
             }
-            "parenthesized_declarator" => {
-                if depth < MAX_AST_WALK_DEPTH {
-                    let mut cursor = node.walk();
-                    let children: Vec<_> = node.named_children(&mut cursor).collect();
-                    for child in children.into_iter().rev() {
-                        stack.push((child, depth + 1));
-                    }
+            "parenthesized_declarator" if depth < MAX_AST_WALK_DEPTH => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node.named_children(&mut cursor).collect();
+                for child in children.into_iter().rev() {
+                    stack.push((child, depth + 1));
                 }
             }
             _ => {}

@@ -400,6 +400,7 @@ fn manifest(
 
 /// New chunks are written under a fresh generation before the manifest
 /// switches to them, so a failed write never leaves a mixed credential.
+#[cfg(test)]
 fn write(
     secrets: &dyn SecretStore,
     integration: Uuid,

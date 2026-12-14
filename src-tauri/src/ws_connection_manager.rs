@@ -326,11 +326,11 @@ impl WsConnectionManager {
                         .retain(|subscriber| subscriber.send(event.clone()).is_ok());
                     continue;
                 }
-                BladeWsEvent::Session { session_id, .. } => {
-                    if self.is_active_connection(connection_id) {
-                        let mut current_session = self.session_id.write().await;
-                        *current_session = Some(session_id.clone());
-                    }
+                BladeWsEvent::Session { session_id, .. }
+                    if self.is_active_connection(connection_id) =>
+                {
+                    let mut current_session = self.session_id.write().await;
+                    *current_session = Some(session_id.clone());
                 }
                 BladeWsEvent::Disconnected => {
                     if self.clear_connection_if_active(connection_id).await {
