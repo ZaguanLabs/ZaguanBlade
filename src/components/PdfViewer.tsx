@@ -4,7 +4,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { DocumentInitParameters } from 'pdfjs-dist/types/src/display/api';
 import pdfjsWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Maximize2, FileText } from 'lucide-react';
-import { readFile } from '@tauri-apps/plugin-fs';
+import { invoke } from '@tauri-apps/api/core';
 import { formatUnknownBackendError } from '../utils/backendErrors';
 import { useDisplaySettings } from '../contexts/DisplaySettingsContext';
 
@@ -49,8 +49,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ filePath }) => {
             try {
                 console.debug('[PDF] Loading file:', filePath);
                 
-                // Read the PDF file as binary data using tauri-plugin-fs
-                const fileData = await readFile(filePath);
+                // Read the PDF file via workspace-contained backend command
+                const buffer = await invoke<ArrayBuffer>('read_workspace_binary_file', { path: filePath });
+                const fileData = new Uint8Array(buffer);
                 console.debug('[PDF] File read successfully, size:', fileData.length, 'bytes');
                 
                 // Load the PDF from the binary data (fileData is already Uint8Array)

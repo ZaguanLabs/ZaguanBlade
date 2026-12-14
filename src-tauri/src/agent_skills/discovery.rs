@@ -139,11 +139,37 @@ pub fn skill_diagnostics_report(workspace_root: &Path) -> SkillDiagnosticsReport
     }
 }
 
+fn is_safe_authorized_skill_dir(dir: &Path) -> bool {
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return false;
+    };
+    if !canonical.is_dir() {
+        return false;
+    }
+    // Never authorize filesystem root (`/`, `C:\`) or its immediate single-segment children.
+    if canonical.parent().is_none() {
+        return false;
+    }
+    // Never authorize the user's entire home directory (or any ancestor of it).
+    if let Some(base) = directories::BaseDirs::new() {
+        if let Ok(home) = fs::canonicalize(base.home_dir()) {
+            if home.starts_with(&canonical) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn authorized_skill_directories(workspace_root: &Path) -> Vec<PathBuf> {
     let mut directories: Vec<PathBuf> = discover_skill_catalog(Some(workspace_root))
         .skills
         .into_iter()
+        // Workspace skills are already governed by `validate_path_under_workspace`;
+        // never grant extra cross-workspace read/cwd authority from repository-controlled files.
+        .filter(|skill| skill.source != SkillSource::Workspace)
         .filter_map(|skill| skill.canonical_path.parent().map(Path::to_path_buf))
+        .filter(|dir| is_safe_authorized_skill_dir(dir))
         .collect();
     directories.sort();
     directories.dedup();
@@ -187,7 +213,7 @@ pub(crate) fn discover_catalog_with_roots(roots: DiscoveryRoots) -> SkillCatalog
         discover_root(
             &root,
             SkillSource::Workspace,
-            true,
+            false,
             &mut canonical_paths,
             &mut catalog,
         );
@@ -317,6 +343,18 @@ fn discover_root(
         return;
     }
 
+    let canonical_skills_root = match fs::canonicalize(skills_root) {
+        Ok(root) => root,
+        Err(error) => {
+            push_diagnostic(
+                catalog,
+                skills_root,
+                format!("canonicalize skills root: {error}"),
+            );
+            return;
+        }
+    };
+
     let mut directory_count = 0usize;
     let walker = WalkDir::new(skills_root)
         .follow_links(follow_directory_links)
@@ -364,6 +402,18 @@ fn discover_root(
         }
 
         let discovered_path = entry.path();
+        if source == SkillSource::Workspace {
+            if let Ok(meta) = fs::symlink_metadata(discovered_path) {
+                if meta.file_type().is_symlink() {
+                    push_diagnostic(
+                        catalog,
+                        discovered_path,
+                        "symlinked workspace SKILL.md files are not allowed".to_string(),
+                    );
+                    continue;
+                }
+            }
+        }
         let canonical_path = match fs::canonicalize(discovered_path) {
             Ok(path) => path,
             Err(error) => {
@@ -375,6 +425,26 @@ fn discover_root(
                 continue;
             }
         };
+        if source == SkillSource::Workspace && !canonical_path.starts_with(&canonical_skills_root) {
+            push_diagnostic(
+                catalog,
+                discovered_path,
+                "workspace skill resolves outside workspace skills directory".to_string(),
+            );
+            continue;
+        }
+        if source != SkillSource::Workspace
+            && canonical_path
+                .parent()
+                .is_none_or(|parent| !is_safe_authorized_skill_dir(parent))
+        {
+            push_diagnostic(
+                catalog,
+                discovered_path,
+                "skill directory resolves to an overly broad system/home path".to_string(),
+            );
+            continue;
+        }
         if !canonical_paths.insert(canonical_path.clone()) {
             continue;
         }

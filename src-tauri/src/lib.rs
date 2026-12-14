@@ -341,6 +341,8 @@ pub fn run() {
             commands::files::search_workspace_paths,
             commands::files::write_file_content,
             commands::files::open_file_in_editor,
+            commands::files::read_workspace_binary_file,
+            commands::files::workspace_paths_exist,
             // Project
             commands::project::get_current_workspace,
             commands::project::load_project_state,

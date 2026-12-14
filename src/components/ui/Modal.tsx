@@ -1,4 +1,4 @@
-import React, { useEffect, useId } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 
@@ -8,6 +8,7 @@ import { X } from 'lucide-react';
  * Used for:
  * - Delete confirmation
  * - Destructive action warnings
+ * - Security and launch-review prompts
  */
 
 interface ConfirmModalProps {
@@ -20,6 +21,9 @@ interface ConfirmModalProps {
     onConfirm: () => void;
     onCancel: () => void;
 }
+
+const FOCUSABLE_SELECTOR =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export const ConfirmModal: React.FC<ConfirmModalProps> = ({
     isOpen,
@@ -34,22 +38,53 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
     const { t } = useTranslation();
     const titleId = useId();
     const messageId = useId();
+    const dialogRef = useRef<HTMLDivElement>(null);
+    const cancelButtonRef = useRef<HTMLButtonElement>(null);
 
-    // Handle keyboard shortcuts
+    // Capture-phase Escape handling prevents nested ConfirmModals from closing
+    // underlying modals (such as SettingsModal). Never bind global Enter -> onConfirm
+    // so focused Cancel/Close buttons behave safely via native activation.
     useEffect(() => {
         if (!isOpen) return;
 
+        const previouslyFocused = document.activeElement as HTMLElement | null;
+        cancelButtonRef.current?.focus();
+
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
                 onCancel();
-            } else if (e.key === 'Enter') {
-                onConfirm();
+                return;
+            }
+            if (e.key === 'Tab' && dialogRef.current) {
+                const focusables = Array.from(
+                    dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+                ).filter((el) => el.offsetParent !== null);
+                if (focusables.length === 0) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey) {
+                    if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+                        e.preventDefault();
+                        last.focus();
+                    }
+                } else if (document.activeElement === last || !dialogRef.current.contains(document.activeElement)) {
+                    e.preventDefault();
+                    first.focus();
+                }
             }
         };
 
-        document.addEventListener('keydown', handleKeyDown);
-        return () => document.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, onConfirm, onCancel]);
+        document.addEventListener('keydown', handleKeyDown, true);
+        return () => {
+            document.removeEventListener('keydown', handleKeyDown, true);
+            if (previouslyFocused && typeof previouslyFocused.focus === 'function' && previouslyFocused.isConnected) {
+                previouslyFocused.focus();
+            }
+        };
+    }, [isOpen, onCancel]);
 
     if (!isOpen) return null;
 
@@ -68,6 +103,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 
             {/* Modal */}
             <div
+                ref={dialogRef}
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby={titleId}
@@ -97,6 +133,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
                 {/* Footer */}
                 <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-(--separator-subtle)">
                     <button
+                        ref={cancelButtonRef}
                         type="button"
                         onClick={onCancel}
                         className="px-3 py-1.5 text-xs font-medium text-(--fg-secondary) hover:text-(--fg-primary) hover:bg-(--row-hover) rounded-(--radius-control) transition-all duration-(--transition-fast)"

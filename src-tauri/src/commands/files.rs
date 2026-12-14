@@ -1,7 +1,10 @@
 use crate::app_state::AppState;
+use crate::commands::require_main_window;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 use tokio::fs;
+
+const MAX_BINARY_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn resolve_path_under_workspace_root(
     workspace_root: &std::path::Path,
@@ -26,6 +29,22 @@ pub(crate) async fn resolve_path_under_workspace_async(
     tokio::task::spawn_blocking(move || resolve_path_under_workspace_root(&workspace_root, &path))
         .await
         .map_err(|e| format!("path resolution task failed: {}", e))?
+}
+
+pub(crate) async fn resolve_link_entry_under_workspace_async(
+    state: &AppState,
+    path: std::path::PathBuf,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let workspace_root = workspace_root_path(state)?;
+
+    tokio::task::spawn_blocking(move || {
+        let canonical_root = std::fs::canonicalize(&workspace_root)
+            .map_err(|e| format!("cannot canonicalize workspace: {}", e))?;
+        let resolved = crate::tools::resolve_link_entry_in_workspace(&workspace_root, &path)?;
+        Ok((canonical_root, resolved))
+    })
+    .await
+    .map_err(|e| format!("path resolution task failed: {}", e))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +188,57 @@ pub async fn open_file_in_editor(path: String, window: tauri::Window) -> Result<
     // Emit the open-file event to trigger the frontend to open the file
     window.emit("open-file", &path).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Workspace-contained binary file read (used by PdfViewer instead of broad `$HOME/**` plugin-fs scope).
+#[tauri::command]
+pub async fn read_workspace_binary_file(
+    window: tauri::WebviewWindow,
+    path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    require_main_window(&window)?;
+    let resolved_path =
+        resolve_path_under_workspace_async(&state, std::path::PathBuf::from(&path)).await?;
+    let metadata = fs::metadata(&resolved_path)
+        .await
+        .map_err(|e| format!("Failed to read file metadata: {}", e))?;
+    if !metadata.is_file() {
+        return Err("Target path is not a regular file".to_string());
+    }
+    if metadata.len() > MAX_BINARY_READ_BYTES {
+        return Err(format!(
+            "File exceeds maximum readable size ({} bytes)",
+            MAX_BINARY_READ_BYTES
+        ));
+    }
+    let bytes = fs::read(&resolved_path)
+        .await
+        .map_err(|e| format!("Failed to read file: {}", e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Workspace-contained existence probe for open editor tabs (replaces `$HOME/**` plugin-fs `exists`).
+#[tauri::command]
+pub async fn workspace_paths_exist(
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<bool>, String> {
+    require_main_window(&window)?;
+    let workspace_root = workspace_root_path(&state)?;
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|raw| {
+                resolve_path_under_workspace_root(&workspace_root, std::path::Path::new(&raw))
+                    .map(|resolved| resolved.exists())
+                    .unwrap_or(false)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("workspace paths exist task failed: {}", e))
 }
 
 #[cfg(test)]

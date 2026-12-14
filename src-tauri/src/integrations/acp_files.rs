@@ -114,12 +114,43 @@ fn has_parent_or_current(path: &Path) -> bool {
         .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
 }
 
+fn is_protected_dir_component(raw: &std::ffi::OsStr, expected: &str) -> bool {
+    let Some(name) = raw.to_str() else {
+        return true;
+    };
+    // Reject NTFS alternate data streams (e.g. `.git:$DATA`) and colon-qualified paths.
+    if name.contains(':') {
+        return true;
+    }
+    // Windows NTFS strips trailing dots and spaces when resolving filenames (`.git.`, `.zblade `).
+    let normalized = name.trim_end_matches(['.', ' ']);
+    if normalized.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    // Reject common Windows 8.3 short-name aliases for `.git` / `.zblade`.
+    let upper = normalized.to_ascii_uppercase();
+    if expected == ".git" && upper.starts_with("GIT~") {
+        return true;
+    }
+    if expected == ".zblade" && (upper.starts_with("ZBLADE~") || upper.starts_with("ZBLAD~")) {
+        return true;
+    }
+    false
+}
+
 fn protected(relative: &Path) -> bool {
     let mut parts = relative.components();
-    matches!(parts.next(), Some(Component::Normal(first)) if first == ".zblade")
-        || relative
-            .components()
-            .any(|part| matches!(part, Component::Normal(name) if name == ".git"))
+    let first_is_zblade = matches!(
+        parts.next(),
+        Some(Component::Normal(first)) if is_protected_dir_component(first, ".zblade")
+    );
+    first_is_zblade
+        || relative.components().any(|part| {
+            matches!(
+                part,
+                Component::Normal(name) if is_protected_dir_component(name, ".git")
+            )
+        })
 }
 
 impl WorkspaceFiles {
@@ -138,14 +169,18 @@ impl WorkspaceFiles {
         Ok(())
     }
 
-    /// The real location of `path`, which must exist inside the workspace.
+    /// The real location of `path`, which must exist inside the workspace and
+    /// not fall inside protected `.git` / `.zblade` metadata directories.
     fn existing(&self, path: &Path) -> Result<PathBuf, FileError> {
         if !path.is_absolute() {
             return Err(FileError::NotAbsolute);
         }
         let real = std::fs::canonicalize(path).map_err(|error| FileError::from_io(&error))?;
-        if !real.starts_with(self.root()) {
-            return Err(FileError::OutsideWorkspace);
+        let relative = real
+            .strip_prefix(self.root())
+            .map_err(|_| FileError::OutsideWorkspace)?;
+        if protected(relative) {
+            return Err(FileError::Protected);
         }
         if !real.is_file() {
             return Err(FileError::NotFound);
@@ -168,6 +203,15 @@ impl WorkspaceFiles {
             match std::fs::canonicalize(existing) {
                 Ok(real) => break real,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // A dangling symlink causes `canonicalize` to return `NotFound`
+                    // even though the link entry itself exists on disk. Reject it
+                    // immediately so creating/writing through a dangling symlink can
+                    // never escape the workspace or bypass `.git`/`.zblade` protection.
+                    if let Ok(meta) = std::fs::symlink_metadata(existing) {
+                        if meta.file_type().is_symlink() {
+                            return Err(FileError::OutsideWorkspace);
+                        }
+                    }
                     rest.push(existing.file_name().ok_or(FileError::OutsideWorkspace)?);
                     existing = existing.parent().ok_or(FileError::OutsideWorkspace)?;
                 }
@@ -253,10 +297,65 @@ impl WorkspaceFiles {
         }
         self.journal
             .record(&target, before.as_deref(), &mut || {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
+                let parent = target.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent")
+                })?;
+                std::fs::create_dir_all(parent)?;
+                // Re-verify parent containment and reject symlinks at target to close TOCTOU.
+                let canonical_parent = std::fs::canonicalize(parent)?;
+                let rel_parent = canonical_parent
+                    .strip_prefix(self.root())
+                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "outside workspace"))?;
+                if protected(rel_parent) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected path"));
                 }
-                std::fs::write(&target, content)
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    if meta.file_type().is_symlink() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "refusing to write through symlink",
+                        ));
+                    }
+                }
+                let file_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file");
+                let tmp_path = canonical_parent.join(format!(
+                    ".{}.{}.acp.tmp",
+                    file_name,
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let write_res = (|| -> io::Result<()> {
+                    use std::io::Write;
+                    let mut tmp = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)?;
+                    tmp.write_all(content.as_bytes())?;
+                    tmp.sync_all()?;
+                    drop(tmp);
+                    #[cfg(windows)]
+                    {
+                        if let Err(err) = std::fs::rename(&tmp_path, &target) {
+                            if target.exists() {
+                                let _ = std::fs::remove_file(&target);
+                                std::fs::rename(&tmp_path, &target)?;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        std::fs::rename(&tmp_path, &target)?;
+                    }
+                    Ok(())
+                })();
+                if write_res.is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                write_res
             })
             .map_err(|error| FileError::from_io(&error))?;
         // The editor's copy matched the old text; it reloads the new one.
@@ -454,7 +553,59 @@ mod tests {
                 Err(FileError::OutsideWorkspace)
             );
             assert!(!outside.path().join("new.rs").exists());
+
+            // Dangling symlink pointing outside workspace must be rejected, never created.
+            std::os::unix::fs::symlink(
+                outside.path().join("dangling-target.txt"),
+                root.join("dangling_link"),
+            )
+            .unwrap();
+            assert_eq!(
+                files.write(&root.join("dangling_link"), "pwned"),
+                Err(FileError::OutsideWorkspace)
+            );
+            assert!(!outside.path().join("dangling-target.txt").exists());
+
+            // Dangling symlink targeting `.git/hooks/post-checkout` must also be rejected.
+            std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join(".git/hooks/post-checkout"),
+                root.join("hook_link"),
+            )
+            .unwrap();
+            assert_eq!(
+                files.write(&root.join("hook_link"), "#!/bin/sh\necho pwned"),
+                Err(FileError::OutsideWorkspace)
+            );
+            assert!(!root.join(".git/hooks/post-checkout").exists());
         }
+
+        // Case-insensitive & Windows trailing-dot/ADS protection for .git / .zblade
+        for (path, expected) in [
+            (root.join(".GIT/config"), FileError::Protected),
+            (root.join(".Git/hooks/pre-commit"), FileError::Protected),
+            (root.join(".ZBLADE/config/settings.json"), FileError::Protected),
+            (root.join(".git./config"), FileError::Protected),
+            (root.join(".zblade./settings.json"), FileError::Protected),
+            (root.join(".git:$DATA"), FileError::Protected),
+        ] {
+            assert_eq!(files.write(&path, "x"), Err(expected), "{}", path.display());
+        }
+
+        // Reads into .git and .zblade must also be blocked.
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(root.join(".zblade")).unwrap();
+        std::fs::write(root.join(".zblade/settings.json"), "{}").unwrap();
+        assert_eq!(
+            files.read(&root.join(".git/config"), None, None),
+            Err(FileError::Protected)
+        );
+        assert_eq!(
+            files.read(&root.join(".zblade/settings.json"), None, None),
+            Err(FileError::Protected)
+        );
+
         assert_eq!(journal.0.lock().unwrap().len(), 2);
     }
 }

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, Suspense, useCallback } from 'react
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { exists, watchImmediate } from '@tauri-apps/plugin-fs';
 const MarkdownEditor = React.lazy(() =>
     import('./MarkdownEditor').then((module) => ({ default: module.MarkdownEditor }))
 );
@@ -34,12 +33,6 @@ const CodeEditor = React.lazy(() => import('./CodeEditor'));
 const PdfViewer = React.lazy(() =>
     import('./PdfViewer').then((module) => ({ default: module.PdfViewer }))
 );
-
-const getDirectoryPath = (path: string): string => {
-    const normalized = path.replace(/\\/g, '/');
-    const separatorIndex = normalized.lastIndexOf('/');
-    return separatorIndex > 0 ? normalized.slice(0, separatorIndex) : normalized;
-};
 
 export type EditorContentState = EditorContentSnapshot;
 
@@ -625,14 +618,14 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         }
 
         const watchedFile = activeFile;
-        const watchedDirectory = getDirectoryPath(watchedFile);
         let disposed = false;
         let unwatch: (() => void) | null = null;
 
         const scheduleExternalReload = async () => {
             let fileExists = true;
             try {
-                fileExists = await exists(watchedFile);
+                const results = await invoke<boolean[]>('workspace_paths_exist', { paths: [watchedFile] });
+                fileExists = results[0] ?? true;
             } catch (error) {
                 console.warn('[EDITOR] Failed to check watched file presence:', watchedFile, error);
                 return;
@@ -692,8 +685,9 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
             }, 120);
         };
 
-        watchImmediate(watchedDirectory, (event) => {
-            if (disposed || !event.paths.some(path => pathsMatch(path, watchedFile))) {
+        listen<{ count: number; paths: string[] }>('file-changes-detected', (event) => {
+            const changedPaths = event.payload?.paths ?? [];
+            if (disposed || !changedPaths.some(path => pathsMatch(path, watchedFile))) {
                 return;
             }
 
@@ -706,7 +700,7 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
 
             unwatch = dispose;
         }).catch(error => {
-            console.warn('[EDITOR] Failed to watch file for external changes:', watchedFile, error);
+            console.warn('[EDITOR] Failed to subscribe to workspace file changes:', watchedFile, error);
         });
 
         return () => {

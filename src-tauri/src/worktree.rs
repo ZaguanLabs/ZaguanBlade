@@ -227,27 +227,7 @@ pub fn resolve_path_under_workspace_root(
     workspace_root: &Path,
     path: &Path,
 ) -> Result<PathBuf, String> {
-    let root = std::fs::canonicalize(workspace_root).map_err(|e| {
-        format!(
-            "Failed to canonicalize workspace root '{}': {}",
-            workspace_root.display(),
-            e
-        )
-    })?;
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let normalized = normalize_path(&candidate);
-    if !normalized.starts_with(&root) {
-        return Err(format!(
-            "Path is outside workspace (workspace: {}, path: {})",
-            root.display(),
-            normalized.display()
-        ));
-    }
-    Ok(normalized)
+    crate::tools::resolve_path_in_workspace(workspace_root, path)
 }
 
 impl WorktreeStore {
@@ -735,8 +715,23 @@ mod tests {
 
     #[test]
     fn test_resolve_path_under_workspace_root_rejects_escape() {
-        let root = PathBuf::from("/workspace");
-        let result = resolve_path_under_workspace_root(&root, Path::new("../etc/passwd"));
+        let dir = tempfile::tempdir().unwrap();
+        let result = resolve_path_under_workspace_root(dir.path(), Path::new("../etc/passwd"));
         assert!(result.is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_dir")).unwrap();
+            assert!(
+                resolve_path_under_workspace_root(dir.path(), Path::new("escape_dir/secret.txt"))
+                    .is_err()
+            );
+            assert!(
+                resolve_path_under_workspace_root(dir.path(), Path::new("escape_dir/new.txt"))
+                    .is_err()
+            );
+        }
     }
 }

@@ -683,76 +683,59 @@ fn is_prompt_family_suffix(segment: &str) -> bool {
     !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
 }
 
+fn is_safe_prompt_stem(stem: &str) -> bool {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains("..")
+        || stem.contains('\0')
+        || stem.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let filename = format!("{stem}.md");
+    let mut components = Path::new(&filename).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn verify_prompt_file_inside_dir(canonical_prompts_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if canonical.starts_with(canonical_prompts_dir) && canonical.is_file() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
 fn resolve_prompt_path_for_model(
     prompts_dir: &Path,
     model_name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    let Ok(canonical_prompts_dir) = fs::canonicalize(prompts_dir) else {
+        return Ok(None);
+    };
     let candidates = prompt_model_name_candidates(model_name);
     for candidate in &candidates {
+        if !is_safe_prompt_stem(candidate) {
+            continue;
+        }
         let path = prompts_dir.join(format!("{}.md", candidate));
-        if path.exists() {
-            return Ok(Some(path));
+        if let Some(verified) = verify_prompt_file_inside_dir(&canonical_prompts_dir, &path) {
+            return Ok(Some(verified));
         }
     }
 
-    let Ok(entries) = fs::read_dir(prompts_dir) else {
-        return Ok(None);
-    };
-    let candidate_filenames = candidates
-        .iter()
-        .map(|candidate| format!("{}.md", candidate).to_ascii_lowercase())
-        .collect::<Vec<_>>();
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read prompts directory: {}", e))?;
-        let file_name = entry.file_name();
-        let Some(file_name) = file_name.to_str() else {
-            continue;
-        };
-        if candidate_filenames
-            .iter()
-            .any(|candidate| candidate == &file_name.to_ascii_lowercase())
-        {
-            return Ok(Some(entry.path()));
-        }
-    }
-
-    let family_keys = prompt_model_family_keys(model_name);
-    if family_keys.is_empty() {
-        return Ok(None);
-    }
-
-    let Ok(entries) = fs::read_dir(prompts_dir) else {
-        return Ok(None);
-    };
-    let mut entries = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let file_name = entry.file_name();
-            let file_name = file_name.to_str()?.to_string();
-            Some((file_name, entry.path()))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(file_name, _)| file_name.to_ascii_lowercase());
-
-    for (file_name, path) in entries {
-        let lower_file_name = file_name.to_ascii_lowercase();
-        if !lower_file_name.ends_with(".md") {
-            continue;
-        }
-        let stem = &file_name[..file_name.len() - 3];
-        let Some(file_family_key) = prompt_family_key(stem) else {
-            continue;
-        };
-        if family_keys
-            .iter()
-            .any(|family_key| family_key == &file_family_key)
-        {
-            return Ok(Some(path));
-        }
-    }
-
-    Ok(None)
+    let entries = read_sorted_prompt_entries(prompts_dir);
+    Ok(resolve_prompt_path_from_entries(
+        &canonical_prompts_dir,
+        &entries,
+        model_name,
+    ))
 }
 
 pub fn read_prompt_for_model(model_name: &str) -> Result<Option<String>, String> {
@@ -788,6 +771,9 @@ pub fn local_prompt_status_for_model(model_name: &str) -> (bool, Option<String>)
 /// Batch-resolve user prompt files for many models while reading `prompts_dir` only once.
 pub fn local_prompt_statuses_for_models(model_ids: &[String]) -> Vec<(bool, Option<String>)> {
     let prompts_dir = global_prompts_dir();
+    let Ok(canonical_prompts_dir) = fs::canonicalize(&prompts_dir) else {
+        return vec![(false, None); model_ids.len()];
+    };
     let entries = read_sorted_prompt_entries(&prompts_dir);
     model_ids
         .iter()
@@ -796,7 +782,7 @@ pub fn local_prompt_statuses_for_models(model_ids: &[String]) -> Vec<(bool, Opti
                 .strip_prefix("ollama/")
                 .or_else(|| model_id.strip_prefix("openai-compat/"))
                 .unwrap_or(model_id);
-            match resolve_prompt_path_from_entries(&prompts_dir, &entries, key) {
+            match resolve_prompt_path_from_entries(&canonical_prompts_dir, &entries, key) {
                 Some(path) => {
                     let file = path
                         .file_name()
@@ -827,19 +813,22 @@ fn read_sorted_prompt_entries(prompts_dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn resolve_prompt_path_from_entries(
-    prompts_dir: &Path,
+    canonical_prompts_dir: &Path,
     sorted_entries: &[(String, PathBuf)],
     model_name: &str,
 ) -> Option<PathBuf> {
-    let candidates = prompt_model_name_candidates(model_name);
+    let candidates: Vec<String> = prompt_model_name_candidates(model_name)
+        .into_iter()
+        .filter(|candidate| is_safe_prompt_stem(candidate))
+        .collect();
     for candidate in &candidates {
-        if !candidate.contains('/') && !candidate.contains('\\') && !candidate.contains("..") {
-            let expected = format!("{}.md", candidate);
-            if let Some((_, path)) = sorted_entries
-                .iter()
-                .find(|(file_name, _)| file_name == &expected)
-            {
-                return Some(path.clone());
+        let expected = format!("{}.md", candidate);
+        if let Some((_, path)) = sorted_entries
+            .iter()
+            .find(|(file_name, _)| file_name == &expected)
+        {
+            if let Some(verified) = verify_prompt_file_inside_dir(canonical_prompts_dir, path) {
+                return Some(verified);
             }
         }
     }
@@ -854,7 +843,9 @@ fn resolve_prompt_path_from_entries(
             .iter()
             .any(|candidate| candidate == &file_name.to_ascii_lowercase())
         {
-            return Some(path.clone());
+            if let Some(verified) = verify_prompt_file_inside_dir(canonical_prompts_dir, path) {
+                return Some(verified);
+            }
         }
     }
 
@@ -876,11 +867,12 @@ fn resolve_prompt_path_from_entries(
             .iter()
             .any(|family_key| family_key == &file_family_key)
         {
-            return Some(path.clone());
+            if let Some(verified) = verify_prompt_file_inside_dir(canonical_prompts_dir, path) {
+                return Some(verified);
+            }
         }
     }
 
-    let _ = prompts_dir;
     None
 }
 
@@ -1553,5 +1545,37 @@ mod tests {
         let remote_https =
             validate_http_endpoint_url("https://ollama.example.com", "Ollama").unwrap();
         assert!(can_send_bearer_over_url(&remote_https));
+    }
+
+    #[test]
+    fn resolve_prompt_path_rejects_traversal_and_escaping_symlinks() {
+        let outer = tempdir().expect("tempdir");
+        let prompts_dir = outer.path().join("prompts");
+        fs::create_dir_all(&prompts_dir).unwrap();
+        let secret_md = outer.path().join("secret.md");
+        fs::write(&secret_md, "TOP SECRET").unwrap();
+
+        assert_eq!(
+            resolve_prompt_path_for_model(&prompts_dir, "../secret").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_prompt_path_for_model(&prompts_dir, "ollama/../../secret").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_prompt_path_for_model(&prompts_dir, secret_md.with_extension("").to_str().unwrap())
+                .unwrap(),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret_md, prompts_dir.join("evil.md")).unwrap();
+            assert_eq!(
+                resolve_prompt_path_for_model(&prompts_dir, "evil").unwrap(),
+                None
+            );
+        }
     }
 }

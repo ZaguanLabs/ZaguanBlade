@@ -4,7 +4,6 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
-import { exists } from '@tauri-apps/plugin-fs';
 import { EditorPanel, type EditorContentState } from './EditorPanel';
 import { TerminalPane, type TerminalPaneHandle, type TerminalPaneState } from './TerminalPane';
 import { AppBar } from './AppBar';
@@ -658,20 +657,23 @@ const AppLayoutInner: React.FC = () => {
                 return;
             }
 
-            const results = await Promise.all(tabsToCheck.map(async (tab) => {
-                try {
-                    return [tab.id, await exists(tab.path!)] as const;
-                } catch (error) {
-                    console.warn('[Layout] Failed to check open file presence:', tab.path, error);
-                    return [tab.id, true] as const;
-                }
-            }));
+            let existenceList: boolean[];
+            try {
+                existenceList = await invoke<boolean[]>('workspace_paths_exist', {
+                    paths: tabsToCheck.map((tab) => tab.path!),
+                });
+            } catch (error) {
+                console.warn('[Layout] Failed to check open file presence:', error);
+                return;
+            }
 
             if (disposed) {
                 return;
             }
 
-            const existsByTabId = new Map(results);
+            const existsByTabId = new Map(
+                tabsToCheck.map((tab, idx) => [tab.id, existenceList[idx] ?? true] as const),
+            );
             setTabs((prev) => prev.map((tab) => {
                 if (!existsByTabId.has(tab.id)) {
                     return tab;

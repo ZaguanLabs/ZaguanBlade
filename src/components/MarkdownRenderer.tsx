@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { invoke } from '@tauri-apps/api/core';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import {
@@ -11,6 +12,8 @@ import {
 } from 'streamdown';
 import { Copy, Check } from 'lucide-react';
 import { createIncrementalMarkdownBlockParser } from '../utils/streamRendering';
+import { classifyMarkdownHref, isSafeMarkdownImageSrc } from '../utils/markdownSafety';
+import { ConfirmModal } from './ui/Modal';
 
 interface MarkdownRendererProps {
     content: string;
@@ -22,12 +25,84 @@ interface MarkdownRendererProps {
 interface MarkdownRenderContextValue {
     isStreaming: boolean;
     disableSyntaxHighlight: boolean;
+    onRequestExternalLink?: (url: string) => void;
 }
 
 const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
     isStreaming: false,
     disableSyntaxHighlight: false,
 });
+
+function openConfirmedExternalUrl(url: string): void {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        void invoke('plugin:opener|open_url', { url }).catch(() => {
+            window.open(url, '_blank', 'noopener,noreferrer');
+        });
+        return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+const SafeMarkdownLink: React.FC<{ href?: string; children?: React.ReactNode }> = ({ href, children }) => {
+    const { onRequestExternalLink } = useContext(MarkdownRenderContext);
+    const classified = classifyMarkdownHref(href);
+
+    if (classified.kind === 'blocked') {
+        return <span className="text-(--markdown-body)">{children}</span>;
+    }
+
+    if (classified.kind === 'anchor') {
+        return (
+            <a
+                href={classified.url}
+                className="text-(--markdown-link) hover:text-(--markdown-link-hover) hover:underline transition-colors"
+            >
+                {children}
+            </a>
+        );
+    }
+
+    return (
+        <a
+            href={classified.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={classified.url}
+            onClick={(event) => {
+                event.preventDefault();
+                if (onRequestExternalLink) {
+                    onRequestExternalLink(classified.url);
+                } else {
+                    openConfirmedExternalUrl(classified.url);
+                }
+            }}
+            className="text-(--markdown-link) hover:text-(--markdown-link-hover) hover:underline transition-colors"
+        >
+            {children}
+        </a>
+    );
+};
+
+const SafeMarkdownImage: React.FC<{ src?: string; alt?: string }> = ({ src, alt }) => {
+    const { t } = useTranslation();
+    if (!isSafeMarkdownImageSrc(src)) {
+        return (
+            <span
+                className="inline-flex items-center gap-1 rounded border border-(--markdown-border) bg-(--markdown-block-bg) px-2 py-0.5 text-xs text-(--markdown-marker)"
+                title={t('markdown.blockedExternalImage')}
+            >
+                {alt ? `[${alt}]` : `[${t('markdown.blockedExternalImage')}]`}
+            </span>
+        );
+    }
+    return (
+        <img
+            src={src}
+            alt={alt || ''}
+            className="my-3 max-w-full rounded-[calc(var(--panel-radius)*0.75)] border border-(--markdown-border)"
+        />
+    );
+};
 
 // Lazy-load Prism + grammars + oneDark only when a completed, visible code block needs highlighting.
 type SyntaxHighlighterModule = typeof import('./SyntaxHighlighter');
@@ -390,16 +465,7 @@ const markdownComponents = {
     },
 
     a({ href, children }: { href?: string; children?: React.ReactNode }) {
-        return (
-            <a
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-(--markdown-link) hover:text-(--markdown-link-hover) hover:underline transition-colors"
-            >
-                {children}
-            </a>
-        );
+        return <SafeMarkdownLink href={href}>{children}</SafeMarkdownLink>;
     },
 
     strong({ children }: { children?: React.ReactNode }) {
@@ -464,13 +530,10 @@ const markdownComponents = {
     },
 
     img({ src, alt }: { src?: string; alt?: string }) {
-        return (
-            <img
-                src={src}
-                alt={alt || ''}
-                className="my-3 max-w-full rounded-[calc(var(--panel-radius)*0.75)] border border-(--markdown-border)"
-            />
-        );
+        return <SafeMarkdownImage src={src} alt={alt} />;
+    },
+    source() {
+        return null;
     },
 };
 
@@ -499,26 +562,47 @@ const reasoningRemendOptions = {
     linkMode: 'text-only',
 } as const satisfies NonNullable<StreamdownProps['remend']>;
 
-const STATIC_CONTEXT_VALUE: MarkdownRenderContextValue = {
-    isStreaming: false,
-    disableSyntaxHighlight: false,
-};
-const STREAMING_CONTEXT_VALUE: MarkdownRenderContextValue = {
-    isStreaming: true,
-    disableSyntaxHighlight: false,
-};
-const REASONING_STATIC_CONTEXT_VALUE: MarkdownRenderContextValue = {
-    isStreaming: false,
-    disableSyntaxHighlight: true,
-};
-const REASONING_STREAMING_CONTEXT_VALUE: MarkdownRenderContextValue = {
-    isStreaming: true,
-    disableSyntaxHighlight: true,
+const ExternalLinkConfirmModal: React.FC<{
+    url: string | null;
+    onClose: () => void;
+}> = ({ url, onClose }) => {
+    const { t } = useTranslation();
+    return (
+        <ConfirmModal
+            isOpen={url !== null}
+            title={t('markdown.externalLinkTitle')}
+            message={
+                <div className="space-y-2">
+                    <p>{t('markdown.externalLinkMessage')}</p>
+                    {url && (
+                        <code className="block max-h-32 overflow-auto break-all rounded border border-(--border-subtle) bg-(--bg-editor) px-2.5 py-1.5 font-mono text-xs text-(--fg-primary)">
+                            {url}
+                        </code>
+                    )}
+                </div>
+            }
+            confirmLabel={t('markdown.openLink')}
+            onCancel={onClose}
+            onConfirm={() => {
+                if (url) {
+                    openConfirmedExternalUrl(url);
+                }
+                onClose();
+            }}
+        />
+    );
 };
 
 const MarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ content, className = '' }) => {
+    const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null);
+    const contextValue = useMemo<MarkdownRenderContextValue>(() => ({
+        isStreaming: false,
+        disableSyntaxHighlight: false,
+        onRequestExternalLink: setPendingExternalUrl,
+    }), []);
+
     return (
-        <MarkdownRenderContext.Provider value={STATIC_CONTEXT_VALUE}>
+        <MarkdownRenderContext.Provider value={contextValue}>
             <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
                 <Streamdown
                     mode="static"
@@ -532,6 +616,10 @@ const MarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ content, c
                 >
                     {content}
                 </Streamdown>
+                <ExternalLinkConfirmModal
+                    url={pendingExternalUrl}
+                    onClose={() => setPendingExternalUrl(null)}
+                />
             </div>
         </MarkdownRenderContext.Provider>
     );
@@ -543,13 +631,16 @@ const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({
     profile = 'default',
     mode = 'streaming',
 }) => {
+    const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null);
     const isReasoning = profile === 'reasoning';
     const isStreaming = mode === 'streaming';
     const effectiveControls = isReasoning ? reasoningStreamdownControls : streamdownControls;
     const remend = isReasoning ? reasoningRemendOptions : undefined;
-    const contextValue = isReasoning
-        ? (isStreaming ? REASONING_STREAMING_CONTEXT_VALUE : REASONING_STATIC_CONTEXT_VALUE)
-        : (isStreaming ? STREAMING_CONTEXT_VALUE : STATIC_CONTEXT_VALUE);
+    const contextValue = useMemo<MarkdownRenderContextValue>(() => ({
+        isStreaming,
+        disableSyntaxHighlight: isReasoning,
+        onRequestExternalLink: setPendingExternalUrl,
+    }), [isReasoning, isStreaming]);
     const parseMarkdownBlocksIncrementally = useMemo(
         () => createIncrementalMarkdownBlockParser(parseMarkdownIntoBlocks),
         [],
@@ -572,6 +663,10 @@ const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({
                 >
                     {content}
                 </Streamdown>
+                <ExternalLinkConfirmModal
+                    url={pendingExternalUrl}
+                    onClose={() => setPendingExternalUrl(null)}
+                />
             </div>
         </MarkdownRenderContext.Provider>
     );

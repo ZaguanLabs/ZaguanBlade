@@ -457,17 +457,34 @@ pub async fn dispatch(
                 }
             }
             blade_protocol::FileIntent::Delete { path } => {
-                let resolved_path = files::resolve_path_under_workspace_async(
-                    &state,
-                    std::path::PathBuf::from(&path),
-                )
-                .await
-                .map_err(|e| blade_protocol::BladeError::Internal {
-                    trace_id: intent_id.to_string(),
-                    message: e,
-                })?;
+                let (canonical_root, resolved_path) =
+                    files::resolve_link_entry_under_workspace_async(
+                        &state,
+                        std::path::PathBuf::from(&path),
+                    )
+                    .await
+                    .map_err(|e| blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: e,
+                    })?;
 
-                let result = if resolved_path.is_dir() {
+                if resolved_path == canonical_root {
+                    return Err(blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: "Refusing to delete the workspace root directory".to_string(),
+                    });
+                }
+
+                // Use symlink_metadata so directory symlinks are unlinked rather than
+                // recursively traversed via remove_dir_all.
+                let meta = tokio::fs::symlink_metadata(&resolved_path)
+                    .await
+                    .map_err(|e| blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: e.to_string(),
+                    })?;
+
+                let result = if meta.file_type().is_dir() {
                     tokio::fs::remove_dir_all(&resolved_path)
                         .await
                         .map_err(|e| e.to_string())
@@ -496,15 +513,22 @@ pub async fn dispatch(
                 }
             }
             blade_protocol::FileIntent::Rename { old_path, new_path } => {
-                let resolved_old = files::resolve_path_under_workspace_async(
-                    &state,
-                    std::path::PathBuf::from(&old_path),
-                )
-                .await
-                .map_err(|e| blade_protocol::BladeError::Internal {
-                    trace_id: intent_id.to_string(),
-                    message: e,
-                })?;
+                let (canonical_root, resolved_old) =
+                    files::resolve_link_entry_under_workspace_async(
+                        &state,
+                        std::path::PathBuf::from(&old_path),
+                    )
+                    .await
+                    .map_err(|e| blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: e,
+                    })?;
+                if resolved_old == canonical_root {
+                    return Err(blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: "Refusing to rename the workspace root directory".to_string(),
+                    });
+                }
                 let resolved_new = files::resolve_path_under_workspace_async(
                     &state,
                     std::path::PathBuf::from(&new_path),
@@ -514,6 +538,12 @@ pub async fn dispatch(
                     trace_id: intent_id.to_string(),
                     message: e,
                 })?;
+                if resolved_new == canonical_root {
+                    return Err(blade_protocol::BladeError::Internal {
+                        trace_id: intent_id.to_string(),
+                        message: "Refusing to overwrite the workspace root directory".to_string(),
+                    });
+                }
 
                 match tokio::fs::rename(&resolved_old, &resolved_new).await {
                     Ok(_) => {

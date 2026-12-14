@@ -666,7 +666,12 @@ pub fn create_terminal<R: Runtime>(
             };
             cmd.env("PROMPT_COMMAND", combined);
         } else if shell_name == "zsh" {
-            if let Some(zdotdir) = ensure_zsh_zdotdir() {
+            if let Some((zdotdir, orig_zdotdir)) = ensure_zsh_zdotdir() {
+                if let Some(orig) = orig_zdotdir {
+                    cmd.env("ZBLADE_ORIG_ZDOTDIR", orig);
+                } else {
+                    cmd.env_remove("ZBLADE_ORIG_ZDOTDIR");
+                }
                 cmd.env("ZDOTDIR", zdotdir);
             }
         }
@@ -1045,35 +1050,146 @@ fn has_recent_sentinel_echo_prefix_fragment(input: &str) -> bool {
         })
 }
 
-fn ensure_zsh_zdotdir() -> Option<String> {
-    let base_dir = std::env::temp_dir().join("zblade-zsh");
-    if std::fs::create_dir_all(&base_dir).is_err() {
+fn private_zsh_shim_dir() -> Option<std::path::PathBuf> {
+    let base = directories::ProjectDirs::from("com", "zaguan", "zblade")
+        .map(|dirs| dirs.cache_dir().join("zsh-zdotdir"))
+        .unwrap_or_else(|| {
+            crate::config::default_global_config_dir()
+                .join("cache")
+                .join("zsh-zdotdir")
+        });
+
+    if let Ok(meta) = std::fs::symlink_metadata(&base) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            eprintln!(
+                "[TERMINAL] Refusing to use unsafe zsh shim path: {}",
+                base.display()
+            );
+            return None;
+        }
+    } else if std::fs::create_dir_all(&base).is_err() {
         return None;
     }
 
-    let existing_zdotdir = std::env::var("ZDOTDIR").ok();
-    let source_line = if let Some(dir) = existing_zdotdir {
-        format!(
-            "if [ -f \"{}/.zshrc\" ]; then source \"{}/.zshrc\"; fi",
-            dir, dir
-        )
-    } else {
-        "if [ -f \"$HOME/.zshrc\" ]; then source \"$HOME/.zshrc\"; fi".to_string()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
+
+    std::fs::canonicalize(&base).ok().or(Some(base))
+}
+
+fn write_private_shim_file(path: &std::path::Path, content: &str) -> bool {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(path) else {
+        return false;
     };
+    use std::io::Write;
+    if file.write_all(content.as_bytes()).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    true
+}
 
-    let zshrc = format!(
-        "{source_line}\n\
-function __zblade_osc7() {{ printf '\\e]7;file://localhost%s\\e\\\\' \"$PWD\"; }}\n\
-autoload -U add-zsh-hook\n\
-add-zsh-hook precmd __zblade_osc7\n"
-    );
+/// Prepare a private per-user ZDOTDIR shim that forwards the user's real zsh
+/// startup files via `ZBLADE_ORIG_ZDOTDIR` (never interpolating env vars into
+/// shell code) and restores `ZDOTDIR` before user scripts execute.
+fn ensure_zsh_zdotdir() -> Option<(String, Option<String>)> {
+    let base_dir = private_zsh_shim_dir()?;
+    let base_dir_str = base_dir.to_string_lossy().to_string();
 
-    let zshrc_path = base_dir.join(".zshrc");
-    if std::fs::write(&zshrc_path, zshrc).is_err() {
+    // Ignore an inherited ZDOTDIR if it already points at our own shim directory
+    // so nested shells can never infinitely recurse.
+    let orig_zdotdir = std::env::var("ZDOTDIR").ok().filter(|dir| {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let candidate =
+            std::fs::canonicalize(trimmed).unwrap_or_else(|_| std::path::PathBuf::from(trimmed));
+        candidate != base_dir
+    });
+
+    const ZSHENV_SHIM: &str = r#"__zblade_shim="${ZDOTDIR}"
+__zblade_orig="${ZBLADE_ORIG_ZDOTDIR:-$HOME}"
+if [ -n "${ZBLADE_ORIG_ZDOTDIR:-}" ]; then
+  export ZDOTDIR="${ZBLADE_ORIG_ZDOTDIR}"
+else
+  unset ZDOTDIR
+fi
+if [ -n "${__zblade_orig}" ] && [ "${__zblade_orig}" != "${__zblade_shim}" ] && [ -f "${__zblade_orig}/.zshenv" ]; then
+  source "${__zblade_orig}/.zshenv"
+fi
+export ZDOTDIR="${__zblade_shim}"
+"#;
+
+    const ZPROFILE_SHIM: &str = r#"__zblade_shim="${ZDOTDIR}"
+__zblade_orig="${ZBLADE_ORIG_ZDOTDIR:-$HOME}"
+if [ -n "${ZBLADE_ORIG_ZDOTDIR:-}" ]; then
+  export ZDOTDIR="${ZBLADE_ORIG_ZDOTDIR}"
+else
+  unset ZDOTDIR
+fi
+if [ -n "${__zblade_orig}" ] && [ "${__zblade_orig}" != "${__zblade_shim}" ] && [ -f "${__zblade_orig}/.zprofile" ]; then
+  source "${__zblade_orig}/.zprofile"
+fi
+export ZDOTDIR="${__zblade_shim}"
+"#;
+
+    const ZSHRC_SHIM: &str = r#"__zblade_shim="${ZDOTDIR}"
+__zblade_orig="${ZBLADE_ORIG_ZDOTDIR:-$HOME}"
+if [ -n "${ZBLADE_ORIG_ZDOTDIR:-}" ]; then
+  export ZDOTDIR="${ZBLADE_ORIG_ZDOTDIR}"
+else
+  unset ZDOTDIR
+fi
+if [ -n "${__zblade_orig}" ] && [ "${__zblade_orig}" != "${__zblade_shim}" ] && [ -f "${__zblade_orig}/.zshrc" ]; then
+  source "${__zblade_orig}/.zshrc"
+fi
+unset __zblade_shim __zblade_orig ZBLADE_ORIG_ZDOTDIR
+function __zblade_osc7() { printf '\e]7;file://localhost%s\e\\' "$PWD"; }
+autoload -U add-zsh-hook
+add-zsh-hook precmd __zblade_osc7
+"#;
+
+    const ZLOGIN_SHIM: &str = r#"__zblade_orig="${ZBLADE_ORIG_ZDOTDIR:-$HOME}"
+if [ -n "${ZBLADE_ORIG_ZDOTDIR:-}" ]; then
+  export ZDOTDIR="${ZBLADE_ORIG_ZDOTDIR}"
+else
+  unset ZDOTDIR
+fi
+if [ -n "${__zblade_orig}" ] && [ -f "${__zblade_orig}/.zlogin" ]; then
+  source "${__zblade_orig}/.zlogin"
+fi
+unset __zblade_orig ZBLADE_ORIG_ZDOTDIR
+"#;
+
+    if !write_private_shim_file(&base_dir.join(".zshenv"), ZSHENV_SHIM)
+        || !write_private_shim_file(&base_dir.join(".zprofile"), ZPROFILE_SHIM)
+        || !write_private_shim_file(&base_dir.join(".zshrc"), ZSHRC_SHIM)
+        || !write_private_shim_file(&base_dir.join(".zlogin"), ZLOGIN_SHIM)
+    {
         return None;
     }
 
-    Some(base_dir.to_string_lossy().to_string())
+    Some((base_dir_str, orig_zdotdir))
 }
 
 fn extract_osc7_paths(input: &str) -> (Vec<String>, String) {

@@ -514,4 +514,44 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_skill_discovery_blocks_escaping_symlinks_and_excludes_workspace_from_authorized_dirs() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write(
+            &outside.path().join("SKILL.md"),
+            &skill("escaped", "Escaped skill", "Secret body"),
+        );
+        let skills_root = workspace.path().join(".agents/skills");
+        fs::create_dir_all(&skills_root).unwrap();
+        std::os::unix::fs::symlink(outside.path(), skills_root.join("escaped")).unwrap();
+        fs::create_dir_all(skills_root.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("SKILL.md"),
+            skills_root.join("file-link/SKILL.md"),
+        )
+        .unwrap();
+        write(
+            &skills_root.join("local-ok/SKILL.md"),
+            &skill("local-ok", "Local ok", "Safe body"),
+        );
+
+        let discovered = discover_workspace_skills(workspace.path());
+        let names: Vec<_> = discovered
+            .iter()
+            .filter_map(|s| s.name.as_deref())
+            .collect();
+        assert_eq!(names, vec!["local-ok"]);
+
+        invalidate_skill_cache(Some(workspace.path()));
+        let authorized = authorized_skill_directories(workspace.path());
+        assert!(!authorized
+            .iter()
+            .any(|dir| dir.starts_with(fs::canonicalize(outside.path()).unwrap())));
+        assert!(!authorized
+            .iter()
+            .any(|dir| dir.starts_with(fs::canonicalize(workspace.path()).unwrap())));
+    }
 }
