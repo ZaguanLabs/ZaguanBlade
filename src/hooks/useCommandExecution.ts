@@ -6,6 +6,7 @@ import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeNestedEventType } from '../services/bladeEvents';
 import { listenSafe } from '../services/tauriEvents';
 import { BLADE_TERMINAL_ID, BLADE_TERMINAL_TITLE } from '../constants/terminal';
+import { TerminalBuffer } from '../utils/eventBuffer';
 
 interface CommandExecution {
     commandId: string;
@@ -54,6 +55,21 @@ type BladeCmdExitedPayload = {
 const DETACHED_MARKER = '[run_command] detached pid=';
 const TERMINAL_READY_TIMEOUT_MS = 15000;
 const COMMAND_TERMINAL_ID = 'ai-cmd-runner';
+const MAX_COMMAND_OUTPUT_BUFFER_CHARS = 512 * 1024;
+
+type TerminalReadyWaiter = {
+    resolve: () => void;
+    reject: (reason: Error) => void;
+    timeoutId: number;
+};
+
+function appendBoundedOutput(existing: string, chunk: string): string {
+    const combined = existing + chunk;
+    if (combined.length <= MAX_COMMAND_OUTPUT_BUFFER_CHARS) {
+        return combined;
+    }
+    return combined.slice(combined.length - MAX_COMMAND_OUTPUT_BUFFER_CHARS);
+}
 
 const buildCommandTerminalId = (callId: string) => `ai-cmd-${callId}`;
 
@@ -78,9 +94,10 @@ export function useCommandExecution() {
     const [executions, setExecutions] = useState<Map<string, CommandExecution>>(new Map());
     const pendingCommandsRef = useRef<Map<string, PendingCommand>>(new Map());
     const commandOutputBuffersRef = useRef<Map<string, string>>(new Map());
+    const terminalOutputBuffersRef = useRef<Map<string, TerminalBuffer>>(new Map());
     const activeTerminalCommandRef = useRef<Map<string, string>>(new Map());
     const terminalsRef = useRef<Map<string, ManagedTerminal>>(new Map());
-    const terminalReadyWaitersRef = useRef<Map<string, Array<() => void>>>(new Map());
+    const terminalReadyWaitersRef = useRef<Map<string, TerminalReadyWaiter[]>>(new Map());
     const terminalExitFallbackTimersRef = useRef<Map<string, number>>(new Map());
     const extraTerminalCounterRef = useRef(2);
 
@@ -141,7 +158,20 @@ export function useCommandExecution() {
         }
         terminalReadyWaitersRef.current.delete(terminalId);
         for (const waiter of waiters) {
-            waiter();
+            window.clearTimeout(waiter.timeoutId);
+            waiter.resolve();
+        }
+    }, []);
+
+    const rejectTerminalReady = useCallback((terminalId: string, reason: Error) => {
+        const waiters = terminalReadyWaitersRef.current.get(terminalId);
+        if (!waiters || waiters.length === 0) {
+            return;
+        }
+        terminalReadyWaitersRef.current.delete(terminalId);
+        for (const waiter of waiters) {
+            window.clearTimeout(waiter.timeoutId);
+            waiter.reject(reason);
         }
     }, []);
 
@@ -152,25 +182,28 @@ export function useCommandExecution() {
         }
 
         return new Promise<void>((resolve, reject) => {
-            const timeoutId = window.setTimeout(() => {
+            const waiter: TerminalReadyWaiter = {
+                resolve,
+                reject,
+                timeoutId: 0,
+            };
+
+            waiter.timeoutId = window.setTimeout(() => {
                 const waiters = terminalReadyWaitersRef.current.get(terminalId) || [];
-                terminalReadyWaitersRef.current.set(
-                    terminalId,
-                    waiters.filter(waiter => waiter !== onReady),
-                );
+                const remaining = waiters.filter(entry => entry !== waiter);
+                if (remaining.length > 0) {
+                    terminalReadyWaitersRef.current.set(terminalId, remaining);
+                } else {
+                    terminalReadyWaitersRef.current.delete(terminalId);
+                }
                 reject(new Error(i18n.t('terminal.waitTimeout', {
                     defaultValue: 'Timed out waiting for terminal {{terminalId}} to be ready.',
                     terminalId,
                 })));
             }, TERMINAL_READY_TIMEOUT_MS);
 
-            const onReady = () => {
-                window.clearTimeout(timeoutId);
-                resolve();
-            };
-
             const waiters = terminalReadyWaitersRef.current.get(terminalId) || [];
-            waiters.push(onReady);
+            waiters.push(waiter);
             terminalReadyWaitersRef.current.set(terminalId, waiters);
         });
     }, []);
@@ -344,16 +377,6 @@ export function useCommandExecution() {
                 };
             }
 
-            if (terminal.id.startsWith('ai-cmd-')) {
-                return {
-                    ...terminal,
-                    ready: true,
-                    opening: false,
-                    activeCallId: null,
-                    backgroundLocked: false,
-                };
-            }
-
             return undefined;
         });
     }, [updateTerminal]);
@@ -391,8 +414,11 @@ export function useCommandExecution() {
             pending.waitMsBeforeAsync,
         );
 
+        let terminalOpened = false;
         try {
             commandOutputBuffersRef.current.delete(pending.callId);
+            terminalOutputBuffersRef.current.get(pending.terminalId)?.clear();
+            terminalOutputBuffersRef.current.delete(pending.terminalId);
             activeTerminalCommandRef.current.set(pending.terminalId, pending.callId);
 
             await openManagedTerminal(
@@ -405,6 +431,7 @@ export function useCommandExecution() {
                 pending.command,
                 true,
             );
+            terminalOpened = true;
 
             await invoke('execute_terminal_command', {
                 callId: pending.callId,
@@ -419,10 +446,14 @@ export function useCommandExecution() {
             });
         } catch (err) {
             activeTerminalCommandRef.current.delete(pending.terminalId);
+            terminalOutputBuffersRef.current.get(pending.terminalId)?.clear();
+            terminalOutputBuffersRef.current.delete(pending.terminalId);
             invalidateTerminal(pending.terminalId);
             releaseTerminalReservation(pending, false);
 
-            if (!pending.fallbackAttempted) {
+            // Only retry on a fallback terminal if opening the terminal itself failed
+            // before `execute_terminal_command` was ever invoked, preventing double execution.
+            if (!terminalOpened && !pending.fallbackAttempted) {
                 pending.fallbackAttempted = true;
                 const fallback = createCommandTerminal(`${pending.callId}-fallback`, pending.cwd);
                 pending.terminalId = fallback.id;
@@ -447,6 +478,8 @@ export function useCommandExecution() {
         pendingCommandsRef.current.delete(callId);
         clearTerminalExitFallback(callId);
         commandOutputBuffersRef.current.delete(callId);
+        terminalOutputBuffersRef.current.get(pending.terminalId)?.clear();
+        terminalOutputBuffersRef.current.delete(pending.terminalId);
         activeTerminalCommandRef.current.delete(pending.terminalId);
 
         try {
@@ -557,6 +590,8 @@ export function useCommandExecution() {
                 clearTerminalExitFallback(callId);
                 pendingCommandsRef.current.delete(callId);
                 activeTerminalCommandRef.current.delete(terminalId);
+                terminalOutputBuffersRef.current.get(terminalId)?.clear();
+                terminalOutputBuffersRef.current.delete(terminalId);
                 releaseTerminalReservation(pending, !pending.blocking && output.includes(DETACHED_MARKER));
                 commandOutputBuffersRef.current.delete(callId);
                 void handleCommandComplete(callId, output, exitCode);
@@ -568,27 +603,50 @@ export function useCommandExecution() {
                     return;
                 }
 
-                const existing = commandOutputBuffersRef.current.get(callId) ?? '';
-                const nextOutput = existing + payload.data;
-                commandOutputBuffersRef.current.set(callId, nextOutput);
+                let orderedBuffer = terminalOutputBuffersRef.current.get(payload.id);
+                if (!orderedBuffer) {
+                    orderedBuffer = new TerminalBuffer(payload.id, (chunk) => {
+                        const activeCallId = activeTerminalCommandRef.current.get(payload.id);
+                        if (!activeCallId) {
+                            return;
+                        }
+                        const existing = commandOutputBuffersRef.current.get(activeCallId) ?? '';
+                        const nextOutput = appendBoundedOutput(existing, chunk);
+                        commandOutputBuffersRef.current.set(activeCallId, nextOutput);
 
-                const pending = pendingCommandsRef.current.get(callId);
-                if (!pending || pending.native || pending.blocking || !nextOutput.includes(DETACHED_MARKER)) {
-                    return;
+                        const pending = pendingCommandsRef.current.get(activeCallId);
+                        if (!pending || pending.native || pending.blocking || !nextOutput.includes(DETACHED_MARKER)) {
+                            return;
+                        }
+
+                        clearTerminalExitFallback(activeCallId);
+                        pendingCommandsRef.current.delete(activeCallId);
+                        activeTerminalCommandRef.current.delete(payload.id);
+                        terminalOutputBuffersRef.current.get(payload.id)?.clear();
+                        terminalOutputBuffersRef.current.delete(payload.id);
+                        releaseTerminalReservation(pending, true);
+                        const finalOutput = takeCommandOutputBuffer(activeCallId, nextOutput);
+                        void handleCommandComplete(activeCallId, finalOutput, 0);
+                    });
+                    terminalOutputBuffersRef.current.set(payload.id, orderedBuffer);
                 }
 
-                clearTerminalExitFallback(callId);
-                pendingCommandsRef.current.delete(callId);
-                activeTerminalCommandRef.current.delete(payload.id);
-                releaseTerminalReservation(pending, true);
-                const finalOutput = takeCommandOutputBuffer(callId, nextOutput);
-                void handleCommandComplete(callId, finalOutput, 0);
+                orderedBuffer.addOutput(payload.id, payload.seq, payload.data);
             });
 
         const unlistenExit = subscribeBladeNestedEventType('Terminal', 'Exit', (payload) => {
                 const { id: terminalId, code: exitCode } = payload;
                 invalidateTerminal(terminalId);
-                resolveTerminalReady(terminalId);
+                rejectTerminalReady(
+                    terminalId,
+                    new Error(i18n.t('commandExecution.terminalExitedEarly', {
+                        defaultValue: 'Command terminal exited before completion (exit {{code}}).',
+                        code: exitCode,
+                    })),
+                );
+                terminalOutputBuffersRef.current.get(terminalId)?.flushFromLowestPending();
+                terminalOutputBuffersRef.current.get(terminalId)?.clear();
+                terminalOutputBuffersRef.current.delete(terminalId);
                 const pending = Array.from(pendingCommandsRef.current.values()).find(
                     cmd => cmd.terminalId === terminalId,
                 );
@@ -622,6 +680,8 @@ export function useCommandExecution() {
             });
 
         const terminalExitFallbackTimers = terminalExitFallbackTimersRef.current;
+        const terminalReadyWaiters = terminalReadyWaitersRef.current;
+        const terminalOutputBuffers = terminalOutputBuffersRef.current;
         const activeTerminalCommand = activeTerminalCommandRef.current;
         const commandOutputBuffers = commandOutputBuffersRef.current;
 
@@ -630,6 +690,16 @@ export function useCommandExecution() {
                 window.clearTimeout(timeoutId);
             }
             terminalExitFallbackTimers.clear();
+            for (const waiters of terminalReadyWaiters.values()) {
+                for (const waiter of waiters) {
+                    window.clearTimeout(waiter.timeoutId);
+                }
+            }
+            terminalReadyWaiters.clear();
+            for (const buffer of terminalOutputBuffers.values()) {
+                buffer.clear();
+            }
+            terminalOutputBuffers.clear();
             unlistenStart();
             unlistenTerminalReady();
             unlistenBladeCmdExited();
@@ -638,7 +708,7 @@ export function useCommandExecution() {
             activeTerminalCommand.clear();
             commandOutputBuffers.clear();
         };
-    }, [clearTerminalExitFallback, executeNativeCommand, handleCommandComplete, invalidateTerminal, releaseTerminalReservation, reserveTerminalForCommand, resolveTerminalReady, sendCommandToBlade, takeCommandOutputBuffer, updateTerminal]);
+    }, [clearTerminalExitFallback, executeNativeCommand, handleCommandComplete, invalidateTerminal, rejectTerminalReady, releaseTerminalReservation, reserveTerminalForCommand, resolveTerminalReady, sendCommandToBlade, takeCommandOutputBuffer, updateTerminal]);
 
     return {
         executions,

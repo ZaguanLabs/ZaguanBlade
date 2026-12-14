@@ -6,6 +6,7 @@ import { ComposerUndoModel } from './composerUndo';
 export interface ComposerTextareaHandle {
     focus: () => void;
     resize: () => void;
+    setSelection: (start: number, end?: number) => void;
 }
 
 interface ComposerTextareaProps {
@@ -19,6 +20,8 @@ interface ComposerTextareaProps {
     selectedSuggestionIndex: number;
     onTriggerChange: (query: string | null) => void;
     onSelectSuggestion: (suggestion: ComposerSuggestion) => void;
+    onMoveSuggestionSelection?: (delta: 1 | -1) => void;
+    onCursorChange?: (cursor: number) => void;
     onSubmit: () => void;
     onNavigateHistory: (direction: 'previous' | 'next') => boolean;
     onPasteImages: (files: File[]) => void;
@@ -56,6 +59,8 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
     selectedSuggestionIndex,
     onTriggerChange,
     onSelectSuggestion,
+    onMoveSuggestionSelection,
+    onCursorChange,
     onSubmit,
     onNavigateHistory,
     onPasteImages,
@@ -79,6 +84,7 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
     // leave the cursor at the change start, so the diff can't tell them apart).
     const deleteDirectionRef = useRef<'backward' | 'forward' | null>(null);
     const isComposingRef = useRef(false);
+    const lastCompositionEndAtRef = useRef<number | null>(null);
     const applyingHistoryRef = useRef(false);
     const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
 
@@ -159,7 +165,18 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
     useImperativeHandle(ref, () => ({
         focus: () => textareaRef.current?.focus(),
         resize,
-    }), [resize]);
+        setSelection: (start: number, end = start) => {
+            const textarea = textareaRef.current;
+            if (!textarea) {
+                return;
+            }
+            const max = textarea.value.length;
+            const clampedStart = Math.max(0, Math.min(start, max));
+            const clampedEnd = Math.max(0, Math.min(end, max));
+            textarea.setSelectionRange(clampedStart, clampedEnd);
+            onCursorChange?.(clampedStart);
+        },
+    }), [onCursorChange, resize]);
 
     useEffect(() => {
         const textarea = textareaRef.current;
@@ -238,7 +255,11 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
             return;
         }
 
-        if (!navigator.clipboard?.read) {
+        const hasSyncText = event.clipboardData.types.includes('text/plain')
+            || event.clipboardData.types.includes('text/html')
+            || event.clipboardData.getData('text/plain').length > 0;
+        const hasSyncFiles = event.clipboardData.files.length > 0 || filesFromItems.length > 0;
+        if (hasSyncText || hasSyncFiles || !navigator.clipboard?.read) {
             return;
         }
 
@@ -259,7 +280,6 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
             }
 
             if (clipboardFiles.length > 0) {
-                event.preventDefault();
                 onPasteImages(clipboardFiles);
             }
         } catch {
@@ -273,6 +293,7 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
             value={text}
             onChange={(event) => {
                 const nextText = event.currentTarget.value;
+                const nextCursor = event.currentTarget.selectionStart;
                 undoModel.recordChange(
                     prevTextRef.current,
                     nextText,
@@ -282,14 +303,30 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
                 );
                 prevTextRef.current = nextText;
                 setText(nextText);
-                const trigger = detectPathTrigger(nextText, event.currentTarget.selectionStart);
+                onCursorChange?.(nextCursor);
+                const trigger = detectPathTrigger(nextText, nextCursor);
                 onTriggerChange(trigger?.query ?? null);
+            }}
+            onSelect={(event) => {
+                onCursorChange?.(event.currentTarget.selectionStart);
+            }}
+            onClick={(event) => {
+                const cursor = event.currentTarget.selectionStart;
+                onCursorChange?.(cursor);
+                if (showSuggestions) {
+                    const trigger = detectPathTrigger(event.currentTarget.value, cursor);
+                    onTriggerChange(trigger?.query ?? null);
+                }
+            }}
+            onKeyUp={(event) => {
+                onCursorChange?.(event.currentTarget.selectionStart);
             }}
             onCompositionStart={() => {
                 isComposingRef.current = true;
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={(event) => {
                 isComposingRef.current = false;
+                lastCompositionEndAtRef.current = event.timeStamp;
                 // The committed composition is one atomic undo step; following
                 // input starts a fresh group.
                 undoModel.closeGroup();
@@ -328,10 +365,39 @@ export const ComposerTextarea = forwardRef<ComposerTextareaHandle, ComposerTexta
                     redo();
                     return;
                 }
+                const isWebKitPostCompositionEnter = !isComposingRef.current
+                    && !event.nativeEvent.isComposing
+                    && (
+                        event.keyCode === 229
+                        || (
+                            lastCompositionEndAtRef.current !== null
+                            && Math.abs(event.timeStamp - lastCompositionEndAtRef.current) < 50
+                        )
+                    );
+                const isImeActive = isComposingRef.current
+                    || event.nativeEvent.isComposing
+                    || isWebKitPostCompositionEnter;
+                if (isImeActive && (event.key === 'Enter' || event.key === 'Tab')) {
+                    if (isWebKitPostCompositionEnter && event.key === 'Enter') {
+                        event.preventDefault();
+                    }
+                    return;
+                }
                 if (showSuggestions && suggestions.length > 0) {
+                    if (event.key === 'ArrowDown') {
+                        event.preventDefault();
+                        onMoveSuggestionSelection?.(1);
+                        return;
+                    }
+                    if (event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        onMoveSuggestionSelection?.(-1);
+                        return;
+                    }
                     if (event.key === 'Enter' || event.key === 'Tab') {
                         event.preventDefault();
-                        onSelectSuggestion(suggestions[selectedSuggestionIndex]);
+                        const boundedIndex = Math.max(0, Math.min(selectedSuggestionIndex, suggestions.length - 1));
+                        onSelectSuggestion(suggestions[boundedIndex]);
                         return;
                     }
                     if (event.key === 'Escape') {

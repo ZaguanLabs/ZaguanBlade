@@ -147,7 +147,8 @@
       "imageEmpty": "La imagen está vacía.",
       "imageTooLarge": "Imagen demasiado grande ({{sizeMb}} MB). Máximo {{limitMb}} MB. Prueba con una imagen más pequeña.",
       "missingMimeType": "Falta el tipo MIME de la imagen.",
-      "unsupportedType": "Tipo de imagen no compatible ({{mimeType}})."
+      "unsupportedType": "Tipo de imagen no compatible ({{mimeType}}).",
+      "invalidImage": "No se ha podido decodificar la imagen."
     },
     "mcpResources": {
       "title": "Adjuntar recurso MCP",
@@ -1570,6 +1571,7 @@
       "decline": "Rechazar",
       "cancel": "Cancelar",
       "none": "Ninguno",
+      "selectOption": "Selecciona una opción…",
       "invalid": "Revisa este campo.",
       "dateTimeFormat": "Por ejemplo, 2026-10-17T14:30:00Z"
     },

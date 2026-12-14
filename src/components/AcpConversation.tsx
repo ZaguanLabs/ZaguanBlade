@@ -247,7 +247,7 @@ export function AcpConversationView({ chat, busy, error, signIn, send, cancel, a
                 aria-label={t('chat.agent.placeholder', { name })} placeholder={t('chat.agent.placeholder', { name })}
                 className="w-full resize-y rounded border border-(--border-default) bg-(--bg-app) px-2 py-1.5 text-sm text-(--fg-primary) disabled:opacity-50"
                 onKeyDown={event => {
-                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); submit(); }
                 }} />
             <div className="flex flex-wrap justify-end gap-2">
                 {imagesOffered && live ? <button type="button" className={`${buttonClass} mr-auto`} disabled={busy}

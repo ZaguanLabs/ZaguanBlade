@@ -78,6 +78,13 @@ test('hydration initializes the display order and lookups together, including le
     assert.deepEqual(store.getState().messageOrder, ['User-0', 'a1']);
     assert.equal(store.getMessageById('User-0')?.content, 'hello');
     assert.equal(store.getMessageIndexById('a1'), 1);
+
+    // Prepending an anonymous older row must not collide with existing fallback keys.
+    const existing = store.getState().messages;
+    store.setMessages([{ role: 'User', content: 'older' }, ...existing]);
+    assert.deepEqual(store.getState().messageOrder, ['User-1', 'User-0', 'a1']);
+    assert.equal(store.getMessageById('User-0')?.content, 'hello');
+    assert.equal(store.getMessageById('User-1')?.content, 'older');
 });
 
 test('targeted updates drop obsolete tool owners and notify both sides of an ID change', () => {

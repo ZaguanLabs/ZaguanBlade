@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { BladeDispatcher } from '../services/blade';
 import { subscribeBladeNestedEventType, waitForBladeEvent } from '../services/bladeEvents';
@@ -6,6 +6,30 @@ import type { ConversationSummary, HistoryMessage } from '../types/blade';
 import type { ChatMessage } from '../types/chat';
 import { ensureMessagesHaveBlocks } from '../utils/messageBlocks';
 import { formatUnknownBackendError } from '../utils/backendErrors';
+
+interface ActiveConversationMetadata {
+    id: string;
+    message_count: number;
+}
+
+async function isLocalStorageMode(): Promise<boolean> {
+    try {
+        const isLocalActive = await invoke<boolean>('is_local_model_active').catch(() => false);
+        if (isLocalActive) {
+            return true;
+        }
+        const workspacePath = await invoke<string | null>('get_current_workspace').catch(() => null);
+        if (workspacePath) {
+            const settings = await invoke<any>('load_project_settings', { projectPath: workspacePath });
+            if (settings?.storage?.mode === 'local') {
+                return true;
+            }
+        }
+    } catch (e) {
+        console.warn('[useHistory] Failed to load settings, defaulting to server mode', e);
+    }
+    return false;
+}
 
 function mapHistoryRole(role: string): ChatMessage['role'] {
     if (role === 'User' || role === 'user') return 'User';
@@ -64,6 +88,7 @@ export function useHistory() {
     const [error, setError] = useState<string | null>(null);
     const [localPageCursor, setLocalPageCursor] = useState<LocalPageCursor | null>(null);
     const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+    const paginationEpochRef = useRef(0);
 
     // Listen for History Events from backend
     useEffect(() => {
@@ -110,24 +135,7 @@ export function useHistory() {
             setLoading(true);
             setError(null);
 
-            // Check storage mode settings
-            let useLocal = false;
-            try {
-                const isLocalActive = await invoke<boolean>('is_local_model_active').catch(() => false);
-                if (isLocalActive) {
-                    useLocal = true;
-                } else {
-                    const workspacePath = await invoke<string | null>('get_current_workspace').catch(() => null);
-                    if (workspacePath) {
-                        const settings = await invoke<any>('load_project_settings', { projectPath: workspacePath });
-                        if (settings?.storage?.mode === 'local') {
-                            useLocal = true;
-                        }
-                    }
-                }
-            } catch (e) {
-                console.warn('[useHistory] Failed to load settings, defaulting to server mode', e);
-            }
+            const useLocal = await isLocalStorageMode();
 
             if (useLocal) {
                 console.debug('[useHistory] Loading conversations from LOCAL storage');
@@ -165,39 +173,68 @@ export function useHistory() {
         }
     }, []);
 
-    const loadConversation = useCallback(async (sessionId: string): Promise<ChatMessage[]> => {
-        let useLocal = false;
-        try {
-            const isLocalActive = await invoke<boolean>('is_local_model_active').catch(() => false);
-            if (isLocalActive) {
-                useLocal = true;
-            } else {
-                const currentPath = await invoke<string | null>('get_current_workspace');
-                if (currentPath) {
-                    const settings = await invoke<any>('load_project_settings', { projectPath: currentPath });
-                    if (settings?.storage?.mode === 'local') {
-                        useLocal = true;
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn('Failed to check usage mode in loadConversation', e);
+    const resetPagination = useCallback(() => {
+        paginationEpochRef.current += 1;
+        setLocalPageCursor(null);
+        setLoadingOlderMessages(false);
+    }, []);
+
+    const initializePagination = useCallback(async (loadedCount = LOCAL_HISTORY_PAGE_SIZE) => {
+        const epoch = ++paginationEpochRef.current;
+        if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+            setLocalPageCursor(null);
+            return;
         }
+        try {
+            const useLocal = await isLocalStorageMode();
+            if (epoch !== paginationEpochRef.current) return;
+            if (!useLocal) {
+                setLocalPageCursor(null);
+                return;
+            }
+            const meta = await invoke<ActiveConversationMetadata>('get_conversation_metadata');
+            if (epoch !== paginationEpochRef.current) return;
+            const total = meta?.message_count ?? 0;
+            const tailWindow = Math.max(1, Math.min(loadedCount, LOCAL_HISTORY_PAGE_SIZE));
+            const offset = Math.max(0, total - tailWindow);
+            if (meta?.id && offset > 0) {
+                setLocalPageCursor({
+                    conversationId: meta.id,
+                    offset,
+                    total,
+                });
+            } else {
+                setLocalPageCursor(null);
+            }
+        } catch {
+            if (epoch === paginationEpochRef.current) {
+                setLocalPageCursor(null);
+            }
+        }
+    }, []);
+
+    const loadConversation = useCallback(async (sessionId: string): Promise<ChatMessage[]> => {
+        const epoch = ++paginationEpochRef.current;
+        const useLocal = await isLocalStorageMode();
 
         setLoading(true);
         setError(null);
         try {
             if (useLocal) {
                 const page = await invoke<LocalConversationPage>('load_conversation', { id: sessionId });
-                setLocalPageCursor({
-                    conversationId: sessionId,
-                    offset: page.offset,
-                    total: page.total,
-                });
+                if (epoch === paginationEpochRef.current) {
+                    setLocalPageCursor({
+                        conversationId: sessionId,
+                        offset: page.offset,
+                        total: page.total,
+                    });
+                }
                 return ensureMessagesHaveBlocks(page.messages.map(mapHistoryMessage));
             }
 
-            setLocalPageCursor(null);
+            if (epoch === paginationEpochRef.current) {
+                setLocalPageCursor(null);
+            }
             const event = await waitForBladeEvent((envelope) => (
                 envelope.event.type === 'History'
                 && envelope.event.payload.type === 'ConversationLoaded'
@@ -230,24 +267,33 @@ export function useHistory() {
             return [];
         }
 
+        const epoch = paginationEpochRef.current;
+        const cursor = localPageCursor;
         setLoadingOlderMessages(true);
         try {
             const page = await invoke<LocalConversationPage>('load_conversation_page', {
-                id: localPageCursor.conversationId,
-                before: localPageCursor.offset,
+                id: cursor.conversationId,
+                before: cursor.offset,
                 limit: LOCAL_HISTORY_PAGE_SIZE,
             });
+            if (epoch !== paginationEpochRef.current) {
+                return [];
+            }
             setLocalPageCursor((current) => current
-                && current.conversationId === localPageCursor.conversationId
+                && current.conversationId === cursor.conversationId
                 ? { ...current, offset: page.offset, total: page.total }
                 : current);
             return ensureMessagesHaveBlocks(page.messages.map(mapHistoryMessage));
         } catch (e) {
-            console.error('[useHistory] Failed to load older messages:', e);
-            setError(formatUnknownBackendError(e));
+            if (epoch === paginationEpochRef.current) {
+                console.error('[useHistory] Failed to load older messages:', e);
+                setError(formatUnknownBackendError(e));
+            }
             throw e;
         } finally {
-            setLoadingOlderMessages(false);
+            if (epoch === paginationEpochRef.current) {
+                setLoadingOlderMessages(false);
+            }
         }
     }, [loadingOlderMessages, localPageCursor]);
 
@@ -258,6 +304,8 @@ export function useHistory() {
         fetchConversations,
         loadConversation,
         loadOlderMessages,
+        resetPagination,
+        initializePagination,
         hasOlderMessages: (localPageCursor?.offset ?? 0) > 0,
         loadingOlderMessages,
     };

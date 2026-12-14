@@ -11,7 +11,8 @@ export const MentionSuggestions: React.FC<{
     suggestions: ComposerSuggestion[];
     selectedIndex: number;
     onSelect: (suggestion: ComposerSuggestion) => void;
-}> = ({ suggestions, selectedIndex, onSelect }) => {
+    onHighlight?: (index: number) => void;
+}> = ({ suggestions, selectedIndex, onSelect, onHighlight }) => {
     const { t } = useTranslation();
 
     if (suggestions.length === 0) {
@@ -34,6 +35,8 @@ export const MentionSuggestions: React.FC<{
                             type="button"
                             role="option"
                             aria-selected={isSelected}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onMouseEnter={() => onHighlight?.(index)}
                             onClick={() => onSelect(suggestion)}
                             className={`flex w-full items-center gap-2 px-2 py-1.5 text-left ${isSelected ? 'bg-(--accent-ai)/15 text-(--fg-primary)' : 'text-(--fg-secondary) hover:bg-(--bg-surface-hover)'}`}
                         >
@@ -51,6 +54,8 @@ export const MentionSuggestions: React.FC<{
                         type="button"
                         role="option"
                         aria-selected={isSelected}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onMouseEnter={() => onHighlight?.(index)}
                         onClick={() => onSelect(suggestion)}
                         className={`flex w-full items-center gap-2 px-2 py-1.5 text-left ${isSelected ? 'bg-(--accent-ai)/15 text-(--fg-primary)' : 'text-(--fg-secondary) hover:bg-(--bg-surface-hover)'}`}
                     >

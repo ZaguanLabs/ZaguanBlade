@@ -29,6 +29,49 @@ export function initialValues(fields: McpElicitationField[]): Record<string, Fie
     }));
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return date.getUTCFullYear() === year
+        && date.getUTCMonth() === month - 1
+        && date.getUTCDate() === day;
+}
+
+function isValidTextFormat(format: 'email' | 'uri' | 'date' | 'date-time', value: string): boolean {
+    switch (format) {
+        case 'email': {
+            if (/\s/.test(value)) return false;
+            const parts = value.split('@');
+            if (parts.length !== 2) return false;
+            const [user, domain] = parts;
+            return user.length > 0 && domain.includes('.') && !domain.startsWith('.') && !domain.endsWith('.');
+        }
+        case 'uri': {
+            try {
+                new URL(value);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        case 'date': {
+            const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+            if (!match) return false;
+            return isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
+        }
+        case 'date-time': {
+            const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(value);
+            if (!match) return false;
+            const hour = Number(match[4]);
+            const minute = Number(match[5]);
+            const second = Number(match[6]);
+            if (hour > 23 || minute > 59 || second > 60) return false;
+            if (!isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) return false;
+            return Number.isFinite(Date.parse(value));
+        }
+    }
+}
+
 /** Content for an accept, or the names of fields that are missing or invalid.
  * Empty optional fields are omitted. The backend validates again. */
 export function elicitationContent(fields: McpElicitationField[], values: Record<string, FieldValue>):
@@ -37,7 +80,10 @@ export function elicitationContent(fields: McpElicitationField[], values: Record
     const invalid: string[] = [];
     for (const field of fields) {
         const value = values[field.name];
-        const empty = value === '' || value === undefined || (Array.isArray(value) && value.length === 0 && field.kind === 'choice' && !field.min_items);
+        const isEmptyArray = Array.isArray(value) && value.length === 0;
+        const empty = value === ''
+            || value === undefined
+            || (isEmptyArray && (!field.required || field.kind !== 'choice' || field.min_items !== 0));
         if (field.kind !== 'boolean' && empty) {
             if (field.required) invalid.push(field.name);
             continue;
@@ -46,7 +92,11 @@ export function elicitationContent(fields: McpElicitationField[], values: Record
             case 'text': {
                 const text = String(value);
                 const length = [...text].length;
-                if (length > field.max_length || (field.min_length !== null && length < field.min_length)) invalid.push(field.name);
+                if (
+                    length > field.max_length
+                    || (field.min_length !== null && length < field.min_length)
+                    || (field.format !== null && !isValidTextFormat(field.format, text))
+                ) invalid.push(field.name);
                 else content[field.name] = text;
                 break;
             }
@@ -61,9 +111,22 @@ export function elicitationContent(fields: McpElicitationField[], values: Record
                 content[field.name] = value === true;
                 break;
             case 'choice': {
-                const items = Array.isArray(value) ? value : [value];
-                if (field.multiple && ((field.min_items !== null && items.length < field.min_items) || (field.max_items !== null && items.length > field.max_items))) invalid.push(field.name);
-                else content[field.name] = field.multiple ? items : items[0];
+                const items = Array.isArray(value) ? value : [String(value)];
+                const allowed = new Set(field.options.map(option => option.value));
+                if (field.multiple) {
+                    const unique = new Set(items);
+                    if (
+                        unique.size !== items.length
+                        || items.some(item => !allowed.has(item))
+                        || (field.min_items !== null && items.length < field.min_items)
+                        || (field.max_items !== null && items.length > field.max_items)
+                    ) invalid.push(field.name);
+                    else content[field.name] = items;
+                } else if (!allowed.has(items[0])) {
+                    invalid.push(field.name);
+                } else {
+                    content[field.name] = items[0];
+                }
                 break;
             }
         }

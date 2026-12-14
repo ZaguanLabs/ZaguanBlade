@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { integrationProbeErrorKey } from '../utils/integrationProbe';
 import type { McpElicitation } from '../utils/mcpElicitation';
 import { ElicitationCard, type ElicitationAnswer } from './McpElicitation';
+import { useChatLoading } from '../chat/store/chatStore';
 
 export interface McpTurnState {
     turn_id: string;
@@ -23,7 +24,7 @@ export function McpTurnView({ state, busy, error, respond, answer }: {
 }) {
     const { t } = useTranslation();
     const elicitations = state.elicitations ?? [];
-    if (!state.available && !state.excluded.length && !state.blocked && !error && !elicitations.length) return null;
+    if (!state.available && !state.excluded.length && !state.blocked && !error && !state.pending.length && !elicitations.length) return null;
     return <section aria-label={t('mcpChat.title')} className="max-h-[45%] shrink-0 overflow-auto border-b border-(--border-default) px-4 py-2 text-xs text-(--fg-secondary)">
         <details open={state.excluded.length > 0 || undefined}>
             <summary className="cursor-pointer">{t('mcpChat.catalog', { count: state.available, limit: state.limit })}</summary>
@@ -31,7 +32,7 @@ export function McpTurnView({ state, busy, error, respond, answer }: {
             {state.excluded.map((tool, index) => <p key={index}>{tool.server_name} / {tool.tool_name}: {t(`mcpChat.excluded.${tool.reason}`)}</p>)}
         </details>
         {state.blocked && <p role="status" className="mt-2">{t(`mcpChat.blocked.${state.blocked}`)}</p>}
-        {error && <p role="alert" className="mt-2 text-(--status-error)">{t(error)}</p>}
+        {error && <p role="alert" className="mt-2 text-(--state-danger)">{t(error)}</p>}
         {state.pending.map(review => <div key={review.request_id} role="alertdialog" aria-label={t('mcpChat.approval', { server: review.server_name, tool: review.tool_name })} className="mt-3 rounded border border-(--accent-ai) p-3">
             <p className="font-medium text-(--fg-primary)">{t('mcpChat.approval', { server: review.server_name, tool: review.tool_name })}</p>
             <p className="my-2">{t('mcpChat.approvalHelp')}</p>
@@ -49,54 +50,107 @@ export function McpTurnView({ state, busy, error, respond, answer }: {
     </section>;
 }
 export function McpTurnPanel({ workspaceRoot }: { workspaceRoot?: string | null }) {
+    const chatLoading = useChatLoading();
     const [state, setState] = useState<McpTurnState | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const epoch = useRef(0);
     const currentTurn = useRef<string | null>(null);
+    const hasActiveState = state !== null;
+    const shouldPoll = Boolean(workspaceRoot) && (chatLoading || hasActiveState);
+
     useEffect(() => {
-        let disposed = false;
-        let timer: ReturnType<typeof setTimeout>;
         epoch.current += 1;
         currentTurn.current = null;
-        setState(null); setError(null); setBusy(false);
+        setState(null);
+        setError(null);
+        setBusy(false);
+    }, [workspaceRoot]);
+
+    useEffect(() => {
+        if (!workspaceRoot) return;
+        let disposed = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const scheduleNext = () => {
+            if (disposed || !shouldPoll) return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            timer = setTimeout(() => void poll(), 750);
+        };
+
         const poll = async () => {
+            if (disposed) return;
+            const started = epoch.current;
             try {
                 const next = await invoke<McpTurnState | null>('get_mcp_turn_state');
-                if (!disposed) {
+                if (!disposed && started === epoch.current) {
                     if (currentTurn.current !== (next?.turn_id ?? null)) {
                         epoch.current += 1;
                         currentTurn.current = next?.turn_id ?? null;
-                        setError(null); setBusy(false);
+                        setError(null);
+                        setBusy(false);
                     }
                     setState(next);
                 }
             } catch {
-                if (!disposed) { setState(null); currentTurn.current = null; epoch.current += 1; }
-            } finally { if (!disposed) timer = setTimeout(poll, 750); }
+                if (!disposed && started === epoch.current) {
+                    setState(null);
+                    currentTurn.current = null;
+                    epoch.current += 1;
+                }
+            } finally {
+                scheduleNext();
+            }
         };
-        if (workspaceRoot) void poll();
-        return () => { disposed = true; epoch.current += 1; clearTimeout(timer); };
-    }, [workspaceRoot]);
+
+        const handleVisibility = () => {
+            if (disposed) return;
+            if (document.visibilityState === 'visible' && shouldPoll) {
+                clearTimeout(timer);
+                void poll();
+            } else {
+                clearTimeout(timer);
+            }
+        };
+
+        if (shouldPoll || currentTurn.current !== null) {
+            void poll();
+        }
+        document.addEventListener('visibilitychange', handleVisibility);
+        return () => {
+            disposed = true;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+        };
+    }, [shouldPoll, workspaceRoot]);
+
     const respond = async (requestId: string, allow: boolean) => {
         if (!state || busy) return;
+        epoch.current += 1;
         const generation = epoch.current;
         setBusy(true); setError(null);
         try {
             await invoke('respond_mcp_tool_call', { turnId: state.turn_id, requestId, allow });
-            if (epoch.current === generation) setState(previous => previous && ({ ...previous, pending: previous.pending.filter(review => review.request_id !== requestId) }));
+            if (epoch.current === generation) {
+                epoch.current += 1;
+                setState(previous => previous && ({ ...previous, pending: previous.pending.filter(review => review.request_id !== requestId) }));
+            }
         } catch (failure) { if (epoch.current === generation) setError(integrationProbeErrorKey(failure)); }
-        finally { if (epoch.current === generation) setBusy(false); }
+        finally { if (epoch.current === generation || epoch.current === generation + 1) setBusy(false); }
     };
     const answer = async (requestId: string, choice: ElicitationAnswer, content?: Record<string, unknown>) => {
         if (!state || busy) return;
+        epoch.current += 1;
         const generation = epoch.current;
         setBusy(true); setError(null);
         try {
             await invoke('respond_mcp_elicitation', { turnId: state.turn_id, requestId, answer: choice, content: content ?? null });
-            if (epoch.current === generation) setState(previous => previous && ({ ...previous, elicitations: (previous.elicitations ?? []).filter(request => request.request_id !== requestId) }));
+            if (epoch.current === generation) {
+                epoch.current += 1;
+                setState(previous => previous && ({ ...previous, elicitations: (previous.elicitations ?? []).filter(request => request.request_id !== requestId) }));
+            }
         } catch (failure) { if (epoch.current === generation) setError(integrationProbeErrorKey(failure)); }
-        finally { if (epoch.current === generation) setBusy(false); }
+        finally { if (epoch.current === generation || epoch.current === generation + 1) setBusy(false); }
     };
     return state && <McpTurnView state={state} busy={busy} error={error} respond={respond} answer={answer} />;
 }

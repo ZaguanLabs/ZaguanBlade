@@ -65,4 +65,33 @@ describe('createIncrementalMarkdownBlockParser', () => {
         const edited = 'Edited first paragraph.\n\nSecond paragraph.';
         assert.deepEqual(parseIncrementally(edited), parseMarkdownIntoBlocks(edited));
     });
+
+    test('normalizes CRLF line endings so incremental prefix reuse still applies', () => {
+        const parsedInputs: string[] = [];
+        const parseIncrementally = createIncrementalMarkdownBlockParser((markdown) => {
+            parsedInputs.push(markdown);
+            return parseMarkdownIntoBlocks(markdown);
+        });
+
+        parseIncrementally('First paragraph.\r\n\r\nGrowing');
+        parseIncrementally('First paragraph.\r\n\r\nGrowing more.');
+
+        assert.equal(parsedInputs[0], 'First paragraph.\n\nGrowing');
+        assert.equal(parsedInputs[1], 'Growing more.');
+    });
+
+    test('merges blocks when a reference-style link or footnote definition arrives and clears cache on reset', () => {
+        const parseIncrementally = createIncrementalMarkdownBlockParser(parseMarkdownIntoBlocks);
+        const beforeDef = parseIncrementally('See [example][1].\n\nSecond paragraph.');
+        assert.equal(beforeDef.length, 2);
+
+        const withDef = parseIncrementally('See [example][1].\n\nSecond paragraph.\n\n[1]: https://example.com');
+        assert.deepEqual(withDef, ['See [example][1].\n\nSecond paragraph.\n\n[1]: https://example.com']);
+
+        parseIncrementally.reset();
+        assert.deepEqual(
+            parseIncrementally('Fresh paragraph.\n\nTail.'),
+            parseMarkdownIntoBlocks('Fresh paragraph.\n\nTail.'),
+        );
+    });
 });

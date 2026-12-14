@@ -4,6 +4,7 @@ import { readFile } from '@tauri-apps/plugin-fs';
 import i18n from '../../i18n';
 import type { ImageAttachment } from '../../types/chat';
 import {
+    bytesToDataUrl,
     createThumbnailDataUrl,
     extractBase64FromDataUrl,
     extractMimeTypeFromDataUrl,
@@ -67,18 +68,23 @@ export function useComposerAttachments(options: {
         }
 
         const next: ImageAttachment[] = [];
+        let lastError: string | null = null;
         for (const file of files.filter(isImageLike)) {
             try {
+                const sizeError = validateImageByteLength(file.size);
+                if (sizeError) {
+                    throw new Error(sizeError);
+                }
                 next.push(await attachmentFromDataUrl(await fileToDataUrl(file), file.name || 'image.png'));
             } catch (error) {
-                setAttachmentError(error instanceof Error ? error.message : String(error));
+                lastError = error instanceof Error ? error.message : String(error);
             }
         }
 
         if (next.length > 0) {
             setAttachments((current) => [...current, ...next]);
-            setAttachmentError(null);
         }
+        setAttachmentError(lastError);
     }, [options.disabledImages, options.disabledReason]);
 
     const appendCapture = useCallback(async (result: { data: string; mime_type: string }, name: string) => {
@@ -130,25 +136,39 @@ export function useComposerAttachments(options: {
 
         const paths = Array.isArray(selected) ? selected : [selected];
         const next: ImageAttachment[] = [];
+        let lastError: string | null = null;
         for (const path of paths) {
             try {
-                const bytes = await readFile(path);
                 const ext = path.split('.').pop()?.toLowerCase() || 'png';
                 const mimeType = MIME_BY_EXT[ext] || 'image/png';
-                const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join('');
-                next.push(await attachmentFromDataUrl(`data:${mimeType};base64,${btoa(binary)}`, path.split(/[/\\]/).pop() || 'image.png'));
+                const mimeError = validateImageMimeType(mimeType);
+                if (mimeError) {
+                    throw new Error(mimeError);
+                }
+                const bytes = await readFile(path);
+                const sizeError = validateImageByteLength(bytes.byteLength);
+                if (sizeError) {
+                    throw new Error(sizeError);
+                }
+                const dataUrl = await bytesToDataUrl(bytes, mimeType);
+                next.push(await attachmentFromDataUrl(dataUrl, path.split(/[/\\]/).pop() || 'image.png'));
             } catch (error) {
-                setAttachmentError(error instanceof Error ? error.message : String(error));
+                lastError = error instanceof Error ? error.message : String(error);
             }
         }
         if (next.length > 0) {
             setAttachments((current) => [...current, ...next]);
-            setAttachmentError(null);
         }
+        setAttachmentError(lastError);
     }, [options.disabledImages, options.disabledReason]);
 
     const removeAttachment = useCallback((id: string) => {
         setAttachments((current) => current.filter((attachment) => attachment.id !== id));
+    }, []);
+
+    const replaceAttachments = useCallback((next: ImageAttachment[]) => {
+        setAttachments(next);
+        setAttachmentError(null);
     }, []);
 
     const clearAttachments = useCallback(() => {
@@ -164,6 +184,7 @@ export function useComposerAttachments(options: {
         appendDataUrl,
         uploadImages,
         removeAttachment,
+        replaceAttachments,
         clearAttachments,
         setAttachmentError,
     };

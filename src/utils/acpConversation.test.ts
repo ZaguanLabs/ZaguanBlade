@@ -139,3 +139,47 @@ test('stored turns keep the reports the agent made in them', () => {
     assert.deepEqual([turn.state, turn.stopReason, turn.truncated], ['ended', 'max_tokens', true]);
     assert.deepEqual([failed.state, failed.error], ['failed', 'agent_exited']);
 });
+
+test('startAgentChat hydrates live active turn, pending permissions/elicitations, terminals, and deduplicates in-flight prompt', () => {
+    const history = storedTurns([
+        { role: 'User', content: 'Earlier' },
+        { role: 'Assistant', content: 'Done' },
+        { role: 'User', content: 'Run checks' },
+    ]);
+    const liveStatus: AcpAgentStatus = {
+        ...status,
+        live_state: {
+            active_turn: {
+                turn: 2,
+                prompt: 'Run checks',
+                text: 'Running...',
+                thoughts: 'Checking tests',
+                tools: [call('t1', 'in_progress')],
+                omitted_tools: 0,
+                plan: [],
+                files: [{ path: '/w/src/lib.rs', refused: null }],
+                terminals: ['term-1'],
+                omitted_terminals: 0,
+                truncated: false,
+            },
+            permissions: [{ request_id: 'p1', tool_call: call('t1', 'pending'), options: [{ id: 'yes', name: 'Allow', kind: 'allow_once' }] }],
+            elicitations: [{ request_id: 'e1', message: 'Confirm?', tool_call_id: null, mode: 'url', url: 'https://example.com', host: 'example.com' }],
+            terminals: [{ id: 'term-1', command: 'cargo test', cwd: '/w', output: 'ok', truncated: false, exit: null, released: false }],
+            title: 'CI Fix',
+            usage: { used: 1200, size: 128000 },
+        },
+    };
+    const chat = startAgentChat(liveStatus, history);
+    assert.equal(chat.turns.length, 2);
+    assert.equal(chat.turns[0].prompt, 'Earlier');
+    assert.equal(chat.turns[0].stored, true);
+    assert.equal(chat.turns[1].turn, 2);
+    assert.equal(chat.turns[1].prompt, 'Run checks');
+    assert.equal(chat.turns[1].text, 'Running...');
+    assert.equal(chat.turns[1].state, 'running');
+    assert.deepEqual(chat.permissions.map(p => p.request_id), ['p1']);
+    assert.deepEqual(chat.elicitations.map(e => e.request_id), ['e1']);
+    assert.equal(chat.terminals['term-1']?.command, 'cargo test');
+    assert.equal(chat.title, 'CI Fix');
+    assert.deepEqual(chat.usage, { used: 1200, size: 128000 });
+});

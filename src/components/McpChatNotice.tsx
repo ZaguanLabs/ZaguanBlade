@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import type { IntegrationConfigSnapshot, IntegrationDefinition, McpConnectionStatus } from '../types/integrations';
 import { useMcpConnections } from '../hooks/useMcpConnections';
+import { listenSafe } from '../services/tauriEvents';
 
 export type McpChatNoticeState = { kind: 'not_connected'; names: string[] } | null;
 
@@ -37,19 +38,30 @@ export function McpChatNoticeView({ notice, onOpenSettings, onDismiss }: { notic
 
 /** Tells the user before they send when MCP tools won't reach the model. */
 export function McpChatNotice({ workspaceRoot, provider }: { workspaceRoot?: string | null; provider?: string }) {
-    const live = useMcpConnections(workspaceRoot);
     const [entries, setEntries] = useState<IntegrationDefinition[]>([]);
     const [dismissed, setDismissed] = useState<string | null>(null);
+    const hasEnabledMcp = entries.some(entry => entry.enabled && entry.connection.protocol === 'mcp');
+    const live = useMcpConnections(workspaceRoot, { enabled: hasEnabledMcp && Boolean(provider) });
     useEffect(() => {
         let disposed = false;
         const load = () => invoke<IntegrationConfigSnapshot>('get_integration_settings')
             .then(snapshot => { if (!disposed) setEntries(snapshot.config.entries); })
             .catch(() => { if (!disposed) setEntries([]); });
         void load();
-        const timer = setInterval(() => void load(), 5000);
-        return () => { disposed = true; clearInterval(timer); };
-    }, []);
-    if (live.phase !== 'ready') return null;
+        const unlisten = listenSafe('integration-settings-changed', () => { void load(); });
+        const handleVisibility = () => {
+            if (document.visibilityState === 'visible') {
+                void load();
+            }
+        };
+        document.addEventListener('visibilitychange', handleVisibility);
+        return () => {
+            disposed = true;
+            unlisten();
+            document.removeEventListener('visibilitychange', handleVisibility);
+        };
+    }, [workspaceRoot]);
+    if (!hasEnabledMcp || live.phase !== 'ready') return null;
     const notice = mcpChatNotice(entries, live.statuses, provider);
     const key = JSON.stringify(notice);
     if (!notice || dismissed === key) return null;

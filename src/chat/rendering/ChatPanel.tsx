@@ -403,12 +403,20 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
     const {
         loadConversation,
         loadOlderMessages,
+        resetPagination,
+        initializePagination,
         hasOlderMessages,
         loadingOlderMessages,
     } = useHistory();
     const { stopCommandExecution } = useCommandExecution();
     const agent = useAcpConversation();
     const { detach: detachAgent, attach: attachAgent, sync: syncAgent } = agent;
+
+    useEffect(() => {
+        resetPagination();
+        void initializePagination();
+        void syncAgent();
+    }, [initializePagination, projectId, resetPagination, syncAgent, workspaceRoot]);
 
     const loadOlder = useCallback(async () => {
         const olderMessages = await loadOlderMessages();
@@ -422,16 +430,18 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
     }, [loadOlder]);
 
     const handleNewConversation = useCallback(() => {
+        resetPagination();
         detachAgent();
         onNewConversation();
         setActiveTab('chat');
-    }, [detachAgent, onNewConversation]);
+    }, [detachAgent, onNewConversation, resetPagination]);
 
     const handleAgentStarted = useCallback((status: Parameters<typeof attachAgent>[0]) => {
+        resetPagination();
         attachAgent(status);
         onLoadConversation([]);
         setActiveTab('chat');
-    }, [attachAgent, onLoadConversation]);
+    }, [attachAgent, onLoadConversation, resetPagination]);
 
     const handleAgentReconnected = useCallback((status: Parameters<typeof attachAgent>[0]) => {
         attachAgent(status, storedTurns(chatStore.getState().messages));
@@ -494,6 +504,7 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
 
             {activeTab === 'chat' && agent.chat ? (
                 <AcpConversationView
+                    key={agent.chat.status.conversation_id}
                     chat={agent.chat}
                     busy={agent.busy}
                     error={agent.error}

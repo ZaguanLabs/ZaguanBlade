@@ -34,7 +34,9 @@ function FieldInput({ field, value, onChange, invalid }: { field: McpElicitation
         {label}{help}
         {field.kind === 'choice'
             ? <select id={id} className={inputClass} value={String(value)} onChange={event => onChange(event.target.value)}>
-                {!field.required ? <option value="">{t('mcpChat.elicitation.none')}</option> : null}
+                {field.required
+                    ? <option value="" disabled>{t('mcpChat.elicitation.selectOption')}</option>
+                    : <option value="">{t('mcpChat.elicitation.none')}</option>}
                 {field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
             </select>
             : <input id={id} className={inputClass} value={String(value)} spellCheck={false}
@@ -59,10 +61,11 @@ export function ElicitationCard({ request, title, help, urlHelp, busy, respond }
     respond: (answer: ElicitationAnswer, content?: Record<string, unknown>) => void;
 }) {
     const { t } = useTranslation();
+    const formId = useId();
     const [values, setValues] = useState(() => request.mode === 'form' ? initialValues(request.fields) : {});
     const [invalid, setInvalid] = useState<string[]>([]);
     const submit = () => {
-        if (request.mode !== 'form') return;
+        if (busy || request.mode !== 'form') return;
         const result = elicitationContent(request.fields, values);
         setInvalid(result.invalid);
         if (!result.invalid.length) respond('accept', result.content);
@@ -73,7 +76,7 @@ export function ElicitationCard({ request, title, help, urlHelp, busy, respond }
         {request.mode === 'url' ? <>
             <p>{urlHelp}</p>
             <p className="break-all rounded bg-(--bg-app) p-2 font-mono">{request.url}</p>
-        </> : <form className="space-y-2" onSubmit={event => { event.preventDefault(); submit(); }}>
+        </> : <form id={formId} noValidate className="space-y-2" onSubmit={event => { event.preventDefault(); submit(); }}>
             {request.fields.map(field => <FieldInput key={field.name} field={field} value={values[field.name] ?? ''} invalid={invalid.includes(field.name)}
                 onChange={value => setValues(current => ({ ...current, [field.name]: value }))} />)}
         </form>}
@@ -81,9 +84,15 @@ export function ElicitationCard({ request, title, help, urlHelp, busy, respond }
         <div className="flex flex-wrap gap-2">
             <button type="button" className={buttonClass} disabled={busy} onClick={() => respond('cancel')}>{t('mcpChat.elicitation.cancel')}</button>
             <button type="button" className={buttonClass} disabled={busy} onClick={() => respond('decline')}>{t('mcpChat.elicitation.decline')}</button>
-            <button type="button" className={buttonClass} disabled={busy} onClick={() => request.mode === 'url' ? respond('accept') : submit()}>
-                {t(request.mode === 'url' ? 'mcpChat.elicitation.open' : 'mcpChat.elicitation.submit')}
-            </button>
+            {request.mode === 'url' ? (
+                <button type="button" className={buttonClass} disabled={busy} onClick={() => respond('accept')}>
+                    {t('mcpChat.elicitation.open')}
+                </button>
+            ) : (
+                <button type="submit" form={formId} className={buttonClass} disabled={busy}>
+                    {t('mcpChat.elicitation.submit')}
+                </button>
+            )}
         </div>
     </div>;
 }

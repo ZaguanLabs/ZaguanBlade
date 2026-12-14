@@ -4,17 +4,42 @@ import { useTranslation } from 'react-i18next';
 import { useSmoothWheelScroll } from '../hooks/useSmoothWheelScroll';
 
 const ORPHANED_ANSI_FINAL_BYTES = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K', 'S', 'T', 'f', 'h', 'l', 'm', 'n', 'r', 's', 'u']);
+const ORPHANED_SGR_RESET_PARAMS = new Set(['', '0', '39', '49']);
 
-function shouldStripOrphanedAnsi(params: string, letter: string): boolean {
+function shouldStripOrphanedAnsi(params: string, letter: string, rest: string): boolean {
     if (!ORPHANED_ANSI_FINAL_BYTES.has(letter)) {
         return false;
     }
 
     if (params.length === 0) {
-        return ['m', 'J', 'K', 'H', 'f'].includes(letter);
+        if (!['m', 'J', 'K', 'H', 'f'].includes(letter)) {
+            return false;
+        }
+        return !/^[A-Za-z]+\]/.test(rest);
     }
 
-    return /^[0-9;?]*$/.test(params);
+    if (!/^[0-9;?]*$/.test(params)) {
+        return false;
+    }
+
+    // Preserve bracketed durations/labels like "[12ms]", "[5s]", "[3m]", "[2h]".
+    if (letter === 'm') {
+        if (/^[A-Za-z]+\]/.test(rest)) {
+            return false;
+        }
+        if (rest.startsWith(']')) {
+            return params.includes(';') || ORPHANED_SGR_RESET_PARAMS.has(params);
+        }
+        return true;
+    }
+
+    // Non-SGR orphaned CSI sequences: allow DEC private mode (e.g. "[?25h") unless
+    // closed by a bracketed word, and otherwise reject matches followed by letters or "]".
+    if (params.startsWith('?')) {
+        return !/^[A-Za-z]*\]/.test(rest);
+    }
+
+    return !/^[A-Za-z\]]/.test(rest);
 }
 
 /**
@@ -34,8 +59,9 @@ export function stripAllAnsi(output: string): string {
     result = result.replace(/\x1b[\x20-\x7e]/g, '');
     // 2. Strip orphaned CSI bracket sequences where ESC byte is already gone
     //    These look like: [0m, [1m, [38;5;4m, [0;1m, [38;5;2m, [39;49m etc.
-    result = result.replace(/\[([0-9;?]*)([A-Za-z])/g, (match, params, letter) => {
-        if (shouldStripOrphanedAnsi(params, letter)) return '';
+    result = result.replace(/\[([0-9;?]*)([A-Za-z])/g, (match, params: string, letter: string, offset: number, whole: string) => {
+        const rest = whole.slice(offset + match.length);
+        if (shouldStripOrphanedAnsi(params, letter, rest)) return '';
         return match;
     });
     // 3. Strip any remaining bare ESC bytes

@@ -54,10 +54,6 @@ function areToolActivitiesEqual(a: ToolActivityState | null, b: ToolActivityStat
         && a.lastChunkAt === b.lastChunkAt;
 }
 
-function getMessageKey(message: ChatMessage, index: number): string {
-    return message.id || `${message.role}-${index}`;
-}
-
 function sameStringArray(a: string[], b: string[]): boolean {
     if (a === b) return true;
     if (a.length !== b.length) return false;
@@ -83,6 +79,8 @@ export class ChatStore {
     private messagesById = new Map<string, ChatMessage>();
     private messageIndexById = new Map<string, number>();
     private toolCallOwnerById = new Map<string, string>();
+    private fallbackKeys = new WeakMap<ChatMessage, string>();
+    private nextFallbackKeyIndex = 0;
     private sliceListeners = new Map<ChatStoreSlice, Set<() => void>>();
     private messageListeners = new Map<string, Set<() => void>>();
 
@@ -171,6 +169,18 @@ export class ChatStore {
         }
     }
 
+    private getMessageKey(message: ChatMessage): string {
+        if (message.id) {
+            return message.id;
+        }
+        let fallback = this.fallbackKeys.get(message);
+        if (!fallback) {
+            fallback = `${message.role}-${this.nextFallbackKeyIndex++}`;
+            this.fallbackKeys.set(message, fallback);
+        }
+        return fallback;
+    }
+
     private rebuildIndices(messages: ChatMessage[]): string[] {
         const nextOrder: string[] = new Array(messages.length);
         const nextById = new Map<string, ChatMessage>();
@@ -179,7 +189,7 @@ export class ChatStore {
 
         for (let i = 0; i < messages.length; i += 1) {
             const msg = messages[i];
-            const key = getMessageKey(msg, i);
+            const key = this.getMessageKey(msg);
             nextOrder[i] = key;
             nextById.set(key, msg);
             nextIndexById.set(key, i);
@@ -221,8 +231,13 @@ export class ChatStore {
         nextMessages[index] = next;
         // A renamed row or removed tool needs the same reconciliation as a
         // history replacement. Ordinary deltas keep both indices intact.
+        // Preserve an anonymous row's assigned fallback key across in-place updates
+        // when `id` remains absent, while still reconciling explicit ID changes.
+        if (!next.id && !current.id && !this.fallbackKeys.has(next)) {
+            this.fallbackKeys.set(next, id);
+        }
         const toolsChanged = next.tool_calls !== current.tool_calls;
-        if (getMessageKey(next, index) !== id || (toolsChanged && current.tool_calls?.some(
+        if (this.getMessageKey(next) !== id || (toolsChanged && current.tool_calls?.some(
             (tool, i) => tool.id !== next.tool_calls?.[i]?.id,
         ))) {
             this.setMessages(nextMessages);

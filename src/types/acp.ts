@@ -1,5 +1,6 @@
 import type { AcpForwardingView } from './integrations';
 import type { ElicitationRequest } from '../utils/mcpElicitation';
+import type { ChatImage } from './chat';
 /** Mirrors `integrations::acp_session` and `agent_sessions` (snake_case on the wire). */
 
 export interface AcpAuthMethod {
@@ -55,6 +56,30 @@ export type AcpConfigChange =
     | { type: 'boolean'; config_id: string; value: boolean }
     | { type: 'mode'; mode_id: string };
 
+export interface AcpActiveTurnSnapshot {
+    turn: number;
+    prompt: string;
+    images?: ChatImage[];
+    text: string;
+    thoughts: string;
+    tools: AcpToolCall[];
+    omitted_tools: number;
+    plan: AcpPlanEntry[];
+    files: Array<{ path: string; refused: AcpFileRefusal | null }>;
+    terminals: string[];
+    omitted_terminals: number;
+    truncated: boolean;
+}
+
+export interface AcpLiveSessionSnapshot {
+    active_turn: AcpActiveTurnSnapshot | null;
+    permissions: AcpPermission[];
+    elicitations: AcpElicitation[];
+    terminals: AcpTerminal[];
+    title: string | null;
+    usage: { used: number; size: number } | null;
+}
+
 export interface AcpAgentStatus {
     conversation_id: string;
     integration_id: string;
@@ -66,6 +91,8 @@ export interface AcpAgentStatus {
     config?: AcpSessionConfig;
     /** How the session began; null until it exists. */
     reopened?: AcpReopened | null;
+    /** In-flight turn, pending prompts, terminals, title, and usage recovered on reattach. */
+    live_state?: AcpLiveSessionSnapshot | null;
 }
 
 /** `resumed`/`loaded`: the agent continued the conversation's earlier

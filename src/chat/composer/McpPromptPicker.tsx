@@ -14,7 +14,7 @@ const clipped = (text: string) => text.length > PREVIEW_CHARS ? `${text.slice(0,
 /** A prompt is generated only for the entry and arguments the user picks, and
  * nothing reaches the composer until the user confirms the preview. */
 export const McpPromptPicker: React.FC<{
-    onInsert: (insertion: PromptInsertion) => void;
+    onInsert: (insertion: PromptInsertion) => string | null | void;
     onClose: () => void;
 }> = ({ onInsert, onClose }) => {
     const { t } = useTranslation();
@@ -29,6 +29,7 @@ export const McpPromptPicker: React.FC<{
     const [render, setRender] = useState<McpPromptRender | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [refusalError, setRefusalError] = useState<string | null>(null);
 
     const fail = (failure: unknown) => setError(integrationProbeErrorKey(failure));
     useEffect(() => {
@@ -46,7 +47,7 @@ export const McpPromptPicker: React.FC<{
         return () => document.removeEventListener('keydown', handleKeyDown);
     }, [onClose]);
     useEffect(() => {
-        setListing(null); setPrompt(null); setRender(null); setError(null);
+        setListing(null); setPrompt(null); setRender(null); setError(null); setRefusalError(null);
         if (!server) return;
         const current = ++generation.current;
         setBusy(true);
@@ -63,7 +64,7 @@ export const McpPromptPicker: React.FC<{
     const generate = async (entry: McpPromptEntry, args: Record<string, string>) => {
         if (!server) return;
         const current = ++generation.current;
-        setBusy(true); setError(null); setRender(null);
+        setBusy(true); setError(null); setRefusalError(null); setRender(null);
         try {
             // Empty optional arguments are omitted rather than sent as "".
             const sent = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== ''));
@@ -76,7 +77,7 @@ export const McpPromptPicker: React.FC<{
         }
     };
     const choose = (entry: McpPromptEntry) => {
-        setPrompt(entry); setRender(null); setError(null);
+        setPrompt(entry); setRender(null); setError(null); setRefusalError(null);
         const initial = Object.fromEntries(entry.arguments.map(argument => [argument.name, '']));
         setValues(initial);
         if (entry.arguments.length === 0) void generate(entry, initial);
@@ -148,6 +149,7 @@ export const McpPromptPicker: React.FC<{
                     ) : null}
                     {busy ? <p role="status">{t('chat.mcpPrompts.loading')}</p> : null}
                     {error ? <p role="alert" className="text-xs text-(--state-danger)">{t(error)}</p> : null}
+                    {refusalError ? <p role="alert" className="text-xs text-(--state-danger)">{refusalError}</p> : null}
                     {render && insertion ? (
                         <div className="flex flex-col gap-2 rounded-md border border-(--border-subtle) p-3">
                             <span className="text-xs font-semibold text-(--fg-primary)">{t('chat.mcpPrompts.preview')}</span>
@@ -176,7 +178,13 @@ export const McpPromptPicker: React.FC<{
                 </div>
                 <div className="flex items-center justify-end gap-2 border-t border-(--separator-subtle) px-4 py-3">
                     <button type="button" onClick={onClose} className={`${buttonClass} text-(--fg-secondary) hover:bg-(--row-hover) hover:text-(--fg-primary)`}>{t('common.cancel')}</button>
-                    <button type="button" disabled={!insertion || empty || busy} onClick={() => insertion && onInsert(insertion)} className={`${buttonClass} bg-(--accent-ai) text-(--fg-bright) hover:brightness-110 disabled:opacity-50`}>{t('chat.mcpPrompts.insert')}</button>
+                    <button type="button" disabled={!insertion || empty || busy} onClick={() => {
+                        if (!insertion) return;
+                        const refused = onInsert(insertion);
+                        if (typeof refused === 'string') {
+                            setRefusalError(refused);
+                        }
+                    }} className={`${buttonClass} bg-(--accent-ai) text-(--fg-bright) hover:brightness-110 disabled:opacity-50`}>{t('chat.mcpPrompts.insert')}</button>
                 </div>
             </div>
         </div>

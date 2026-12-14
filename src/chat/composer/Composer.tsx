@@ -64,7 +64,7 @@ const ComposerComponent: React.FC<ComposerProps> = ({
     const { t } = useTranslation();
     const [text, setText] = useState('');
     const [mentionQuery, setMentionQuery] = useState<string | null>(null);
-    const [selectedSuggestionIndex] = useState(0);
+    const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(0);
     const [selectedMentions, setSelectedMentions] = useState<Record<string, WorkspacePathMatch>>({});
     const [pendingCapture, setPendingCapture] = useState<PendingCapture | null>(null);
     const [editingCapture, setEditingCapture] = useState<PendingCapture | null>(null);
@@ -99,6 +99,30 @@ const ComposerComponent: React.FC<ComposerProps> = ({
             ...pathSuggestions.map((entry) => ({ kind: 'path' as const, key: `path:${entry.path}`, entry })),
         ];
     }, [mentionQuery, pathSuggestions]);
+
+    const { replaceAttachments } = attachments;
+
+    React.useEffect(() => {
+        setSelectedSuggestionIndex(0);
+    }, [mentionQuery]);
+
+    React.useEffect(() => {
+        setSelectedSuggestionIndex((current) => (
+            suggestions.length === 0 ? 0 : Math.min(current, suggestions.length - 1)
+        ));
+    }, [suggestions.length]);
+
+    const moveSuggestionSelection = useCallback((delta: 1 | -1) => {
+        setSelectedSuggestionIndex((current) => (
+            suggestions.length === 0
+                ? 0
+                : (current + delta + suggestions.length) % suggestions.length
+        ));
+    }, [suggestions.length]);
+
+    const safeSelectedSuggestionIndex = suggestions.length > 0
+        ? Math.min(selectedSuggestionIndex, suggestions.length - 1)
+        : 0;
 
     React.useEffect(() => {
         textRef.current = text;
@@ -150,16 +174,15 @@ const ComposerComponent: React.FC<ComposerProps> = ({
         requestAnimationFrame(() => textareaRef.current?.resize());
     }, [attachments, chatMode, disabled, onSend, resources, selectedMentions]);
 
-    const attachResource = useCallback((selection: ResourceSelection) => {
+    const attachResource = useCallback((selection: ResourceSelection): string | null => {
         const next = selection.attachment;
         if (next) {
             const refusal = attachRefusal(resources, next);
             if (refusal) {
-                attachments.setAttachmentError(t(`chat.mcpResources.refused.${refusal}`, {
+                return t(`chat.mcpResources.refused.${refusal}`, {
                     max: MAX_RESOURCE_ATTACHMENTS,
                     kb: MAX_RESOURCE_TEXT_BYTES / 1024,
-                }));
-                return;
+                });
             }
             setResources((current) => [...current, next]);
             attachments.setAttachmentError(null);
@@ -168,17 +191,17 @@ const ComposerComponent: React.FC<ComposerProps> = ({
             void attachments.appendDataUrl(image.dataUrl, image.name);
         }
         setResourcePickerOpen(false);
+        return null;
     }, [attachments, resources, t]);
 
     // The prompt lands in the composer for the user to edit and send.
-    const insertPrompt = useCallback((insertion: PromptInsertion) => {
+    const insertPrompt = useCallback((insertion: PromptInsertion): string | null => {
         const refusal = insertionRefusal(resources, insertion);
         if (refusal) {
-            attachments.setAttachmentError(t(`chat.mcpResources.refused.${refusal}`, {
+            return t(`chat.mcpResources.refused.${refusal}`, {
                 max: MAX_RESOURCE_ATTACHMENTS,
                 kb: MAX_RESOURCE_TEXT_BYTES / 1024,
-            }));
-            return;
+            });
         }
         if (insertion.text) {
             const current = textRef.current;
@@ -198,6 +221,7 @@ const ComposerComponent: React.FC<ComposerProps> = ({
             textareaRef.current?.focus();
             textareaRef.current?.resize();
         });
+        return null;
     }, [attachments, resources, t]);
 
     const updateTextFromHistory = useCallback((nextText: string) => {
@@ -248,12 +272,13 @@ const ComposerComponent: React.FC<ComposerProps> = ({
 
     const selectSuggestion = useCallback((suggestion: ComposerSuggestion) => {
         const textarea = document.activeElement instanceof HTMLTextAreaElement ? document.activeElement : null;
-        const cursor = textarea?.selectionStart ?? textareaDomCursorRef.current ?? text.length;
+        const cursor = textarea?.selectionStart ?? textareaDomCursorRef.current;
         const entry = suggestion.kind === 'path'
             ? suggestion.entry
             : { path: suggestion.name, is_dir: false };
         const next = replaceActiveTrigger(text, cursor, entry);
         textRef.current = next.text;
+        textareaDomCursorRef.current = next.cursor;
         setText(next.text);
         if (suggestion.kind === 'path') {
             setSelectedMentions((current) => ({
@@ -262,7 +287,10 @@ const ComposerComponent: React.FC<ComposerProps> = ({
             }));
         }
         setMentionQuery(suggestion.kind === 'path' && suggestion.entry.is_dir ? suggestion.entry.path : null);
-        requestAnimationFrame(() => textareaRef.current?.focus());
+        requestAnimationFrame(() => {
+            textareaRef.current?.focus();
+            textareaRef.current?.setSelection(next.cursor, next.cursor);
+        });
     }, [text]);
 
     const capture = useCallback((result: CaptureResult, name: string) => {
@@ -311,8 +339,10 @@ const ComposerComponent: React.FC<ComposerProps> = ({
             return;
         }
         textRef.current = prefillRequest.text;
+        textareaDomCursorRef.current = prefillRequest.text.length;
         setText(prefillRequest.text);
         setChatMode(prefillRequest.mode);
+        replaceAttachments(prefillRequest.attachments ?? []);
         setResources(prefillRequest.resources ?? []);
         setSelectedMentions(Object.fromEntries((prefillRequest.mentions || []).map((mention) => [
             mention.path,
@@ -320,7 +350,7 @@ const ComposerComponent: React.FC<ComposerProps> = ({
         ])));
         onPrefillConsumed?.();
         requestAnimationFrame(() => textareaRef.current?.focus());
-    }, [onPrefillConsumed, prefillRequest, setChatMode]);
+    }, [onPrefillConsumed, prefillRequest, replaceAttachments, setChatMode]);
 
     React.useEffect(() => {
         if (!terminalSnippet) {
@@ -390,8 +420,9 @@ const ComposerComponent: React.FC<ComposerProps> = ({
                     <div className="relative px-1.5 pb-0 pt-1.5">
                         <MentionSuggestions
                             suggestions={suggestions}
-                            selectedIndex={selectedSuggestionIndex}
+                            selectedIndex={safeSelectedSuggestionIndex}
                             onSelect={selectSuggestion}
+                            onHighlight={setSelectedSuggestionIndex}
                         />
                         <div className="relative overflow-hidden rounded-[calc(var(--panel-radius)*0.75)] border border-(--border-subtle) bg-(--bg-app)">
                             <ComposerTextarea
@@ -400,16 +431,19 @@ const ComposerComponent: React.FC<ComposerProps> = ({
                                 setText={(value) => {
                                     textRef.current = value;
                                     setText(value);
-                                    textareaDomCursorRef.current = value.length;
                                 }}
                                 disabled={disabled}
                                 placeholder={chatMode === 'planning' ? t('chat.composer.planPlaceholder') : t('chat.composer.requestPlaceholder')}
                                 ariaLabel={t('chat.composer.inputLabel')}
                                 showSuggestions={mentionQuery !== null}
                                 suggestions={suggestions}
-                                selectedSuggestionIndex={selectedSuggestionIndex}
+                                selectedSuggestionIndex={safeSelectedSuggestionIndex}
                                 onTriggerChange={setMentionQuery}
                                 onSelectSuggestion={selectSuggestion}
+                                onMoveSuggestionSelection={moveSuggestionSelection}
+                                onCursorChange={(cursor) => {
+                                    textareaDomCursorRef.current = cursor;
+                                }}
                                 onSubmit={submit}
                                 onNavigateHistory={navigateHistory}
                                 onPasteImages={(files) => void attachments.appendFiles(files)}

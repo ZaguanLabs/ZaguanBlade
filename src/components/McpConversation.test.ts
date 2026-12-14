@@ -54,8 +54,20 @@ for (const [language, translation] of Object.entries({ en, es })) {
         assert.ok(html.includes('&lt;b&gt;Which environment?&lt;/b&gt;'));
         assert.ok(html.includes('Production'));
         assert.ok(html.includes('https://console.example.com/approve?id=1'));
-        for (const key of ['submit', 'open', 'decline', 'cancel'] as const) assert.ok(html.includes(translation.mcpChat.elicitation[key]));
+        for (const key of ['submit', 'open', 'decline', 'cancel', 'selectOption'] as const) assert.ok(html.includes(translation.mcpChat.elicitation[key]));
+        assert.ok(html.includes('<option value="" disabled=""'));
         assert.ok(!html.includes('mcpChat.'));
+        // Pending approvals remain visible even when available === 0, and errors use --state-danger.
+        const zeroAvailableWithPending: McpTurnState = {
+            turn_id: 'turn', conversation_id: 'conversation', available: 0, limit: 32, excluded: [], blocked: null,
+            pending: [{ request_id: 'req-1', server_name: 'Atlas', tool_name: 'search', arguments: {} }],
+        };
+        const pendingHtml = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(McpTurnView, {
+            state: zeroAvailableWithPending, busy: false, error: 'mcpChat.approvalExpired', respond: () => {},
+        })));
+        assert.ok(pendingHtml.includes('search'));
+        assert.ok(pendingHtml.includes('text-(--state-danger)'));
+        assert.ok(!pendingHtml.includes('--status-error'));
     });
     test(`MCP rich results are attributed and never auto-fetch media in ${language}`, async () => {
         const i18n = createInstance();

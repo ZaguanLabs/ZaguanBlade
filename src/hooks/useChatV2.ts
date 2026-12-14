@@ -59,6 +59,8 @@ const MESSAGE_COMPLETION_GRACE_MS = 1200;
 
 interface UseChatV2Options {
     autoApproveRunCommands?: boolean;
+    /** Current workspace root path; changing workspaces resets and rehydrates chat state. */
+    workspacePath?: string | null;
     /**
      * Returns the active file's editor-buffer content when it has unsaved
      * changes, or null when clean/unavailable. Sent with each chat turn so the
@@ -101,11 +103,38 @@ interface PendingToolCompletion {
     toolName: string;
 }
 
-function isImageAttachment(image: ChatImage): image is ImageAttachment {
+function toImageAttachment(image: ChatImage): ImageAttachment | null {
     const candidate = image as Partial<ImageAttachment>;
-    return typeof candidate.id === 'string'
+    if (
+        typeof candidate.id === 'string'
         && typeof candidate.dataUrl === 'string'
-        && typeof candidate.thumbnailUrl === 'string';
+        && typeof candidate.thumbnailUrl === 'string'
+    ) {
+        return candidate as ImageAttachment;
+    }
+    if (!image.data || !image.mime_type) {
+        return null;
+    }
+    const dataUrl = candidate.dataUrl || `data:${image.mime_type};base64,${image.data}`;
+    return {
+        id: candidate.id || crypto.randomUUID(),
+        data: image.data,
+        mime_type: image.mime_type,
+        dataUrl,
+        thumbnailUrl: candidate.thumbnailUrl || dataUrl,
+        name: image.name,
+        size: image.size,
+    };
+}
+
+function toImageAttachments(images?: ChatImage[]): ImageAttachment[] | undefined {
+    if (!images || images.length === 0) {
+        return undefined;
+    }
+    const hydrated = images
+        .map(toImageAttachment)
+        .filter((attachment): attachment is ImageAttachment => attachment !== null);
+    return hydrated.length > 0 ? hydrated : undefined;
 }
 
 /** Transcript provenance only; the text itself travels in the request. */
@@ -403,6 +432,8 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     const modelRefreshRef = useRef<symbol | null>(null);
     const dispatchInFlightRef = useRef(false);
     const blockedQueuedRequestRef = useRef<QueuedRequest | null>(null);
+    const conversationEpochRef = useRef(0);
+    const hydratedWorkspaceRef = useRef<string | null | undefined>(undefined);
 
     const messageBufferRef = useRef<MessageBuffer | null>(null);
     const pendingDeltasRef = useRef<Map<string, PendingDeltaItem[]>>(new Map());
@@ -458,8 +489,12 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     }, []);
 
     const scheduleTimeout = useCallback((callback: () => void, delay: number) => {
+        const epoch = conversationEpochRef.current;
         const timerId = window.setTimeout(() => {
             pendingTimeoutsRef.current.delete(timerId);
+            if (epoch !== conversationEpochRef.current) {
+                return;
+            }
             callback();
         }, delay);
         pendingTimeoutsRef.current.add(timerId);
@@ -486,9 +521,13 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
     const scheduleMessageCompletionCleanup = useCallback((id: string) => {
         cancelMessageCompletionCleanup(id);
+        const epoch = conversationEpochRef.current;
         const activityAtCompletion = chatStore.getState().toolActivity;
         const timerId = window.setTimeout(() => {
             messageCompletionCleanupTimersRef.current.delete(id);
+            if (epoch !== conversationEpochRef.current) {
+                return;
+            }
             messageBufferRef.current?.clear(id);
             pendingWhitespaceRef.current.delete(id);
             // A queued turn can already be streaming a different tool.
@@ -536,10 +575,10 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         }
 
         const existing = chatStore.getMessageById(id);
-        let content = existing?.content ?? '';
+        let pendingWs = pendingWhitespaceRef.current.get(id) ?? '';
+        let content = existing ? existing.content : pendingWs;
         let reasoning = existing?.reasoning ?? '';
         let blocks: MessageBlock[] = existing?.blocks ?? [];
-        let pendingWs = pendingWhitespaceRef.current.get(id) ?? '';
         let seq = existing?.streaming?.seq ?? 0;
         const startTime = existing?.streaming?.startTime ?? items[0].startedAt;
         let lastSeqAt = existing?.streaming?.lastSeqAt ?? items[0].receivedAt;
@@ -704,6 +743,8 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     }, [flushPendingDeltasImmediately, scheduleMessageCompletionCleanup]);
 
     const resetStreamingState = useCallback(() => {
+        conversationEpochRef.current += 1;
+        blockedQueuedRequestRef.current = null;
         messageBufferRef.current?.clearAll();
         pendingDeltasRef.current.clear();
         pendingWhitespaceRef.current.clear();
@@ -915,6 +956,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         resources?: ResourceAttachment[],
         messageId?: string,
     ): Promise<boolean> => {
+        const epoch = conversationEpochRef.current;
         try {
             dispatchInFlightRef.current = true;
             chatStore.setLoading(true);
@@ -922,6 +964,9 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
             const model = chatStore.getState().selectedModelId;
             const context = await requestFreshEditorContext();
+            if (epoch !== conversationEpochRef.current) {
+                return false;
+            }
             await BladeDispatcher.chat({
                 type: 'SendMessage',
                 payload: {
@@ -947,9 +992,15 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                     mode: mode ?? chatStore.getState().chatMode,
                 },
             });
+            if (epoch !== conversationEpochRef.current) {
+                return false;
+            }
             firstDispatchRef.current = false;
             return true;
         } catch (error) {
+            if (epoch !== conversationEpochRef.current) {
+                return false;
+            }
             console.error('[useChatV2] Failed to send message:', error);
             dispatchInFlightRef.current = false;
             if (isBladeError(error) && error.code === 'Internal' && error.details.message.startsWith('Model not found:')) {
@@ -970,6 +1021,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         if (blockedQueuedRequestRef.current === nextMessage) {
             return;
         }
+        const epoch = conversationEpochRef.current;
         dispatchInFlightRef.current = true;
         void (async () => {
             const userMessage: ChatMessage = {
@@ -990,10 +1042,14 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 nextMessage.resources,
                 userMessage.id,
             );
+            if (epoch !== conversationEpochRef.current) {
+                return;
+            }
             if (accepted) {
                 blockedQueuedRequestRef.current = null;
                 chatStore.shiftQueue();
             } else {
+                chatStore.updateMessages((messages) => messages.filter((message) => message.id !== userMessage.id));
                 blockedQueuedRequestRef.current = nextMessage;
             }
         })();
@@ -1005,15 +1061,37 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
 
     const scheduleCompletedPlanSummary = useCallback((todos: TodoItem[], delayMs: number) => {
         cancelTodoSummaryTimer();
+        const epoch = conversationEpochRef.current;
         todoSummaryTimerRef.current = window.setTimeout(() => {
             todoSummaryTimerRef.current = null;
+            if (epoch !== conversationEpochRef.current) {
+                return;
+            }
             chatStore.setActiveTodos([]);
             chatStore.updateMessages((messages) => [...messages, createPlanSummaryMessage(todos)]);
         }, delayMs);
     }, [cancelTodoSummaryTimer]);
 
-    // Initial hydration
+    // Initial hydration and workspace-switch rehydration
+    const workspacePath = options.workspacePath;
     useEffect(() => {
+        const isWorkspaceSwitch = hydratedWorkspaceRef.current !== undefined
+            && hydratedWorkspaceRef.current !== workspacePath;
+        hydratedWorkspaceRef.current = workspacePath;
+
+        if (isWorkspaceSwitch) {
+            resetStreamingState();
+            firstDispatchRef.current = true;
+            chatStore.setMessages([]);
+            chatStore.setActiveTodos([]);
+            chatStore.clearQueue();
+            chatStore.setPendingActions(null);
+            chatStore.setPendingApprovalRequest(null);
+            chatStore.setWaitingForApproval(false);
+            chatStore.setError(null);
+        }
+
+        const epoch = conversationEpochRef.current;
         async function init() {
             try {
                 if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
@@ -1027,6 +1105,10 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                     invoke<boolean>('get_chat_status'),
                 ]);
 
+                if (epoch !== conversationEpochRef.current) {
+                    return;
+                }
+
                 const migratedHistory = ensureMessagesHaveBlocks(history);
                 replaceMessagesPreservingImagePreviews(migratedHistory);
 
@@ -1034,12 +1116,14 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                     chatStore.setLoading(true);
                 }
             } catch (error) {
-                console.error('[useChatV2] Failed to initialize chat:', error);
+                if (epoch === conversationEpochRef.current) {
+                    console.error('[useChatV2] Failed to initialize chat:', error);
+                }
             }
         }
 
         void init();
-    }, [replaceMessagesPreservingImagePreviews]);
+    }, [replaceMessagesPreservingImagePreviews, resetStreamingState, workspacePath]);
 
     useEffect(() => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
@@ -1121,7 +1205,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
             const todosAtCompletion = chatStore.getState().activeTodos;
             scheduleTimeout(() => {
                 const currentTodos = chatStore.getState().activeTodos;
-                if (dispatchInFlightRef.current && currentTodos !== todosAtCompletion) {
+                if (dispatchInFlightRef.current || chatStore.getState().loading || currentTodos !== todosAtCompletion) {
                     return;
                 }
                 if (currentTodos.length === 0 || currentTodos.every((todo) => todo.status === 'completed')) {
@@ -1717,7 +1801,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         const message = messages[messageIndex];
         const request: QueuedRequest = {
             text: message.content,
-            attachments: message.images?.filter(isImageAttachment),
+            attachments: toImageAttachments(message.images),
             mentions: message.mentions,
             mode: chatStore.getState().chatMode,
         };
@@ -1860,6 +1944,9 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
     }, [markToolCallsExecutingLocally]);
 
     const newConversation = useCallback(async () => {
+        // Advance the epoch immediately so any in-flight dispatchToBackend awaiting
+        // StateSnapshot aborts instead of sending into the newly created conversation.
+        conversationEpochRef.current += 1;
         try {
             await BladeDispatcher.chat({
                 type: 'NewConversation',

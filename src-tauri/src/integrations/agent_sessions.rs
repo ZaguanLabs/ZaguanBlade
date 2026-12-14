@@ -4,7 +4,7 @@
 use super::{
     acp_config::SessionConfig,
     acp_forward::ForwardingView,
-    acp_session::{AcpSession, AgentSnapshot, Reopened, TurnRecorder},
+    acp_session::{AcpSession, AgentSnapshot, LiveSessionSnapshot, Reopened, TurnRecorder},
     process::SupervisedProcess,
     runtime::{AgentApproval, AgentCommand},
     RuntimeError,
@@ -106,6 +106,10 @@ pub struct AgentStatus {
     pub config: SessionConfig,
     /// How the session began; `None` until it exists.
     pub reopened: Option<Reopened>,
+    /// Active turn, pending permissions/elicitations, terminals, title, and usage
+    /// so UI reloads or remounts recover in-flight ACP state without losing prompts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_state: Option<LiveSessionSnapshot>,
 }
 
 impl LiveAgent {
@@ -159,6 +163,11 @@ impl LiveAgent {
             forwarding: self.forwarding.clone(),
             config: self.session.config(),
             reopened: self.session.reopened(),
+            live_state: self
+                .recorder
+                .lock()
+                .ok()
+                .map(|recorder| recorder.live_snapshot()),
         }
     }
 

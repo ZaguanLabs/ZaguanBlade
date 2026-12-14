@@ -70,7 +70,56 @@ export interface AgentChat {
 }
 
 export function startAgentChat(status: AcpAgentStatus, history: AgentTurn[] = []): AgentChat {
-    return { status, turns: history, permissions: [], elicitations: [], exited: null, title: null, usage: null, terminals: {} };
+    const live = status.live_state;
+    const activeTurn: AgentTurn | null = live?.active_turn ? {
+        turn: live.active_turn.turn,
+        prompt: live.active_turn.prompt,
+        images: live.active_turn.images?.length ? live.active_turn.images : undefined,
+        text: live.active_turn.text,
+        thoughts: live.active_turn.thoughts,
+        tools: live.active_turn.tools,
+        omittedTools: live.active_turn.omitted_tools,
+        plan: live.active_turn.plan,
+        files: live.active_turn.files,
+        terminals: live.active_turn.terminals,
+        omittedTerminals: live.active_turn.omitted_terminals,
+        state: 'running',
+        stopReason: null,
+        error: null,
+        truncated: live.active_turn.truncated,
+    } : null;
+
+    let turns = history;
+    if (activeTurn) {
+        const last = turns[turns.length - 1];
+        const isDuplicateInFlightPrompt = last?.stored
+            && last.text === ''
+            && last.thoughts === ''
+            && last.tools.length === 0
+            && last.terminals.length === 0
+            && (activeTurn.prompt === '' || last.prompt === activeTurn.prompt);
+        const restoredActiveTurn = isDuplicateInFlightPrompt && activeTurn.prompt === ''
+            ? { ...activeTurn, prompt: last.prompt, images: activeTurn.images ?? last.images }
+            : activeTurn;
+        turns = isDuplicateInFlightPrompt
+            ? [...turns.slice(0, -1), restoredActiveTurn]
+            : [...turns, restoredActiveTurn];
+    }
+
+    const terminals = live?.terminals
+        ? Object.fromEntries(live.terminals.map(terminal => [terminal.id, terminal]))
+        : {};
+
+    return {
+        status,
+        turns,
+        permissions: live?.permissions ?? [],
+        elicitations: live?.elicitations ?? [],
+        exited: null,
+        title: live?.title ?? null,
+        usage: live?.usage ?? null,
+        terminals,
+    };
 }
 
 /** The saved transcript as finished turns. Their numbers are negative, so

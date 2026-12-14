@@ -607,30 +607,204 @@ pub struct FinishedTurn {
 
 const MAX_STORED_TOOL_CALLS: usize = 128;
 
-/// Collects one turn's events into what the transcript keeps.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RecordedFileView {
+    pub path: String,
+    pub refused: Option<FileError>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActiveTurnView {
+    pub turn: u64,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::protocol::ChatImage>,
+    pub text: String,
+    pub thoughts: String,
+    pub tools: Vec<ToolCallView>,
+    pub omitted_tools: usize,
+    pub plan: Vec<PlanEntryView>,
+    pub files: Vec<RecordedFileView>,
+    pub terminals: Vec<String>,
+    pub omitted_terminals: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UsageView {
+    pub used: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LiveSessionSnapshot {
+    pub active_turn: Option<ActiveTurnView>,
+    pub permissions: Vec<PermissionView>,
+    pub elicitations: Vec<AgentElicitationView>,
+    pub terminals: Vec<TerminalView>,
+    pub title: Option<String>,
+    pub usage: Option<UsageView>,
+}
+
+/// Collects one turn's events into what the transcript keeps, while retaining
+/// enough live session state (active turn, pending permissions/elicitations,
+/// terminals, title, usage) to recover across UI remounts or WebView reloads.
 #[derive(Default)]
 pub struct TurnRecorder {
     turn: Option<u64>,
+    prompt: String,
+    images: Vec<crate::protocol::ChatImage>,
     text: String,
     reasoning: String,
     tools: Vec<ToolCallView>,
     terminals: Vec<TerminalView>,
     omitted_terminals: usize,
+    files: Vec<RecordedFileView>,
     last_finished: Option<u64>,
     omitted: usize,
     plan: Vec<PlanEntryView>,
     truncated: bool,
+    // Session-scoped live state preserved across finished turns until session exit.
+    permissions: Vec<PermissionView>,
+    elicitations: Vec<AgentElicitationView>,
+    live_terminals: Vec<TerminalView>,
+    title: Option<String>,
+    usage: Option<UsageView>,
 }
 
 impl TurnRecorder {
+    /// Records the user prompt and images for `turn` so a live reload shows them
+    /// alongside streamed assistant progress.
+    pub fn record_prompt(
+        &mut self,
+        turn: u64,
+        prompt: String,
+        images: Vec<crate::protocol::ChatImage>,
+    ) {
+        if self.last_finished.is_some_and(|finished| turn <= finished)
+            || self.turn.is_some_and(|current| turn < current)
+        {
+            return;
+        }
+        if self.turn != Some(turn) {
+            self.reset_active_turn(Some(turn));
+        }
+        self.prompt = prompt;
+        self.images = images;
+    }
+
+    pub fn live_snapshot(&self) -> LiveSessionSnapshot {
+        let active_turn = self.turn.map(|turn| ActiveTurnView {
+            turn,
+            prompt: self.prompt.clone(),
+            images: self.images.clone(),
+            text: self.text.clone(),
+            thoughts: self.reasoning.clone(),
+            tools: self.tools.clone(),
+            omitted_tools: self.omitted,
+            plan: self.plan.clone(),
+            files: self.files.clone(),
+            terminals: self.terminals.iter().map(|t| t.id.clone()).collect(),
+            omitted_terminals: self.omitted_terminals,
+            truncated: self.truncated,
+        });
+        LiveSessionSnapshot {
+            active_turn,
+            permissions: self.permissions.clone(),
+            elicitations: self.elicitations.clone(),
+            terminals: self.live_terminals.clone(),
+            title: self.title.clone(),
+            usage: self.usage.clone(),
+        }
+    }
+
+    fn reset_active_turn(&mut self, next_turn: Option<u64>) {
+        self.turn = next_turn;
+        self.prompt.clear();
+        self.images.clear();
+        self.text.clear();
+        self.reasoning.clear();
+        self.tools.clear();
+        self.terminals.clear();
+        self.omitted_terminals = 0;
+        self.files.clear();
+        self.omitted = 0;
+        self.plan.clear();
+        self.truncated = false;
+    }
+
+    fn upsert_live_terminal(&mut self, terminal: &TerminalView) {
+        const MAX_LIVE_TERMINALS: usize = 32;
+        if let Some(existing) = self.live_terminals.iter_mut().find(|t| t.id == terminal.id) {
+            *existing = terminal.clone();
+        } else if self.live_terminals.len() < MAX_LIVE_TERMINALS {
+            self.live_terminals.push(terminal.clone());
+        }
+    }
+
     /// Returns the finished turn when `event` ends the one being recorded.
     pub fn observe(&mut self, event: &AcpEvent, agent_name: &str) -> Option<FinishedTurn> {
+        match event {
+            AcpEvent::Permission { request, .. } => {
+                if !self
+                    .permissions
+                    .iter()
+                    .any(|item| item.request_id == request.request_id)
+                {
+                    self.permissions.push(request.clone());
+                }
+                return None;
+            }
+            AcpEvent::PermissionResolved { request_id, .. } => {
+                self.permissions
+                    .retain(|item| item.request_id != *request_id);
+                return None;
+            }
+            AcpEvent::Elicitation { request, .. } => {
+                if !self
+                    .elicitations
+                    .iter()
+                    .any(|item| item.request_id == request.request_id)
+                {
+                    self.elicitations.push(request.clone());
+                }
+                return None;
+            }
+            AcpEvent::ElicitationResolved { request_id, .. } => {
+                self.elicitations
+                    .retain(|item| item.request_id != *request_id);
+                return None;
+            }
+            AcpEvent::TitleChanged { title } => {
+                self.title = title.clone();
+                return None;
+            }
+            AcpEvent::Usage { used, size } => {
+                self.usage = Some(UsageView {
+                    used: *used,
+                    size: *size,
+                });
+                return None;
+            }
+            AcpEvent::Exited { .. } => {
+                self.permissions.clear();
+                self.elicitations.clear();
+                return None;
+            }
+            AcpEvent::Terminal { terminal, .. } => {
+                self.upsert_live_terminal(terminal);
+            }
+            _ => {}
+        }
+
         let turn = match event {
             AcpEvent::MessageChunk { turn, .. }
             | AcpEvent::ThoughtChunk { turn, .. }
             | AcpEvent::TextTruncated { turn }
             | AcpEvent::ToolCall { turn, .. }
             | AcpEvent::Plan { turn, .. }
+            | AcpEvent::FileWritten { turn, .. }
+            | AcpEvent::FileRefused { turn, .. }
             | AcpEvent::Terminal { turn, .. } => *turn,
             AcpEvent::TurnEnded { turn, .. } | AcpEvent::TurnFailed { turn, .. } => Some(*turn),
             _ => None,
@@ -643,11 +817,7 @@ impl TurnRecorder {
             return None;
         }
         if self.turn != Some(turn) {
-            *self = Self {
-                turn: Some(turn),
-                last_finished: self.last_finished,
-                ..Self::default()
-            };
+            self.reset_active_turn(Some(turn));
         }
         match event {
             AcpEvent::MessageChunk {
@@ -667,6 +837,20 @@ impl TurnRecorder {
                 } else {
                     self.omitted += 1;
                 }
+            }
+            AcpEvent::FileWritten { path, .. } => {
+                self.files.retain(|known| known.path != *path);
+                self.files.push(RecordedFileView {
+                    path: path.clone(),
+                    refused: None,
+                });
+            }
+            AcpEvent::FileRefused { path, reason, .. } => {
+                self.files.retain(|known| known.path != *path);
+                self.files.push(RecordedFileView {
+                    path: path.clone(),
+                    refused: Some(*reason),
+                });
             }
             AcpEvent::Terminal { terminal, .. } => {
                 let index = self
@@ -717,26 +901,37 @@ impl TurnRecorder {
         stop_reason: Option<StopReason>,
         error: Option<RuntimeError>,
     ) -> FinishedTurn {
-        let recorded = std::mem::take(self);
-        self.last_finished = recorded.turn.or(recorded.last_finished);
+        let finished_turn = self.turn.take();
+        let text = std::mem::take(&mut self.text);
+        let reasoning = std::mem::take(&mut self.reasoning);
+        let tools = std::mem::take(&mut self.tools);
+        let omitted = std::mem::take(&mut self.omitted);
+        let terminals = std::mem::take(&mut self.terminals);
+        let omitted_terminals = std::mem::take(&mut self.omitted_terminals);
+        let plan = std::mem::take(&mut self.plan);
+        let truncated = std::mem::take(&mut self.truncated);
+        self.prompt.clear();
+        self.images.clear();
+        self.files.clear();
+        self.last_finished = finished_turn.or(self.last_finished);
         FinishedTurn {
-            turn: recorded.turn.unwrap_or_default(),
-            text: recorded.text,
-            reasoning: recorded.reasoning,
+            turn: finished_turn.unwrap_or_default(),
+            text,
+            reasoning,
             activity: AgentActivity {
                 agent_name: agent_name.to_owned(),
-                tool_calls: recorded.tools,
-                omitted_tool_calls: recorded.omitted,
-                terminals: recorded.terminals,
-                omitted_terminals: recorded.omitted_terminals,
-                plan: recorded.plan,
+                tool_calls: tools,
+                omitted_tool_calls: omitted,
+                terminals,
+                omitted_terminals,
+                plan,
                 stop_reason,
                 error: error.and_then(|error| {
                     serde_json::to_value(error)
                         .ok()
                         .and_then(|value| value.as_str().map(str::to_owned))
                 }),
-                text_truncated: recorded.truncated,
+                text_truncated: truncated,
             },
         }
     }

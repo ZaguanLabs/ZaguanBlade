@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChatMessage as ChatMessageType, ChatImage, ChatResource, HookApprovalRequest, ImageAttachment } from '../types/chat';
-import { User, Bot, Terminal, Brain, ChevronDown, ChevronRight, Loader2, Copy, RotateCcw, Pencil, MessageSquare, Check, FileText, Folder, Database } from 'lucide-react';
+import { User, Bot, Terminal, Brain, ChevronDown, ChevronRight, Loader2, Copy, Pencil, MessageSquare, Check, FileText, Folder, Database } from 'lucide-react';
 import { ToolCallDisplay } from './ToolCallDisplay';
 import { CommandOutputDisplay } from './CommandOutputDisplay';
 import { CommandApprovalCard } from './CommandApprovalCard';
@@ -636,7 +636,24 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
         && !!blockId
         && stream.activeBlockId === blockId
     ), [hasLiveTextStream, stream?.activeBlockId, stream?.activeKind]);
-    const streamAgeMs = stream ? Date.now() - stream.lastSeqAt : 0;
+    const lastSeqAt = stream?.lastSeqAt;
+    const [isStreamStalled, setIsStreamStalled] = useState(false);
+    useEffect(() => {
+        if (!showAssistantLiveState || lastSeqAt === undefined) {
+            setIsStreamStalled(false);
+            return;
+        }
+        const remainingMs = 5000 - (Date.now() - lastSeqAt);
+        if (remainingMs <= 0) {
+            setIsStreamStalled(true);
+            return;
+        }
+        setIsStreamStalled(false);
+        const timerId = window.setTimeout(() => {
+            setIsStreamStalled(true);
+        }, remainingMs);
+        return () => window.clearTimeout(timerId);
+    }, [lastSeqAt, showAssistantLiveState]);
     const streamElapsedSec = stream
         ? ((stream.endTime ?? Date.now()) - stream.startTime) / 1000
         : 0;
@@ -709,6 +726,49 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
         || !!pendingActions?.length;
     const effectiveShowDetailedWork = workDetailsVisible ?? showDetailedWork;
     const shouldShowDetailedWork = effectiveShowDetailedWork || compactWorkEntries.length === 0 || detailsLockedOpen;
+    const { unmatchedPendingActions, unmatchedApprovalRequest } = useMemo(() => {
+        const inlinePendingActionIds = new Set<string>();
+        let approvalMatched = false;
+
+        if (shouldShowDetailedWork) {
+            if (message.blocks && message.blocks.length > 0) {
+                for (const segment of renderSegments) {
+                    if (segment.kind !== 'activity_group') continue;
+                    for (const item of segment.items) {
+                        if (item.kind !== 'tool_call') continue;
+                        const { toolCall } = item;
+                        if (toolCall.function.name === 'run_command' && pendingActions?.some((action) => action.id === toolCall.id)) {
+                            inlinePendingActionIds.add(toolCall.id);
+                        } else if (pendingApprovalRequest?.toolCallId === toolCall.id) {
+                            approvalMatched = true;
+                        }
+                    }
+                }
+            } else {
+                const legacyToolCalls = (message.tool_calls || []).filter(
+                    (call) => call.function.name !== 'todo_write',
+                );
+                for (const call of legacyToolCalls) {
+                    if (call.function.name === 'run_command' && pendingActions?.some((action) => action.id === call.id)) {
+                        inlinePendingActionIds.add(call.id);
+                    } else if (pendingApprovalRequest?.toolCallId === call.id) {
+                        approvalMatched = true;
+                    }
+                }
+            }
+        }
+
+        const unmatchedActions = (pendingActions || []).filter(
+            (action) => !inlinePendingActionIds.has(action.id),
+        );
+        const unmatchedApproval = pendingApprovalRequest && !approvalMatched
+            ? pendingApprovalRequest
+            : null;
+        return {
+            unmatchedPendingActions: unmatchedActions,
+            unmatchedApprovalRequest: unmatchedApproval,
+        };
+    }, [message.blocks, message.tool_calls, pendingActions, pendingApprovalRequest, renderSegments, shouldShowDetailedWork]);
     const handleToggleWorkDetails = useCallback(() => {
         if (onToggleWorkDetails) {
             onToggleWorkDetails();
@@ -839,22 +899,8 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
             );
         }
 
-        if (isAssistant) {
-            items.push(
-                { id: 'div-1', label: '', divider: true },
-                {
-                    id: 'regenerate',
-                    label: t('chat.contextMenu.regenerateResponse'),
-                    icon: <RotateCcw className="w-4 h-4" />,
-                    onClick: () => {
-                        // TODO: Implement regenerate
-                    }
-                }
-            );
-        }
-
         showMenu({ x: e.clientX, y: e.clientY }, items);
-    }, [isUser, isAssistant, onEditMessage, showMenu, t]);
+    }, [isUser, onEditMessage, showMenu, t]);
 
     // Don't render Tool messages separately - they're shown in the tool call display
     // UNLESS this is a standalone tool message not handled by the previous assistant message.
@@ -1207,6 +1253,34 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
                     })()
                 )}
 
+                {unmatchedPendingActions.length > 0 && onApproveCommand && onSkipCommand && (
+                    <div
+                        className="mt-1.5"
+                        ref={(element) => registerActivityTarget?.(getApprovalActivityTargetKey(unmatchedPendingActions[0].id), element)}
+                    >
+                        <CommandApprovalCard
+                            actions={unmatchedPendingActions}
+                            onRun={onApproveCommand}
+                            onSkip={onSkipCommand}
+                            onRunSingle={onApproveSingleCommand}
+                            onSkipSingle={onSkipSingleCommand}
+                        />
+                    </div>
+                )}
+
+                {unmatchedApprovalRequest && onApproveApprovalRequest && onDenyApprovalRequest && (
+                    <div
+                        className="mt-1.5"
+                        ref={(element) => registerActivityTarget?.(getApprovalActivityTargetKey(unmatchedApprovalRequest.toolCallId), element)}
+                    >
+                        <HookApprovalCard
+                            request={unmatchedApprovalRequest}
+                            onApprove={onApproveApprovalRequest}
+                            onDeny={onDenyApprovalRequest}
+                        />
+                    </div>
+                )}
+
                 </div>
 
                 {hasChunkCounter && (
@@ -1219,7 +1293,7 @@ const ChatMessageComponent: React.FC<ChatMessageProps> = ({
                         <span>
                             {stream!.endTime
                                 ? `${streamElapsedSec.toFixed(1)}s`
-                                : (showAssistantLiveState && streamAgeMs > 5000 ? t('chatMessage.waiting') : t('chatMessage.streaming'))}
+                                : (showAssistantLiveState && isStreamStalled ? t('chatMessage.waiting') : t('chatMessage.streaming'))}
                         </span>
                     </div>
                 )}
@@ -1255,6 +1329,33 @@ function areMentionsEqual(
     return true;
 }
 
+function areImagesEqual(
+    left: ChatMessageType['images'],
+    right: ChatMessageType['images'],
+): boolean {
+    if (left === right) return true;
+    const leftLength = left?.length ?? 0;
+    const rightLength = right?.length ?? 0;
+    if (leftLength !== rightLength) return false;
+    if (leftLength === 0 || !left || !right) return true;
+
+    for (let index = 0; index < leftLength; index += 1) {
+        const leftImage = left[index] as Partial<ImageAttachment>;
+        const rightImage = right[index] as Partial<ImageAttachment>;
+        if (leftImage === rightImage) continue;
+        if (
+            leftImage.data !== rightImage.data
+            || leftImage.mime_type !== rightImage.mime_type
+            || leftImage.name !== rightImage.name
+            || leftImage.dataUrl !== rightImage.dataUrl
+            || leftImage.thumbnailUrl !== rightImage.thumbnailUrl
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Custom comparison for ChatMessage - only re-render when meaningful props change
 export const ChatMessage = React.memo(ChatMessageComponent, (prevProps, nextProps) => {
     // Quick bail-out checks for primitive props
@@ -1274,7 +1375,7 @@ export const ChatMessage = React.memo(ChatMessageComponent, (prevProps, nextProp
         if (prevMsg.content_before_tools !== nextMsg.content_before_tools) return false;
         if (prevMsg.content_after_tools !== nextMsg.content_after_tools) return false;
         if (prevMsg.planSummary !== nextMsg.planSummary) return false;
-        if ((prevMsg.images?.length ?? 0) !== (nextMsg.images?.length ?? 0)) return false;
+        if (!areImagesEqual(prevMsg.images, nextMsg.images)) return false;
         if ((prevMsg.streaming?.seq ?? null) !== (nextMsg.streaming?.seq ?? null)) return false;
         if ((prevMsg.streaming?.endTime ?? null) !== (nextMsg.streaming?.endTime ?? null)) return false;
         if ((prevMsg.streaming?.activeKind ?? null) !== (nextMsg.streaming?.activeKind ?? null)) return false;
@@ -1334,6 +1435,8 @@ export const ChatMessage = React.memo(ChatMessageComponent, (prevProps, nextProp
     // Callbacks - check presence change (undefined vs function)
     if (!!prevProps.onApproveCommand !== !!nextProps.onApproveCommand) return false;
     if (!!prevProps.onSkipCommand !== !!nextProps.onSkipCommand) return false;
+    if (!!prevProps.onApproveApprovalRequest !== !!nextProps.onApproveApprovalRequest) return false;
+    if (!!prevProps.onDenyApprovalRequest !== !!nextProps.onDenyApprovalRequest) return false;
     if (!!prevProps.onEditMessage !== !!nextProps.onEditMessage) return false;
 
     return true;

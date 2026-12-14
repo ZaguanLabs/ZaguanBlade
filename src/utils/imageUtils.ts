@@ -44,14 +44,27 @@ export const validateImageMimeType = (mimeType?: string | null): string | null =
     return null;
 };
 
+export const bytesToDataUrl = (bytes: Uint8Array, mimeType: string): Promise<string> => new Promise((resolve, reject) => {
+    const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const blob = new Blob([buffer], { type: mimeType });
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error(i18n.t('chat.attachments.readFailed', { defaultValue: 'Failed to read image file' })));
+    reader.readAsDataURL(blob);
+});
+
 export const createThumbnailDataUrl = (
     dataUrl: string,
     maxWidth: number,
     maxHeight: number
-): Promise<string> => new Promise((resolve) => {
+): Promise<string> => new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
         let { width, height } = img;
+        if (width <= 0 || height <= 0) {
+            reject(new Error(i18n.t('chat.attachments.invalidImage', { defaultValue: 'Failed to decode image.' })));
+            return;
+        }
         if (width > maxWidth || height > maxHeight) {
             const ratio = Math.min(maxWidth / width, maxHeight / height);
             width = Math.max(1, Math.round(width * ratio));
@@ -67,6 +80,9 @@ export const createThumbnailDataUrl = (
         }
         ctx.drawImage(img, 0, 0, width, height);
         resolve(canvas.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = () => {
+        reject(new Error(i18n.t('chat.attachments.invalidImage', { defaultValue: 'Failed to decode image.' })));
     };
     img.src = dataUrl;
 });

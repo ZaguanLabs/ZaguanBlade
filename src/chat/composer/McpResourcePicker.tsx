@@ -14,7 +14,7 @@ const buttonClass = 'px-3 py-1.5 text-xs font-medium rounded-(--radius-control) 
 /** Reads happen only for an entry the user picks; nothing is attached until
  * the user confirms the preview. */
 export const McpResourcePicker: React.FC<{
-    onAttach: (selection: ResourceSelection) => void;
+    onAttach: (selection: ResourceSelection) => string | null | void;
     onClose: () => void;
 }> = ({ onAttach, onClose }) => {
     const { t } = useTranslation();
@@ -29,6 +29,7 @@ export const McpResourcePicker: React.FC<{
     const [selection, setSelection] = useState<ResourceSelection | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [refusalError, setRefusalError] = useState<string | null>(null);
 
     const fail = (failure: unknown) => setError(integrationProbeErrorKey(failure));
     useEffect(() => {
@@ -46,7 +47,7 @@ export const McpResourcePicker: React.FC<{
         return () => document.removeEventListener('keydown', handleKeyDown);
     }, [onClose]);
     useEffect(() => {
-        setListing(null); setSource(null); setSelection(null); setError(null);
+        setListing(null); setSource(null); setSelection(null); setError(null); setRefusalError(null);
         if (!server) return;
         const current = ++generation.current;
         setBusy(true);
@@ -64,7 +65,7 @@ export const McpResourcePicker: React.FC<{
 
     const read = async (next: Source) => {
         if (!server) return;
-        setSource(next); setSelection(null); setError(null);
+        setSource(next); setSelection(null); setError(null); setRefusalError(null);
         if (next.kind === 'template') {
             setValues(Object.fromEntries(next.template.variables.map(name => [name, ''])));
             return;
@@ -74,7 +75,7 @@ export const McpResourcePicker: React.FC<{
     const load = async (next: Source, args: Record<string, unknown>) => {
         if (!server) return;
         const current = ++generation.current;
-        setBusy(true); setError(null);
+        setBusy(true); setError(null); setRefusalError(null);
         try {
             const result = await invoke<McpResourceRead>('read_mcp_resource', { connectionId: server.connection_id, ...args });
             if (current !== generation.current) return;
@@ -160,6 +161,7 @@ export const McpResourcePicker: React.FC<{
                     ) : null}
                     {busy ? <p role="status">{t('chat.mcpResources.loading')}</p> : null}
                     {error ? <p role="alert" className="text-xs text-(--state-danger)">{t(error)}</p> : null}
+                    {refusalError ? <p role="alert" className="text-xs text-(--state-danger)">{refusalError}</p> : null}
                     {selection ? (
                         <div className="flex flex-col gap-2 rounded-md border border-(--border-subtle) p-3">
                             <span className="text-xs font-semibold text-(--fg-primary)">{t('chat.mcpResources.preview')}</span>
@@ -178,7 +180,13 @@ export const McpResourcePicker: React.FC<{
                 </div>
                 <div className="flex items-center justify-end gap-2 border-t border-(--separator-subtle) px-4 py-3">
                     <button type="button" onClick={onClose} className={`${buttonClass} text-(--fg-secondary) hover:bg-(--row-hover) hover:text-(--fg-primary)`}>{t('common.cancel')}</button>
-                    <button type="button" disabled={!selection || !!empty || busy} onClick={() => selection && onAttach(selection)} className={`${buttonClass} bg-(--accent-ai) text-(--fg-bright) hover:brightness-110 disabled:opacity-50`}>{t('chat.mcpResources.attach')}</button>
+                    <button type="button" disabled={!selection || !!empty || busy} onClick={() => {
+                        if (!selection) return;
+                        const refused = onAttach(selection);
+                        if (typeof refused === 'string') {
+                            setRefusalError(refused);
+                        }
+                    }} className={`${buttonClass} bg-(--accent-ai) text-(--fg-bright) hover:brightness-110 disabled:opacity-50`}>{t('chat.mcpResources.attach')}</button>
                 </div>
             </div>
         </div>

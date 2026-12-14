@@ -21,18 +21,22 @@ describe('EventBuffer', () => {
 });
 
 describe('MessageBuffer', () => {
-    test('adopts the first observed sequence for a new chat stream', () => {
+    test('buffers out-of-order seq=1 until seq=0 arrives so initial chunks are never dropped', () => {
         const chunks: Array<{ id: string; seq: number; chunk: string }> = [];
         const buffer = new MessageBuffer((id, seq, chunk) => {
             chunks.push({ id, seq, chunk });
         });
 
-        buffer.addMessageDelta('assistant-1', 1, 'hello', false);
-        buffer.addMessageDelta('assistant-1', 2, ' world', false);
+        buffer.addMessageDelta('assistant-1', 1, ' world', false);
+        assert.deepEqual(chunks, []);
+
+        buffer.addMessageDelta('assistant-1', 0, 'hello', false);
+        buffer.addMessageDelta('assistant-1', 2, '!', false);
 
         assert.deepEqual(chunks, [
-            { id: 'assistant-1', seq: 1, chunk: 'hello' },
-            { id: 'assistant-1', seq: 2, chunk: ' world' },
+            { id: 'assistant-1', seq: 0, chunk: 'hello' },
+            { id: 'assistant-1', seq: 1, chunk: ' world' },
+            { id: 'assistant-1', seq: 2, chunk: '!' },
         ]);
     });
 });

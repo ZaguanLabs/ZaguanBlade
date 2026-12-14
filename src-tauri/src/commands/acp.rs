@@ -818,6 +818,8 @@ pub async fn send_acp_prompt(
     }));
     // Validate capabilities and payload limits before persisting the user message.
     acp_session::validate_prompt(&parts, &live.session.snapshot)?;
+    let prompt_text = text.clone();
+    let prompt_images = images.clone();
     let mut message = ChatMessage::new(ChatRole::User, text);
     if !images.is_empty() {
         message.images = Some(images);
@@ -832,7 +834,12 @@ pub async fn send_acp_prompt(
         .await?
         .map_err(|_| RuntimeError::Busy)?;
     match live.session.prompt(parts).await {
-        Ok(turn) => Ok(turn),
+        Ok(turn) => {
+            if let Ok(mut recorder) = live.recorder.lock() {
+                recorder.record_prompt(turn, prompt_text, prompt_images);
+            }
+            Ok(turn)
+        }
         Err(error) => {
             // The agent never saw it; take it back out of the transcript through
             // the same ordered queue so rollbacks never race other writes or

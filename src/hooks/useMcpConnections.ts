@@ -5,7 +5,11 @@ import type { McpConnectionStatus } from '../types/integrations';
 /** One sequential status poll for the entire Settings section. Catalog payloads
  * are fetched separately only when their revision changes. `remembered` lists
  * the servers that connect automatically in this workspace. */
-export function useMcpConnections(workspacePath?: string | null) {
+export function useMcpConnections(
+    workspacePath?: string | null,
+    options?: { enabled?: boolean },
+) {
+    const enabled = options?.enabled ?? true;
     const [statuses, setStatuses] = useState<McpConnectionStatus[]>([]);
     const [remembered, setRememberedIds] = useState<string[]>([]);
     const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading');
@@ -15,8 +19,16 @@ export function useMcpConnections(workspacePath?: string | null) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         epoch.current += 1;
         setStatuses([]); setRememberedIds([]); setPhase('loading');
-        if (!workspacePath) return;
+        if (!workspacePath || !enabled) return;
+
+        const scheduleNext = () => {
+            if (disposed) return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            timer = setTimeout(() => void poll(), 1000);
+        };
+
         const poll = async () => {
+            if (disposed) return;
             const started = epoch.current;
             try {
                 const [next, ids] = await Promise.all([
@@ -31,11 +43,28 @@ export function useMcpConnections(workspacePath?: string | null) {
             } catch {
                 if (!disposed && started === epoch.current) setPhase('failed');
             }
-            if (!disposed) timer = setTimeout(() => void poll(), 1000);
+            scheduleNext();
         };
+
+        const handleVisibility = () => {
+            if (disposed) return;
+            if (document.visibilityState === 'visible') {
+                clearTimeout(timer);
+                void poll();
+            } else {
+                clearTimeout(timer);
+            }
+        };
+
         void poll();
-        return () => { disposed = true; epoch.current += 1; clearTimeout(timer); };
-    }, [workspacePath]);
+        document.addEventListener('visibilitychange', handleVisibility);
+        return () => {
+            disposed = true;
+            epoch.current += 1;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', handleVisibility);
+        };
+    }, [enabled, workspacePath]);
     const update = useCallback((status: McpConnectionStatus) => {
         epoch.current += 1;
         setStatuses(previous => [...previous.filter(item => item.integration_id !== status.integration_id), status]);

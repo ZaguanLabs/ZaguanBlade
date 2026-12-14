@@ -1,6 +1,6 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listenSafe } from '../services/tauriEvents';
 
 interface WarmupResponse {
     response_type: string;
@@ -132,11 +132,25 @@ export function useWarmup(
 
     const activeFilePath = editor?.activeFilePath ?? null;
     const activeFileDirty = editor?.activeFileDirty ?? false;
+    const hasEditorContext = Boolean(editor);
 
     const sessionId = generateSessionId(workspacePath);
+    const currentContextRef = useRef({ sessionId, modelId, workspacePath });
+    currentContextRef.current = { sessionId, modelId, workspacePath };
+
+    const cancelEditorDebounce = useCallback(() => {
+        if (editorDebounceRef.current) {
+            clearTimeout(editorDebounceRef.current);
+            editorDebounceRef.current = null;
+        }
+    }, []);
 
     const warmup = useCallback(async (trigger: WarmupTrigger): Promise<WarmupResponse | null> => {
         if (!modelId || isLocalModel(modelId)) {
+            return null;
+        }
+        const current = currentContextRef.current;
+        if (current.sessionId !== sessionId || current.modelId !== modelId || current.workspacePath !== workspacePath) {
             return null;
         }
 
@@ -154,29 +168,42 @@ export function useWarmup(
             void error;
             return null;
         }
-    }, [sessionId, modelId]);
+    }, [sessionId, modelId, workspacePath]);
 
     // Debounced warmup for editor-driven triggers. One shared timer: the
     // latest trigger wins, since the bundle always carries the full current
     // editor state regardless of which event scheduled it.
     const scheduleEditorWarmup = useCallback((trigger: WarmupTrigger) => {
-        if (editorDebounceRef.current) {
-            clearTimeout(editorDebounceRef.current);
-        }
+        cancelEditorDebounce();
+        const scheduledSessionId = sessionId;
+        const scheduledModelId = modelId;
+        const scheduledWorkspacePath = workspacePath;
         editorDebounceRef.current = setTimeout(() => {
             editorDebounceRef.current = null;
-            warmup(trigger);
-        }, EDITOR_TRIGGER_DEBOUNCE_MS);
-    }, [warmup]);
-
-    useEffect(() => {
-        return () => {
-            if (editorDebounceRef.current) {
-                clearTimeout(editorDebounceRef.current);
-                editorDebounceRef.current = null;
+            const current = currentContextRef.current;
+            if (
+                current.sessionId !== scheduledSessionId
+                || current.modelId !== scheduledModelId
+                || current.workspacePath !== scheduledWorkspacePath
+            ) {
+                return;
             }
-        };
-    }, []);
+            void warmup(trigger);
+        }, EDITOR_TRIGGER_DEBOUNCE_MS);
+    }, [cancelEditorDebounce, modelId, sessionId, warmup, workspacePath]);
+
+    const warmupRef = useRef(warmup);
+    warmupRef.current = warmup;
+    const scheduleEditorWarmupRef = useRef(scheduleEditorWarmup);
+    scheduleEditorWarmupRef.current = scheduleEditorWarmup;
+
+    // Cancel any queued debounced editor warmup whenever workspace/session/model changes
+    // so a stale snapshot is never sent under the previous session or model.
+    useEffect(() => {
+        cancelEditorDebounce();
+    }, [cancelEditorDebounce, modelId, sessionId, workspacePath]);
+
+    useEffect(() => cancelEditorDebounce, [cancelEditorDebounce]);
 
     // Track when we become ready (state loaded)
     useEffect(() => {
@@ -226,7 +253,7 @@ export function useWarmup(
     // changed). AGENTS.md saves count as guidance changes. All debounced;
     // byte-identical outcomes are additionally deduped backend-side.
     useEffect(() => {
-        if (!editor) {
+        if (!hasEditorContext) {
             return;
         }
         const previousFile = lastActiveFileRef.current;
@@ -239,19 +266,18 @@ export function useWarmup(
         }
 
         if (activeFilePath !== previousFile) {
-            scheduleEditorWarmup('active_file_change');
+            scheduleEditorWarmupRef.current('active_file_change');
             return;
         }
         if (previousDirty && !activeFileDirty && activeFilePath) {
-            scheduleEditorWarmup(isGuidanceFile(activeFilePath) ? 'guidance_change' : 'file_save');
+            scheduleEditorWarmupRef.current(isGuidanceFile(activeFilePath) ? 'guidance_change' : 'file_save');
         }
-    }, [ready, editor, activeFilePath, activeFileDirty, scheduleEditorWarmup]);
+    }, [ready, hasEditorContext, activeFilePath, activeFileDirty]);
 
     // AI-applied edits (change-applied fires after files are written to disk)
     // bypass the editor buffer entirely — no dirty->clean transition, so the
     // effect above never sees them and the warmed bundle would go stale.
     // Re-warm when the AI touched the active file or any AGENTS.md.
-    const hasEditorContext = Boolean(editor);
     useEffect(() => {
         if (!hasEditorContext) {
             return;
@@ -260,7 +286,7 @@ export function useWarmup(
             return;
         }
 
-        const unlistenPromise = listen<{ change_id: string; file_path: string; file_paths?: string[] }>(
+        return listenSafe<{ change_id: string; file_path: string; file_paths?: string[] }>(
             'change-applied',
             (event) => {
                 if (!isReadyRef.current || !hasWarmedOnLaunchRef.current) {
@@ -270,22 +296,16 @@ export function useWarmup(
                     ? event.payload.file_paths
                     : [event.payload.file_path];
                 if (paths.some(isGuidanceFile)) {
-                    scheduleEditorWarmup('guidance_change');
+                    scheduleEditorWarmupRef.current('guidance_change');
                     return;
                 }
                 const activeFile = lastActiveFileRef.current;
                 if (activeFile && paths.some(path => normalizePath(path) === normalizePath(activeFile))) {
-                    scheduleEditorWarmup('file_save');
+                    scheduleEditorWarmupRef.current('file_save');
                 }
             },
         );
-
-        return () => {
-            unlistenPromise
-                .then(unlisten => unlisten())
-                .catch(console.error);
-        };
-    }, [hasEditorContext, scheduleEditorWarmup]);
+    }, [hasEditorContext]);
 
     // The backend minted or restored a chat session id (new / loaded / reset
     // conversation). Re-warm immediately — not debounced — so zcoderd holds
@@ -295,19 +315,13 @@ export function useWarmup(
             return;
         }
 
-        const unlistenPromise = listen<string>('session-id-changed', () => {
+        return listenSafe<string>('session-id-changed', () => {
             if (!isReadyRef.current || !hasWarmedOnLaunchRef.current) {
                 return;
             }
-            warmup('session_resume');
+            void warmupRef.current('session_resume');
         });
-
-        return () => {
-            unlistenPromise
-                .then(unlisten => unlisten())
-                .catch(console.error);
-        };
-    }, [warmup]);
+    }, []);
 
     // Check for session resume (after inactivity)
     const checkSessionResume = useCallback(async () => {

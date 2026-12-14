@@ -114,10 +114,15 @@ function loadSyntaxHighlighter(): Promise<SyntaxHighlighterModule> {
         return Promise.resolve(loadedHighlighterModule);
     }
     if (!highlighterLoadPromise) {
-        highlighterLoadPromise = import('./SyntaxHighlighter').then((mod) => {
-            loadedHighlighterModule = mod;
-            return mod;
-        });
+        highlighterLoadPromise = import('./SyntaxHighlighter')
+            .then((mod) => {
+                loadedHighlighterModule = mod;
+                return mod;
+            })
+            .catch((error) => {
+                highlighterLoadPromise = null;
+                throw error;
+            });
     }
     return highlighterLoadPromise;
 }
@@ -327,12 +332,16 @@ const CodeBlock = React.memo<CodeBlockProps>(({ language, value }) => {
                 setShouldHighlight(true);
                 return;
             }
-            void loadSyntaxHighlighter().then((mod) => {
-                if (!cancelled) {
-                    setHighlighterMod(mod);
-                    setShouldHighlight(true);
-                }
-            });
+            void loadSyntaxHighlighter()
+                .then((mod) => {
+                    if (!cancelled) {
+                        setHighlighterMod(mod);
+                        setShouldHighlight(true);
+                    }
+                })
+                .catch((error) => {
+                    console.warn('[MarkdownRenderer] Failed to load syntax highlighter:', error);
+                });
         });
 
         return () => {
@@ -646,11 +655,17 @@ const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({
         [],
     );
 
+    useEffect(() => {
+        if (!isStreaming) {
+            parseMarkdownBlocksIncrementally.reset();
+        }
+    }, [isStreaming, parseMarkdownBlocksIncrementally]);
+
     return (
         <MarkdownRenderContext.Provider value={contextValue}>
             <div className={`markdown-content select-text ${className}`} style={{ fontSize: 'var(--markdown-font-size, var(--editor-content-font-size, 14px))' }}>
                 <Streamdown
-                    mode="streaming"
+                    mode={mode}
                     remarkPlugins={remarkPlugins}
                     components={unifiedStreamdownComponents}
                     controls={effectiveControls}
@@ -658,7 +673,7 @@ const StreamingMarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({
                     isAnimating={false}
                     lineNumbers={false}
                     parseIncompleteMarkdown={isStreaming}
-                    parseMarkdownIntoBlocksFn={parseMarkdownBlocksIncrementally}
+                    parseMarkdownIntoBlocksFn={isStreaming ? parseMarkdownBlocksIncrementally : undefined}
                     remend={remend}
                 >
                     {content}

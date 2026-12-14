@@ -8,7 +8,7 @@ use crate::{
     app_state::AppState,
     integrations::{probe::ProbeResult, runtime::LaunchReview, RuntimeError},
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 fn runtime_desktop_only(window: &tauri::WebviewWindow) -> Result<(), RuntimeError> {
@@ -213,6 +213,7 @@ pub async fn save_integration_settings(
     .await
     .map_err(|_| ConfigError::WriteFailed)??;
     let app_handle = window.app_handle().clone();
+    let _ = app_handle.emit("integration-settings-changed", ());
     let _ = tokio::task::spawn_blocking(move || {
         crate::index_policy::refresh();
         crate::startup::refresh_symbols_index(&app_handle);

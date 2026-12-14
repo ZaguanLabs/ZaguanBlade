@@ -227,7 +227,7 @@ export class MessageBuffer extends BufferManager<MessageChunk> {
             (id, data, is_final, seq) => onChunk(id, seq ?? 0, data.chunk, is_final ?? false, data.type || 'content'),
             onComplete,
             0,
-            true,
+            false,
         );
     }
 

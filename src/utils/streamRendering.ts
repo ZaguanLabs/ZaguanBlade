@@ -24,6 +24,11 @@ export function getStreamRenderIntervalMs(
 }
 
 type MarkdownBlockParser = (markdown: string) => string[];
+export type IncrementalMarkdownBlockParser = MarkdownBlockParser & {
+    reset: () => void;
+};
+
+const REFERENCE_DEFINITION_RE = /^[ \t]{0,3}\[[^\]]+\]:/m;
 
 /**
  * Streamdown keeps completed blocks mounted, but its default block splitter
@@ -34,10 +39,16 @@ type MarkdownBlockParser = (markdown: string) => string[];
  */
 export function createIncrementalMarkdownBlockParser(
     parseMarkdownIntoBlocks: MarkdownBlockParser,
-): MarkdownBlockParser {
+): IncrementalMarkdownBlockParser {
     let previousBlocks: string[] = [];
     let stableBlockCount = 0;
     let stablePrefix = '';
+
+    const reset = () => {
+        previousBlocks = [];
+        stableBlockCount = 0;
+        stablePrefix = '';
+    };
 
     const updateCache = (blocks: string[], retainedStableBlockCount = 0) => {
         const nextStableBlockCount = Math.max(0, blocks.length - 1);
@@ -56,9 +67,20 @@ export function createIncrementalMarkdownBlockParser(
         previousBlocks = blocks;
     };
 
-    return (markdown: string) => {
-        if (stableBlockCount > 0 && markdown.startsWith(stablePrefix)) {
-            const tailBlocks = parseMarkdownIntoBlocks(markdown.slice(stablePrefix.length));
+    const parse = ((markdown: string) => {
+        const normalized = markdown.includes('\r')
+            ? markdown.replace(/\r\n?/g, '\n')
+            : markdown;
+
+        // Reference-style link/footnote definitions (`[1]: https://...`, `[^1]: ...`)
+        // must be parsed together with earlier paragraphs so cross-block references resolve.
+        if (REFERENCE_DEFINITION_RE.test(normalized)) {
+            reset();
+            return [normalized];
+        }
+
+        if (stableBlockCount > 0 && normalized.startsWith(stablePrefix)) {
+            const tailBlocks = parseMarkdownIntoBlocks(normalized.slice(stablePrefix.length));
             const blocks = [
                 ...previousBlocks.slice(0, stableBlockCount),
                 ...tailBlocks,
@@ -74,13 +96,13 @@ export function createIncrementalMarkdownBlockParser(
         for (let retainedBlockCount = stableBlockCount - 1; retainedBlockCount > 0; retainedBlockCount -= 1) {
             candidateLength -= previousBlocks[retainedBlockCount].length;
             const prefix = stablePrefix.slice(0, candidateLength);
-            if (!markdown.startsWith(prefix)) {
+            if (!normalized.startsWith(prefix)) {
                 continue;
             }
 
             const blocks = [
                 ...previousBlocks.slice(0, retainedBlockCount),
-                ...parseMarkdownIntoBlocks(markdown.slice(prefix.length)),
+                ...parseMarkdownIntoBlocks(normalized.slice(prefix.length)),
             ];
             stableBlockCount = retainedBlockCount;
             stablePrefix = prefix;
@@ -88,10 +110,13 @@ export function createIncrementalMarkdownBlockParser(
             return blocks;
         }
 
-        const blocks = parseMarkdownIntoBlocks(markdown);
+        const blocks = parseMarkdownIntoBlocks(normalized);
         stableBlockCount = 0;
         stablePrefix = '';
         updateCache(blocks);
         return blocks;
-    };
+    }) as IncrementalMarkdownBlockParser;
+
+    parse.reset = reset;
+    return parse;
 }

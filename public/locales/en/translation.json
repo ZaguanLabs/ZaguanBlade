@@ -147,7 +147,8 @@
       "imageEmpty": "Image is empty.",
       "imageTooLarge": "Image too large ({{sizeMb}} MB). Max {{limitMb}} MB. Try a smaller image.",
       "missingMimeType": "Missing image MIME type.",
-      "unsupportedType": "Unsupported image type ({{mimeType}})."
+      "unsupportedType": "Unsupported image type ({{mimeType}}).",
+      "invalidImage": "Failed to decode image."
     },
     "mcpResources": {
       "title": "Attach MCP resource",
@@ -1570,6 +1571,7 @@
       "decline": "Decline",
       "cancel": "Cancel",
       "none": "None",
+      "selectOption": "Select an option…",
       "invalid": "Check this field.",
       "dateTimeFormat": "For example 2026-10-17T14:30:00Z"
     },

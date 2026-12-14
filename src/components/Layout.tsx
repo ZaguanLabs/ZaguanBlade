@@ -503,12 +503,19 @@ const AppLayoutInner: React.FC = () => {
     // turn's workspace payload can be hashed from the same buffer warmup uses.
     // Kept in a ref because useChatV2 runs before the editor buffer registry is
     // set up below.
+    const [workspacePath, setWorkspacePath] = useState<string | null>(
+        () => bootstrap?.core_state.workspace.path ?? null,
+    );
     const activeBufferContentForChatRef = useRef<string | null>(null);
     const getActiveBufferContentForChat = useCallback(
         () => activeBufferContentForChatRef.current,
         [],
     );
-    const chat = useChatForLayout({ autoApproveRunCommands, getActiveBufferContent: getActiveBufferContentForChat });
+    const chat = useChatForLayout({
+        autoApproveRunCommands,
+        getActiveBufferContent: getActiveBufferContentForChat,
+        workspacePath,
+    });
     const selectedModelId = useChatSelectedModelId();
     const preferredModelId = useChatPreferredModelId();
     const wasStoppedByUserRef = useRef(false);
@@ -926,9 +933,6 @@ const AppLayoutInner: React.FC = () => {
     const [showStorageSetup, setShowStorageSetup] = useState<boolean>(
         () => bootstrap?.has_zblade_directory === false,
     );
-    const [workspacePath, setWorkspacePath] = useState<string | null>(
-        () => bootstrap?.core_state.workspace.path ?? null,
-    );
     const { status: symbolsIndexStatus } = useSymbolsIndexStatus(workspacePath, true);
     const indexHealth = symbolsIndexStatus?.health ?? null;
     const [projectId, setProjectId] = useState<string | null>(
@@ -1324,12 +1328,13 @@ const AppLayoutInner: React.FC = () => {
                 : null,
         };
     }, [tabs, tabDirtyStates, activeTab, activeFilePath, getEditorSnapshot]);
+    const warmupEditorContext = useMemo(() => ({
+        activeFilePath,
+        activeFileDirty: activeFileDirtyForWarmup,
+        getSnapshot: getWarmupEditorSnapshot,
+    }), [activeFilePath, activeFileDirtyForWarmup, getWarmupEditorSnapshot]);
     // Return value intentionally unused: the hook runs for its warmup effects.
-    useWarmupForLayout(workspacePath, selectedModelId, stateLoaded, {
-            activeFilePath,
-            activeFileDirty: activeFileDirtyForWarmup,
-            getSnapshot: getWarmupEditorSnapshot,
-        });
+    useWarmupForLayout(workspacePath, selectedModelId, stateLoaded, warmupEditorContext);
 
     // Finalize research activities when chat loading transitions, subscribed
     // imperatively so chat streaming/loading changes never re-render Layout.
