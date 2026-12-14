@@ -76,6 +76,18 @@ export type ChatImagePayload = {
     size?: number;
 };
 
+export type WorkspaceDiagnosticPayload = {
+    source: string;
+    severity: string;
+    message: string;
+    file?: string | null;
+    line?: number | null;
+    column?: number | null;
+    raw?: string | null;
+    terminal_id?: string | null;
+    timestamp?: number | null;
+};
+
 export type EditorContext = {
     active_file: string | null;
     open_files: string[];
@@ -83,6 +95,8 @@ export type EditorContext = {
     cursor_column: number | null;
     selection_start: number | null;
     selection_end: number | null;
+    diagnostics?: WorkspaceDiagnosticPayload[];
+    active_buffer_content?: string | null;
 };
 
 export type EditorIntent =
@@ -123,7 +137,7 @@ export type WorkflowIntent =
 
 export type TerminalOwner =
     | { type: "User" }
-    | { type: "Agent"; task_id: string };
+    | { type: "Agent"; data: { task_id: string } };
 
 export type TerminalIntent =
     | { type: "Spawn"; payload: { id: string; command?: string; cwd?: string; owner?: TerminalOwner; interactive?: boolean } }
@@ -159,7 +173,21 @@ export type ChatEvent =
     | { type: "MessageCompleted"; payload: { id: string } } // v1.1: explicit end-of-stream
     | { type: "ToolUpdate"; payload: { message_id: string; tool_call_id: string; status: string; result: string | null; tool_call?: any } }
     | { type: "ToolActivity"; payload: { tool_name: string; file_path: string; action: string; tool_call_id?: string } }
-    | { type: "GenerationSignal"; payload: { is_generating: boolean } };
+    | { type: "GenerationSignal"; payload: { is_generating: boolean } }
+    | {
+        type: "CognitiveInterrupt";
+        payload: {
+            state: string;
+            level?: string;
+            frame?: string;
+            reason?: string;
+            next_action_type?: string;
+            summary: string;
+            tool_name?: string;
+            cleared_by_tool?: string;
+            failure_count?: number;
+        };
+    };
 
 export type EditorEvent =
     | { type: "StateSnapshot"; payload: { active_file: string | null; open_files: string[]; cursor_line: number | null; cursor_column: number | null; selection_start: number | null; selection_end: number | null } }
@@ -197,7 +225,7 @@ export type FileEvent =
 
 export type WorkflowEvent =
     | { type: "ApprovalRequested"; payload: { batch_id: string; items: string[] } }
-    | { type: "ActionCompleted"; payload: { action_id: string; success: boolean } }
+    | { type: "ActionCompleted"; payload: { action_id: string; success: boolean; result: string | null } }
     | { type: "BatchCompleted"; payload: { batch_id: string; succeeded: number; failed: number } };
 
 export type TerminalEvent =
@@ -216,29 +244,10 @@ export type ConversationSummary = {
 };
 
 export type HistoryMessage = {
-    role: "user" | "assistant" | "tool" | "system";
+    role: string;
     content: string;
-    tool_calls?: Array<{
-        id: string;
-        type: string;
-        function: {
-            name: string;
-            arguments: string;
-        };
-    }>;
+    tool_calls?: unknown;
     tool_call_id?: string;
-    reasoning?: string;
-    content_before_tools?: string;
-    content_after_tools?: string;
-    command_executions?: Array<{
-        id: string;
-        command: string;
-        cwd?: string;
-        output: string;
-        exit_code: number;
-        duration?: number;
-        timestamp: number;
-    }>;
     created_at: string;
 };
 
@@ -251,7 +260,7 @@ export type SystemEvent =
     | { type: "ProcessStarted"; payload: { intent_id: string } }
     | { type: "ProcessCompleted"; payload: { intent_id: string } }
     | { type: "ProtocolVersion"; payload: { supported: Version[]; current: Version } } // v1.1: version negotiation
-    | { type: "ProcessProgress"; payload: { intent_id: string; progress: number; message: string } }; // v1.1: progress updates
+    | { type: "ProcessProgress"; payload: { intent_id: string; progress: number; message: string | null } }; // v1.1: progress updates
 
 // ===================================
 // Models
@@ -286,7 +295,6 @@ export type LanguageIntent =
     | { type: "IndexWorkspace"; payload: Record<string, never> }
     | { type: "SearchSymbols"; payload: { query: string; file_path?: string | null; symbol_types?: string[] | null } }
     | { type: "GetSymbolAt"; payload: { file_path: string; line: number; character: number } }
-    | { type: "GetFullContext"; payload: { max_files?: number | null; preview_lines?: number | null } }
     | { type: "ZlpMessage"; payload: { data: any } };
 
 export type LanguageEvent =
@@ -295,7 +303,6 @@ export type LanguageEvent =
     | { type: "IndexStatus"; payload: { health: IndexHealthSnapshot } }
     | { type: "SymbolsFound"; payload: { intent_id: string; symbols: LanguageSymbol[] } }
     | { type: "SymbolAt"; payload: { intent_id: string; symbol: LanguageSymbol | null } }
-    | { type: "FullContextGenerated"; payload: { intent_id: string; file_path: string; file_count: number } }
     | { type: "ZlpResponse"; payload: { original_request_id: string; result: any } };
 
 export type IndexHealthStatus =
@@ -375,7 +382,7 @@ export type LanguageSymbol = {
     range: LanguageRange;
     byte_offset: number;
     byte_length: number;
-    parent_id: string | null;
-    docstring: string | null;
-    signature: string | null;
-}
+    parent_id?: string | null;
+    docstring?: string | null;
+    signature?: string | null;
+};

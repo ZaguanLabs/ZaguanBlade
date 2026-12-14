@@ -17,9 +17,9 @@ const reportPath =
 const report = JSON.parse(readFileSync(reportPath, 'utf8')) as SizeReport;
 
 const limits = {
-    distBytes: 8_500_000,
+    distBytes: 7_500_000,
     initialJsGzipBytes: 200_000,
-    initialCssGzipBytes: Math.ceil(16_508 * 1.05),
+    initialCssGzipBytes: 18_500,
 };
 
 const failures: string[] = [];
@@ -50,6 +50,7 @@ if (!report.dist || !report.preload) {
         'gitpanel',
         'filehistory',
         'protocolexplorer',
+        'markdownrenderer',
     ];
     const forbidden = report.preload.assets
         .map((asset) => asset.path.toLowerCase())

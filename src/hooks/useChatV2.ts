@@ -1208,12 +1208,18 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 if (dispatchInFlightRef.current || chatStore.getState().loading || currentTodos !== todosAtCompletion) {
                     return;
                 }
-                if (currentTodos.length === 0 || currentTodos.every((todo) => todo.status === 'completed')) {
+                const isTerminalTodoStatus = (status: TodoItem['status']) =>
+                    status === 'completed' || status === 'cancelled';
+                if (currentTodos.length === 0 || currentTodos.every((todo) => isTerminalTodoStatus(todo.status))) {
                     return;
                 }
-                const completed = currentTodos.map((todo) => ({ ...todo, status: 'completed' as const }));
-                chatStore.setActiveTodos(completed);
-                scheduleCompletedPlanSummary(completed, 1500);
+                const finalized = currentTodos.map((todo) => (
+                    todo.status === 'cancelled'
+                        ? todo
+                        : { ...todo, status: 'completed' as const }
+                ));
+                chatStore.setActiveTodos(finalized);
+                scheduleCompletedPlanSummary(finalized, 1500);
             }, 500);
 
             tryDrainQueueRef.current();
@@ -1464,8 +1470,8 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         const unlistenTodoUpdated = listenSafe<{ todos: TodoItem[] }>(EventNames.TODO_UPDATED, (event) => {
             const todos = event.payload.todos;
             chatStore.setActiveTodos(todos);
-            const allCompleted = todos.length > 0 && todos.every((todo) => todo.status === 'completed');
-            if (!allCompleted) {
+            const allTerminal = todos.length > 0 && todos.every((todo) => todo.status === 'completed' || todo.status === 'cancelled');
+            if (!allTerminal) {
                 cancelTodoSummaryTimer();
                 return;
             }

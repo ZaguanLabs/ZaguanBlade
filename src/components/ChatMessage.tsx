@@ -1,13 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChatMessage as ChatMessageType, ChatImage, ChatResource, HookApprovalRequest, ImageAttachment } from '../types/chat';
-import { User, Bot, Terminal, Brain, ChevronDown, ChevronRight, Loader2, Copy, Pencil, MessageSquare, Check, FileText, Folder, Database } from 'lucide-react';
+import { User, Bot, Terminal, Brain, ChevronDown, ChevronRight, Loader2, Copy, Pencil, MessageSquare, Check, XCircle, FileText, Folder, Database } from 'lucide-react';
 import { ToolCallDisplay } from './ToolCallDisplay';
 import { CommandOutputDisplay } from './CommandOutputDisplay';
 import { CommandApprovalCard } from './CommandApprovalCard';
 import { HookApprovalCard } from './HookApprovalCard';
 import { useContextMenu, ContextMenuItem } from './ui/ContextMenu';
-import { MarkdownRenderer, StreamingMarkdownRenderer } from './MarkdownRenderer';
+import {
+    LazyMarkdownRenderer as MarkdownRenderer,
+    LazyStreamingMarkdownRenderer as StreamingMarkdownRenderer,
+} from './LazyMarkdownRenderer';
 import { deriveChatWorkEntries, deriveMessageRenderSegments, type ChatWorkEntry, type DerivedActivityGroupItem } from '../utils/chatTimeline';
 import { getCopyableMessageContent } from '../utils/chatMessageCopy';
 
@@ -269,8 +272,14 @@ const PlanSummaryDisplay: React.FC<{ todos: import('../types/events').TodoItem[]
                 <div className="mt-1 px-3 py-2 rounded-[calc(var(--panel-radius)*0.45)] bg-[color-mix(in_srgb,var(--accent-mention)_5%,transparent)] border border-(--accent-mention)/10 space-y-0.5">
                     {todos.map((todo, idx) => (
                         <div key={idx} className="flex items-center gap-2 text-[11px]">
-                            <Check className="w-3 h-3 text-(--accent-mention)/60 shrink-0" aria-hidden="true" />
-                            <span className="text-(--fg-tertiary) line-through">{todo.content}</span>
+                            {todo.status === 'cancelled' ? (
+                                <XCircle className="w-3 h-3 text-(--fg-tertiary) shrink-0" aria-hidden="true" />
+                            ) : (
+                                <Check className="w-3 h-3 text-(--accent-mention)/60 shrink-0" aria-hidden="true" />
+                            )}
+                            <span className={`text-(--fg-tertiary) line-through ${todo.status === 'cancelled' ? 'opacity-60' : ''}`}>
+                                {todo.content}
+                            </span>
                         </div>
                     ))}
                 </div>

@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listenSafe } from '../services/tauriEvents';
 
 interface WarmupResponse {
-    response_type: string;
+    type: string;
     session_id: string;
     provider: string;
     cache_supported: boolean;

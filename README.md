@@ -261,7 +261,7 @@ Download from **[Releases](https://github.com/ZaguanLabs/ZaguanBlade/releases)**
 ### Building from Source
 
 Requirements:
-- Rust 1.70+
+- Rust (latest stable)
 - Bun 1.3+
 - Node.js 20.19+ or 22.12+ if you want to run Vite tooling directly without Bun
 - Platform-specific dependencies (see build guide)
@@ -379,9 +379,8 @@ Zaguán Blade is free and open source. The hosted Zaguán Coder Daemon requires 
 
 ## Project Status
 
-**Current Version:** v0.8.1
+**Releases:** [GitHub Releases](https://github.com/ZaguanLabs/ZaguanBlade/releases)  
 **Status:** Active Development  
-**Stability:** Near-stable (very close to production-ready)  
 **License:** MIT  
 **Language:** Rust (backend) + TypeScript (frontend)  
 **Changelog:** [zblade.dev/changelog](https://zblade.dev/changelog/)

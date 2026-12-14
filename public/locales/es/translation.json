@@ -1595,6 +1595,7 @@
     "nonText_other": "La respuesta incluye {{count}} bloques de contenido no textual. Abre el resultado completo para consultarlos."
   },
   "taskPanel": {
+    "statusCancelled": "Cancelado",
     "statusCompleted": "Completado",
     "statusInProgress": "En curso",
     "statusPending": "Pendiente",

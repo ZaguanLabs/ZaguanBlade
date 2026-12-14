@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { AcpConfigChange, AcpPermission, AcpTerminal, AcpToolCall, AcpToolContent } from '../types/acp';
 import { runningTurn, type AgentChat, type AgentTurn } from '../utils/acpConversation';
 import { integrationProbeErrorKey } from '../utils/integrationProbe';
-import { MarkdownRenderer } from './MarkdownRenderer';
+import { LazyMarkdownRenderer as MarkdownRenderer } from './LazyMarkdownRenderer';
 import { AcpForwarding } from './AcpForwarding';
 import { AcpConfigControls } from './AcpConfigControls';
 import { stripAllAnsi } from './CommandOutputDisplay';

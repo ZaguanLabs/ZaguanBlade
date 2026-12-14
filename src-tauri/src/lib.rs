@@ -346,7 +346,6 @@ pub fn run() {
             commands::misc::log_frontend,
             commands::misc::frontend_shell_ready,
             commands::misc::set_window_title,
-            commands::misc::get_runtime_debug_flags,
             // Startup marks (P0 performance baseline)
             crate::startup_marks::record_startup_mark,
             crate::startup_marks::get_startup_marks,
@@ -366,9 +365,7 @@ pub fn run() {
             commands::project::get_project_id,
             commands::project::load_project_settings,
             commands::project::save_project_settings,
-            commands::project::get_skill_diagnostics,
             commands::project::init_zblade_directory,
-            commands::project::has_zblade_directory,
             // Screenshot
             commands::screenshot::list_capturable_windows,
             commands::screenshot::capture_window,
@@ -429,8 +426,6 @@ pub fn run() {
             commands::settings_local_ai::list_local_models_with_prompt_status,
             // Chat
             commands::chat::list_models,
-            commands::chat::get_conversation,
-            commands::chat::get_conversation_page,
             commands::chat::get_conversation_tail,
             commands::chat::get_conversation_metadata,
             commands::chat::load_conversation_page,
@@ -441,7 +436,6 @@ pub fn run() {
             commands::chat::is_local_model_active,
             // Tools & Changes
             commands::tools::submit_command_result,
-            commands::tools::approve_tool_decision,
             commands::tools::send_approval_response,
             commands::tools::approve_single_command,
             crate::terminal::execute_terminal_command,

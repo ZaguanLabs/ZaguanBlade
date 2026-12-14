@@ -1,6 +1,6 @@
 # Zaguán Blade User Guide
 
-This guide describes Zaguán Blade 1.1.0. Blade is an open source desktop code editor for AI-assisted engineering work. It can run with local AI providers, or connect to the hosted Zaguán Coder Daemon for the full subscription-backed workflow.
+This guide describes Zaguán Blade, an open source desktop code editor for AI-assisted engineering work. It can run with local AI providers, or connect to the hosted Zaguán Coder Daemon for the full subscription-backed workflow.
 
 ## 1. What Blade Does
 

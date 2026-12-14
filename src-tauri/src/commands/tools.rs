@@ -1091,7 +1091,6 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
     }
 }
 
-#[tauri::command]
 pub async fn approve_tool_decision<R: Runtime>(decision: String, app_handle: tauri::AppHandle<R>) {
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let approved = decision == "approve_once" || decision == "approve_always";

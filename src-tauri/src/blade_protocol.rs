@@ -1067,4 +1067,93 @@ mod tests {
         assert_eq!(value["code"], "Timeout");
         assert_eq!(value["details"]["timeout_ms"], 5000);
     }
+
+    #[test]
+    fn test_bcp_wire_contract_matches_ts_types() {
+        // TerminalOwner uses #[serde(tag = "type", content = "data")]
+        let user_owner = serde_json::to_value(TerminalOwner::User).unwrap();
+        assert_eq!(user_owner, serde_json::json!({ "type": "User" }));
+
+        let agent_owner = serde_json::to_value(TerminalOwner::Agent {
+            task_id: "task-42".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            agent_owner,
+            serde_json::json!({ "type": "Agent", "data": { "task_id": "task-42" } })
+        );
+        let parsed_owner: TerminalOwner = serde_json::from_value(agent_owner).unwrap();
+        assert_eq!(
+            parsed_owner,
+            TerminalOwner::Agent {
+                task_id: "task-42".to_string()
+            }
+        );
+
+        // ChatEvent::CognitiveInterrupt round-trip
+        let interrupt = BladeEvent::Chat(ChatEvent::CognitiveInterrupt {
+            state: "active".to_string(),
+            level: Some("warning".to_string()),
+            frame: None,
+            reason: Some("loop".to_string()),
+            next_action_type: None,
+            summary: "Stuck loop detected".to_string(),
+            tool_name: Some("run_command".to_string()),
+            cleared_by_tool: None,
+            failure_count: Some(3),
+        });
+        let interrupt_val = serde_json::to_value(&interrupt).unwrap();
+        assert_eq!(interrupt_val["type"], "Chat");
+        assert_eq!(interrupt_val["payload"]["type"], "CognitiveInterrupt");
+        assert_eq!(interrupt_val["payload"]["payload"]["summary"], "Stuck loop detected");
+        assert!(interrupt_val["payload"]["payload"].get("frame").is_none());
+        let _: BladeEvent = serde_json::from_value(interrupt_val).unwrap();
+
+        // WorkflowEvent::ActionCompleted carries optional result
+        let action_done = serde_json::to_value(WorkflowEvent::ActionCompleted {
+            action_id: "a1".to_string(),
+            success: true,
+            result: Some("ok".to_string()),
+        })
+        .unwrap();
+        assert_eq!(action_done["payload"]["result"], "ok");
+
+        // SystemEvent::ProcessProgress carries optional message
+        let progress = serde_json::to_value(SystemEvent::ProcessProgress {
+            intent_id: Uuid::nil(),
+            progress: 0.5,
+            message: None,
+        })
+        .unwrap();
+        assert!(progress["payload"]["message"].is_null());
+
+        // Removed LanguageIntent::GetFullContext must be rejected
+        let stale_intent = serde_json::json!({
+            "type": "Language",
+            "payload": { "type": "GetFullContext", "payload": {} }
+        });
+        assert!(serde_json::from_value::<BladeIntent>(stale_intent).is_err());
+
+        // EditorContext accepts diagnostics and active_buffer_content
+        let ctx: EditorContext = serde_json::from_value(serde_json::json!({
+            "active_file": "src/main.rs",
+            "open_files": ["src/main.rs"],
+            "cursor_line": 10,
+            "cursor_column": 4,
+            "selection_start": null,
+            "selection_end": null,
+            "diagnostics": [{
+                "source": "cargo",
+                "severity": "error",
+                "message": "boom",
+                "file": "src/main.rs",
+                "line": 10,
+                "column": 4
+            }],
+            "active_buffer_content": "fn main() {}"
+        }))
+        .unwrap();
+        assert_eq!(ctx.diagnostics.len(), 1);
+        assert_eq!(ctx.active_buffer_content.as_deref(), Some("fn main() {}"));
+    }
 }

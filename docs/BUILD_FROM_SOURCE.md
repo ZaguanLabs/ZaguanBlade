@@ -1,6 +1,6 @@
 # Building Zaguán Blade from Source
 
-This guide describes the current source build for Zaguán Blade `0.8.2`.
+This guide describes how to build Zaguán Blade from source.
 
 ## Prerequisites
 
@@ -16,6 +16,7 @@ Linux builds also need the Tauri/WebKitGTK system packages. On Debian or Ubuntu:
 sudo apt update
 sudo apt install -y \
   build-essential \
+  lld \
   curl \
   wget \
   file \
@@ -23,7 +24,13 @@ sudo apt install -y \
   libgtk-3-dev \
   libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev \
-  librsvg2-dev
+  librsvg2-dev \
+  libpipewire-0.3-dev \
+  libgbm-dev \
+  libegl-dev \
+  libxcb1-dev \
+  rpm \
+  xdg-utils
 ```
 
 ## Install

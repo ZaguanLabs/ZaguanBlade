@@ -25,7 +25,7 @@ import {
     writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { gzipSync } from "node:zlib";
 
 interface SizeEntry {
@@ -57,7 +57,7 @@ function walk(dir: string, out: { path: string; bytes: number }[] = []): { path:
         if (entry.isDirectory()) {
             walk(full, out);
         } else if (entry.isFile()) {
-            out.push({ path: full.replace(process.cwd() + "/", ""), bytes: statSync(full).size });
+            out.push({ path: relative(process.cwd(), full).replace(/\\/g, "/"), bytes: statSync(full).size });
         }
     }
     return out;

@@ -453,12 +453,6 @@ impl TerminalManager {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct BladeCmdStarted {
-    terminal_id: String,
-    call_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct BladeCmdExited {
     terminal_id: String,
     call_id: String,
@@ -951,13 +945,6 @@ pub fn create_terminal<R: Runtime>(
                 expecting_sentinel_wrapper.store(false, Ordering::Release);
                 *active_cmd = Some(call_id.clone());
                 cmd_output_buffer.clear();
-                let _ = app.emit(
-                    "blade-cmd-started",
-                    BladeCmdStarted {
-                        terminal_id: id.to_string(),
-                        call_id: call_id.clone(),
-                    },
-                );
             }
 
             // 2. Emit cleaned output for terminal display AND accumulate for

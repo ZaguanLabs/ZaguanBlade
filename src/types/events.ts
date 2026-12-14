@@ -13,72 +13,31 @@
  */
 export const EventNames = {
   // === Chat & AI Workflow ===
-  
-  /** AI chat message chunk received from zcoderd */
-  CHAT_UPDATE: 'chat-update',
-  
+
   /** AI chat response completed */
   CHAT_DONE: 'chat-done',
 
   /** Hook-driven tool approval request */
   APPROVAL_REQUEST: 'approval-request',
-  
+
   /** Error occurred during chat */
   CHAT_ERROR: 'chat-error',
-  
+
   /** Tool execution requires user confirmation */
   REQUEST_CONFIRMATION: 'request-confirmation',
-  
-  /** Tool execution started */
-  TOOL_EXECUTION_STARTED: 'tool-execution-started',
-  
+
   /** Tool execution completed successfully */
   TOOL_EXECUTION_COMPLETED: 'tool-execution-completed',
-  
-  /** AI model changed */
-  MODEL_CHANGED: 'model-changed',
-  
+
   /** Command execution completed */
   COMMAND_EXECUTED: 'command-executed',
-  
+
   // === File Edit Workflow ===
-  
+
   /** Change successfully applied to disk */
   CHANGE_APPLIED: 'change-applied',
-  
-  /** Change rejected by user */
-  CHANGE_REJECTED: 'change-rejected',
-  
-  /** Edit application failed */
-  EDIT_FAILED: 'edit-failed',
-  
-  /** All edits applied successfully (Accept All completed) */
-  ALL_EDITS_APPLIED: 'all-edits-applied',
-  
-  // === File Operations ===
-  
-  /** File opened in editor */
-  FILE_OPENED: 'file-opened',
-  
-  /** File closed in editor */
-  FILE_CLOSED: 'file-closed',
-  
-  /** File saved to disk */
-  FILE_SAVED: 'file-saved',
-  
-  /** File content modified (unsaved) */
-  FILE_MODIFIED: 'file-modified',
-  
-  /** Active file/tab changed */
-  ACTIVE_FILE_CHANGED: 'active-file-changed',
-  
+
   // === Workspace ===
-  
-  /** Workspace folder changed */
-  WORKSPACE_CHANGED: 'workspace-changed',
-  
-  /** Project files changed (added/deleted) */
-  PROJECT_FILES_CHANGED: 'project-files-changed',
 
   /** Request explorer refresh */
   REFRESH_EXPLORER: 'refresh-explorer',
@@ -88,19 +47,11 @@ export const EventNames = {
   /** Terminal reported a cwd change */
   TERMINAL_CWD_CHANGED: 'terminal-cwd-changed',
 
-  // === Connection & Status ===
-  
-  /** Connection status to zcoderd changed */
-  CONNECTION_STATUS: 'connection-status',
-  
-  /** General backend error */
-  BACKEND_ERROR: 'backend-error',
-  
-  // === Documents ===
-  
+  // === Documents & Tasks ===
+
   /** Open ephemeral document (research results, etc) */
   OPEN_EPHEMERAL_DOCUMENT: 'open-ephemeral-document',
-  
+
   /** Todo list updated by AI for task progress tracking */
   TODO_UPDATED: 'todo_updated',
 } as const;
@@ -173,22 +124,12 @@ export interface StructuredAction {
 }
 
 /**
- * Payload for propose-edit event
- */
-export interface ProposeEditPayload {
-  id: string;
-  path: string;
-  old_content: string;
-  new_content: string;
-}
-
-/**
  * Todo item for task progress tracking
  */
 export interface TodoItem {
   content: string;      // Imperative form: "Fix authentication bug"
   activeForm: string;   // Present continuous: "Fixing authentication bug"
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
 }
 
 /**

@@ -24,10 +24,8 @@
 /.zblade/
 /.windsurf/
 
-# bundle visualizer output
+# benchmark results & bundle visualizer output (benchmark-results/bundle-stats.html)
 /bundle-stats.html
-
-# benchmark results
 /benchmark-results/
 
 # misc
@@ -71,7 +69,6 @@ src-tauri/target/
 # Temporary files
 .tmp/
 tmp/
-temp_next/
 
 # Internal documentation
 /docs/internal/

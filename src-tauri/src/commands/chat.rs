@@ -80,25 +80,6 @@ pub async fn list_models(
 }
 
 #[tauri::command]
-pub fn get_conversation(state: State<'_, AppState>) -> Vec<crate::protocol::ChatMessage> {
-    let conversation = state.conversation.lock().unwrap();
-    conversation.get_messages()
-}
-
-/// Fetch a single page of messages from the active conversation.
-/// Returns at most `limit` messages starting at `offset` (zero-indexed).
-/// This avoids transferring the full history across the Tauri boundary.
-#[tauri::command]
-pub fn get_conversation_page(
-    offset: usize,
-    limit: usize,
-    state: State<'_, AppState>,
-) -> Vec<crate::protocol::ChatMessage> {
-    let conversation = state.conversation.lock().unwrap();
-    conversation.get_messages_page(offset, limit)
-}
-
-#[tauri::command]
 pub fn get_conversation_tail(
     limit: usize,
     state: State<'_, AppState>,
@@ -344,7 +325,6 @@ pub async fn load_conversation(
     Ok(page)
 }
 
-#[tauri::command]
 pub async fn new_conversation(
     model_id: String,
     state: State<'_, AppState>,
@@ -550,7 +530,6 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
     stopped
 }
 
-#[tauri::command]
 pub async fn set_selected_model(
     model_id: String,
     state: State<'_, AppState>,

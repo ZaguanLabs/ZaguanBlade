@@ -24,13 +24,15 @@ jobs:
       - name: setup bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.4.5'
 
       - name: install rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: install frontend dependencies
-        run: make install-deps
+        run: make install-deps-ci
 
       - name: show build tool versions
         run: |
@@ -92,7 +94,7 @@ jobs:
       - name: setup bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.4.5'
 
       - name: install rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -100,7 +102,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: install frontend dependencies
-        run: make install-deps
+        run: make install-deps-ci
 
       - name: show build tool versions
         run: |

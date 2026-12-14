@@ -77,7 +77,7 @@ export function projectSettingsToBackend(frontend: ProjectPreferences): BackendS
             },
         },
         privacy: {
-            telemetry: false,
+            telemetry: frontend.privacy.telemetry,
         },
         editor: {},
         skills: frontend.skills,

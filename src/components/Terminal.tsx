@@ -14,7 +14,6 @@ import { TerminalBuffer } from "../utils/eventBuffer";
 import { useTheme } from "../contexts/ThemeContext";
 import { useContextMenu, ContextMenuItem } from "./ui/ContextMenu";
 import { Copy, ClipboardPaste, Trash2, MessageSquare } from "lucide-react";
-import { BLADE_TERMINAL_ID } from "../constants/terminal";
 import { recordDebugPerf } from "../utils/debugPerf";
 import { TerminalFindWidget, type TerminalSearchOptions } from "./terminal/TerminalFindWidget";
 import { sanitizeTerminalOutput } from "../utils/terminalOutput";
@@ -609,9 +608,6 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                 }
 
                 emit('terminal-ready', { id }).catch(console.error);
-                if (id === BLADE_TERMINAL_ID) {
-                    emit('blade-terminal-ready', { id }).catch(console.error);
-                }
 
                 // Initial resize after backend spawn
                 initialResizeTimer = setTimeout(scheduleResize, 50);

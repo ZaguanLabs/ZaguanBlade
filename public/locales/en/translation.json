@@ -1595,6 +1595,7 @@
     "nonText_other": "The response includes {{count}} non-text content blocks. Open the full result to inspect them."
   },
   "taskPanel": {
+    "statusCancelled": "Cancelled",
     "statusCompleted": "Completed",
     "statusInProgress": "In progress",
     "statusPending": "Pending",

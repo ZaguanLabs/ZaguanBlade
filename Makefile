@@ -80,6 +80,9 @@ help: ## Show this help
 install-deps: ## Install frontend dependencies
 	$(BUN) install
 
+install-deps-ci: ## Install frontend dependencies with frozen lockfile (CI)
+	$(BUN) install --frozen-lockfile
+
 # --- Development ------------------------------------------------------------
 dev: install-deps ## Run the desktop app with live reload
 	$(BUN) run tauri dev
@@ -100,7 +103,15 @@ test-frontend: ## Run frontend tests
 	$(BUN) run test
 
 test-backend: ## Run backend (Rust) tests
-	cd src-tauri && $(CARGO) test --workspace
+	cd src-tauri && $(CARGO) test --workspace --locked
+
+test-protocols: ## Run MCP/ACP protocol compatibility tests
+	$(BUN) run test:protocols
+
+size-check: ## Build frontend and verify bundle size budgets
+	$(BUN) run build
+	$(BUN) run size:report
+	$(BUN) run size:check
 
 # --- Linting ----------------------------------------------------------------
 lint: lint-frontend lint-backend ## Run all linters
@@ -111,7 +122,7 @@ lint-frontend: ## Run frontend linter (eslint)
 lint-backend: clippy ## Run backend linter (cargo clippy)
 
 clippy: ## Run cargo clippy on the backend
-	cd src-tauri && $(CARGO) clippy --all-targets --all-features -- -D warnings
+	cd src-tauri && $(CARGO) clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 # --- Type checking ----------------------------------------------------------
 check: ## TypeScript type-check
@@ -150,7 +161,7 @@ clean-backend: ## Remove backend (Rust) build artifacts
 	@echo "Backend build artifacts cleaned"
 
 # --- CI targets -------------------------------------------------------------
-ci-check: check lint test ## CI checks: type-check + lint + test (no build)
+ci-check: check lint test test-protocols size-check ## CI checks: type-check + lint + tests + protocol tests + bundle budgets
 
 ci: ci-check build ## Full CI pipeline: check + lint + test + build
 

@@ -250,7 +250,9 @@ export function useHistory() {
             };
             const messages = historyEvent.payload.messages.map((msg) => ({
                 ...mapHistoryMessage(msg),
-                tool_calls: msg.tool_calls?.map((tc) => ({ ...tc, status: 'complete' as const })),
+                tool_calls: Array.isArray(msg.tool_calls)
+                    ? msg.tool_calls.map((tc) => ({ ...(tc as Record<string, unknown>), status: 'complete' as const })) as ChatMessage['tool_calls']
+                    : undefined,
             }));
             return ensureMessagesHaveBlocks(messages);
         } catch (e) {

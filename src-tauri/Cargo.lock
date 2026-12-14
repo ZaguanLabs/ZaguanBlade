@@ -8226,14 +8226,13 @@ dependencies = [
  "uuid",
  "walkdir 3.1.1",
  "xcap",
- "xxhash-rust",
  "zblade-ast",
  "zblade-index",
 ]
 
 [[package]]
 name = "zblade-ast"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "tree-sitter",
@@ -8248,7 +8247,7 @@ dependencies = [
 
 [[package]]
 name = "zblade-index"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "glob",

@@ -172,3 +172,10 @@ test('reports each persisted store even when a subsequent store fails', async ()
     }), /invalid integration/);
     assert.deepEqual(persistedStores, ['remote']);
 });
+
+test('projectSettingsToBackend preserves privacy.telemetry', () => {
+    const original = payload().project;
+    original.privacy.telemetry = true;
+    const restored = projectSettingsToBackend(projectSettingsFromBackend(original));
+    assert.equal(restored.privacy.telemetry, true);
+});

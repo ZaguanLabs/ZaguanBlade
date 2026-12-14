@@ -129,24 +129,6 @@ pub async fn save_project_settings(
 }
 
 #[tauri::command]
-pub async fn get_skill_diagnostics(
-    project_path: String,
-) -> Result<crate::agent_skills::SkillDiagnosticsReport, String> {
-    let path = std::path::PathBuf::from(project_path);
-    tokio::task::spawn_blocking(move || {
-        if !path.is_dir() {
-            return Err(format!(
-                "project path does not exist or is not a directory: {}",
-                path.display()
-            ));
-        }
-        Ok(crate::agent_skills::skill_diagnostics_report(&path))
-    })
-    .await
-    .map_err(|e| format!("skill diagnostics task failed: {}", e))?
-}
-
-#[tauri::command]
 pub async fn init_zblade_directory(project_path: String) -> Result<(), String> {
     let path = std::path::PathBuf::from(project_path);
     tokio::task::spawn_blocking(move || project_settings::init_zblade_dir(&path))
@@ -154,10 +136,3 @@ pub async fn init_zblade_directory(project_path: String) -> Result<(), String> {
         .map_err(|e| format!("init zblade directory task failed: {}", e))?
 }
 
-#[tauri::command]
-pub async fn has_zblade_directory(project_path: String) -> Result<bool, String> {
-    let path = std::path::PathBuf::from(project_path);
-    tokio::task::spawn_blocking(move || project_settings::has_zblade_dir(&path))
-        .await
-        .map_err(|e| format!("has zblade directory task failed: {}", e))
-}

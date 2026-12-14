@@ -41,7 +41,7 @@ export default defineConfig(async () => ({
         minifyDistLocaleJson(),
         ...(process.env.BUNDLE_ANALYZE === '1'
             ? [(await import("rollup-plugin-visualizer")).visualizer({
-                filename: 'benchmarks/bundle-stats.html',
+                filename: 'benchmark-results/bundle-stats.html',
                 template: 'treemap',
                 gzipSize: true,
                 brotliSize: false,

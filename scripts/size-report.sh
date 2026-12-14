@@ -114,7 +114,7 @@ if [[ -d "$DIST" ]]; then
         preload_files=()
         preload_seen=""
         while IFS= read -r line; do
-            href="$(echo "$line" | grep -oP 'href="\K[^"]+' || true)"
+            href="$(printf '%s\n' "$line" | sed -n 's/.*href="\([^"]*\)".*/\1/p')"
             if [[ -n "$href" ]]; then
                 file="${DIST}/${href}"
                 if [[ -f "$file" ]]; then
@@ -129,7 +129,7 @@ if [[ -d "$DIST" ]]; then
                     fi
                 fi
             fi
-            src="$(echo "$line" | grep -oP 'src="\K[^"]+' || true)"
+            src="$(printf '%s\n' "$line" | sed -n 's/.*src="\([^"]*\)".*/\1/p')"
             if [[ -n "$src" ]]; then
                 file="${DIST}/${src}"
                 if [[ -f "$file" && " $preload_seen " != *" $src "* ]]; then

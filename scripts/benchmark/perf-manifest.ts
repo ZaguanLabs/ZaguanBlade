@@ -11,8 +11,8 @@
  */
 
 import { execSync } from "node:child_process";
-import { writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 function run(command: string): string {
     try {
@@ -53,9 +53,51 @@ function cpuInfo(): { model: string; cores: number } {
     return { model, cores };
 }
 
+function readCargoReleaseProfile(): Record<string, string | number | boolean | null> {
+    const profile: Record<string, string | number | boolean | null> = {
+        cargo_profile: "release",
+        lto: null,
+        codegen_units: null,
+        panic: null,
+        opt_level: null,
+        strip: null,
+    };
+
+    try {
+        const cargoToml = readFileSync(join(process.cwd(), "src-tauri", "Cargo.toml"), "utf8");
+        const sectionMatch = cargoToml.match(/\[profile\.release\]([\s\S]*?)(?:\n\[|$)/);
+        if (!sectionMatch) return profile;
+
+        for (const rawLine of sectionMatch[1].split(/\r?\n/)) {
+            const line = rawLine.replace(/#.*$/, "").trim();
+            if (!line) continue;
+            const eq = line.indexOf("=");
+            if (eq === -1) continue;
+            const key = line.slice(0, eq).trim().replace(/-/g, "_");
+            const rawValue = line.slice(eq + 1).trim();
+            if (!(key in profile)) continue;
+
+            if (rawValue === "true") {
+                profile[key] = true;
+            } else if (rawValue === "false") {
+                profile[key] = false;
+            } else if (/^\d+$/.test(rawValue)) {
+                profile[key] = Number.parseInt(rawValue, 10);
+            } else {
+                profile[key] = rawValue.replace(/^["']|["']$/g, "");
+            }
+        }
+    } catch (_error) {
+        // Fall back to nulls if Cargo.toml is unavailable.
+    }
+
+    return profile;
+}
+
 async function main() {
     const { out, tag } = parseArgs();
     const { model, cores } = cpuInfo();
+    const buildProfile = readCargoReleaseProfile();
 
     const manifest = {
         version: 1,
@@ -75,14 +117,7 @@ async function main() {
             cpu_packages: cores,
             total_memory_kb: parseInt(run("grep MemTotal /proc/meminfo | awk '{print $2}'") || "0", 10) || null,
         },
-        build_profile: {
-            cargo_profile: "release",
-            lto: true,
-            codegen_units: 1,
-            panic: "abort",
-            opt_level: 3,
-            strip: "symbols",
-        },
+        build_profile: buildProfile,
         corpora: {
             // Hashes to be filled once corpora are pinned.
             tiny: null,

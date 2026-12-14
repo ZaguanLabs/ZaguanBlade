@@ -90,9 +90,4 @@ pub fn collect_runtime_debug_flags() -> HashMap<String, String> {
     .collect()
 }
 
-#[tauri::command]
-pub fn get_runtime_debug_flags() -> HashMap<String, String> {
-    collect_runtime_debug_flags()
-}
-
 // Virtual Buffer Management Commands - Removed

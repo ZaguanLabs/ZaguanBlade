@@ -85,32 +85,6 @@ export function useLayoutEvents({
             handleOpenFile(event.payload, 'open-file');
         }));
 
-        unlisteners.push(listenSafe<{ path: string; start_line: number; end_line: number }>('open-file-with-highlight', (event) => {
-            console.debug('Opening file with highlight from backend:', event.payload);
-            const { path, start_line, end_line } = event.payload;
-            const tabId = `file-${path}`;
-            setTabs(prev => {
-                const existingTab = prev.find(t => t.type === 'file' && t.path === path);
-                if (existingTab) {
-                    return prev.map(t =>
-                        t.id === existingTab.id
-                            ? { ...t, highlightLines: { startLine: start_line, endLine: end_line } }
-                            : t
-                    );
-                }
-                const filename = getBaseName(path) || path;
-                const newTab: Tab = {
-                    id: tabId,
-                    title: filename,
-                    type: 'file',
-                    path,
-                    highlightLines: { startLine: start_line, endLine: end_line },
-                };
-                return [...prev, newTab];
-            });
-            setActiveTabId(prev => prev ?? tabId);
-        }));
-
         unlisteners.push(listenSafe<{ id: string; title: string; content: string; suggestedName?: string; suggested_name?: string }>('open-ephemeral-document', (event) => {
             const suggestedName = event.payload.suggestedName ?? event.payload.suggested_name;
             console.debug('[LAYOUT] 📥 Received open-ephemeral-document event:', {
