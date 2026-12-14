@@ -168,15 +168,23 @@ export function useProjectState({
             }
 
             // The final write belongs to the backend. Let any older write
-            // finish first so it cannot overwrite the shutdown snapshot.
+            // finish first so it cannot overwrite the shutdown snapshot, but
+            // never let a stuck write block quitting.
             autosave.cancelPending();
-            await autosave.flush();
+            await Promise.race([
+                autosave.flush().catch(e => console.error('[ProjectState] Final flush failed:', e)),
+                new Promise<void>(resolve => setTimeout(resolve, 1500)),
+            ]);
+            if (disposed) return;
             const finalState = snapshotRef.current;
-            if (disposed || !finalState) return;
+            if (!finalState) {
+                void currentWindow.destroy();
+                return;
+            }
             void invoke('graceful_shutdown_with_state', { stateData: finalState })
                 .catch(e => {
                     console.error('Shutdown failed:', e);
-                    currentWindow.destroy();
+                    void currentWindow.destroy();
                 });
         }).then(stop => {
             if (disposed) stop();

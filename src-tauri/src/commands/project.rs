@@ -49,42 +49,55 @@ pub async fn graceful_shutdown_with_state(
     state: State<'_, AppState>,
     mut state_data: project_state::ProjectState,
 ) -> Result<(), String> {
+    use tauri::Manager;
+
+    // Hide immediately so closing feels instant; cleanup continues invisibly.
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.hide();
+    }
+
     state_data.uncommitted_changes = state.uncommitted_changes.get_all();
 
-    if let Err(e) =
-        tokio::task::spawn_blocking(move || project_state::save_project_state(&state_data))
+    let cleanup = async {
+        match tokio::task::spawn_blocking(move || project_state::save_project_state(&state_data))
             .await
-            .map_err(|e| format!("graceful shutdown save task failed: {}", e))?
-    {
-        println!("[Backend] Failed to save state during shutdown: {}", e);
-        // We continue to exit even if save fails, to prevent hanging
-    } else {
-        println!("[Backend] State saved successfully. Exiting.");
-    }
+        {
+            Ok(Ok(())) => println!("[Backend] State saved successfully. Exiting."),
+            Ok(Err(e)) => println!("[Backend] Failed to save state during shutdown: {}", e),
+            Err(e) => println!("[Backend] Graceful shutdown save task failed: {}", e),
+        }
 
-    crate::commands::chat::graceful_close_active_chat_session(state.inner()).await;
-    crate::commands::acp::end_agent_session_unless(&app_handle, None).await;
-    if let Err(err) = crate::commands::chat::save_active_conversation_delta(&app_handle).await {
-        eprintln!(
-            "[Backend] Failed to save active conversation during shutdown: {}",
-            err
-        );
+        crate::commands::chat::graceful_close_active_chat_session(state.inner()).await;
+        crate::commands::acp::end_agent_session_unless(&app_handle, None).await;
+        if let Err(err) = crate::commands::chat::save_active_conversation_delta(&app_handle).await {
+            eprintln!(
+                "[Backend] Failed to save active conversation during shutdown: {}",
+                err
+            );
+        }
+        state.drain_artifact_tasks().await;
+        state.ws_connection.disconnect().await;
+    };
+
+    // Never let a stuck reconnect, socket, or task keep the process alive.
+    if tokio::time::timeout(SHUTDOWN_CLEANUP_BUDGET, cleanup)
+        .await
+        .is_err()
+    {
+        eprintln!("[Backend] Shutdown cleanup exceeded its budget; exiting anyway.");
     }
-    state.drain_artifact_tasks().await;
-    state.ws_connection.disconnect().await;
 
     // Kill any lingering interactive terminals, blocking commands, and background
     // AI commands so they don't outlive the app.
-    {
-        use tauri::Manager;
-        app_handle
-            .state::<crate::terminal::TerminalManager>()
-            .terminate_all();
-    }
+    app_handle
+        .state::<crate::terminal::TerminalManager>()
+        .terminate_all();
 
     app_handle.exit(0);
     Ok(())
 }
+
+const SHUTDOWN_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
 
 #[tauri::command]
 pub async fn get_project_id(workspace_path: String) -> Result<Option<String>, String> {
