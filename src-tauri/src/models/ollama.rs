@@ -30,7 +30,7 @@ async fn fetch_models_from_server(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let url = format!("{}/api/tags", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -101,7 +101,7 @@ pub async fn get_models(
                 if cloud_enabled { "cloud" } else { "local" },
                 cloud_api_key,
             ],
-            2,
+            0,
             || fetch_models_from_server(ollama_url, cloud_enabled, cloud_api_key),
         )
         .await

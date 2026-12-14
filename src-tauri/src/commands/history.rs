@@ -48,7 +48,11 @@ pub async fn undo_batch(
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let history_service = state.history_service()?;
-        history_service.undo_batch(&group_id)
+        let reverted = history_service.undo_batch(&group_id)?;
+        for reverted_path in &reverted {
+            crate::file_state_sync::sync_from_disk_after_write(&app, std::path::Path::new(reverted_path));
+        }
+        Ok(reverted)
     })
     .await
     .map_err(|e| format!("undo batch task failed: {}", e))?

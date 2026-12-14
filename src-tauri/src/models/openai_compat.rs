@@ -31,7 +31,7 @@ async fn fetch_models_from_server(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let url = format!("{}/v1/models", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -88,7 +88,7 @@ async fn fetch_models_from_server(
 
 pub async fn get_models(server_url: &str) -> Vec<ModelInfo> {
     MODEL_CACHE
-        .get("OpenAI-compatible", &[server_url], 2, || {
+        .get("OpenAI-compatible", &[server_url], 0, || {
             fetch_models_from_server(server_url)
         })
         .await

@@ -109,42 +109,110 @@ pub fn get_conversation_metadata(
     conversation.metadata().clone()
 }
 
+pub(crate) async fn save_active_conversation_delta(app: &AppHandle) -> Result<Option<String>, String> {
+    let app_for_task = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_for_task.state::<AppState>();
+        state.with_conversation_store(|store| {
+            let (delta, saved_dirty, saved_len) = {
+                let conversation = state
+                    .conversation
+                    .lock()
+                    .map_err(|e| format!("Failed to lock conversation: {e}"))?;
+                if conversation.is_empty() && conversation.dirty_from_sequence().is_none() {
+                    return Ok(None);
+                }
+                let start = store.changed_tail_start_for_history(&conversation);
+                let delta =
+                    conversation_store::ConversationDelta::from_history(&conversation, start);
+                (
+                    delta,
+                    conversation.dirty_from_sequence(),
+                    conversation.absolute_len(),
+                )
+            };
+            let id = delta.conversation_id().to_string();
+            store.save_delta(delta)?;
+            if let Ok(mut conversation) = state.conversation.lock() {
+                if conversation.metadata.id == id
+                    && conversation.dirty_from_sequence() == saved_dirty
+                    && conversation.absolute_len() == saved_len
+                {
+                    conversation.mark_saved();
+                }
+            }
+            Ok(Some(id))
+        })
+    })
+    .await
+    .map_err(|e| format!("save active conversation task failed: {e}"))?
+}
+
 #[tauri::command]
-pub fn truncate_conversation(
+pub async fn truncate_conversation(
     len: Option<usize>,
     message_id: Option<String>,
     reset_session: Option<bool>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut conversation = state
-        .conversation
-        .lock()
-        .map_err(|e| format!("Failed to lock conversation: {}", e))?;
-    let target_len = message_id
-        .as_deref()
-        .and_then(|id| {
+    // Stop any active turn before mutating conversation history.
+    graceful_close_active_chat_session(state.inner()).await;
+
+    let fresh_session = {
+        let mut conversation = state
+            .conversation
+            .lock()
+            .map_err(|e| format!("Failed to lock conversation: {}", e))?;
+
+        let target_local_len = if let Some(id) = message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            // Authoritative message_id lookup: never silently fall back to an unsafe frontend
+            // index when the requested ID does not exist in backend history.
             conversation
                 .messages_ref()
                 .iter()
                 .position(|message| message.id.as_deref() == Some(id))
-        })
-        .or(len)
-        .ok_or_else(|| "A truncation position or message id is required".to_string())?;
-    if target_len > conversation.len() {
-        return Err(format!(
-            "Cannot truncate conversation to {} messages; current length is {}",
-            target_len,
-            conversation.len()
-        ));
-    }
-    conversation.truncate(target_len);
-    if reset_session.unwrap_or(false) {
-        // Reset means "start a fresh server session" — mint the id now so
-        // warmup and the next chat message share one session key.
-        let fresh = crate::chat_manager::fresh_session_id();
-        conversation.metadata.session_id = Some(fresh.clone());
-        drop(conversation);
+                .ok_or_else(|| {
+                    format!(
+                        "Message '{}' was not found in the active conversation history",
+                        id
+                    )
+                })?
+        } else {
+            let requested =
+                len.ok_or_else(|| "A truncation position or message id is required".to_string())?;
+            if requested >= conversation.storage_offset()
+                && requested <= conversation.absolute_len()
+            {
+                requested - conversation.storage_offset()
+            } else if conversation.storage_offset() == 0 && requested <= conversation.len() {
+                requested
+            } else {
+                return Err(format!(
+                    "Cannot truncate conversation to {} messages; valid range is {}..={}",
+                    requested,
+                    conversation.storage_offset(),
+                    conversation.absolute_len()
+                ));
+            }
+        };
+
+        conversation.truncate(target_local_len);
+        if reset_session.unwrap_or(false) {
+            let fresh = crate::chat_manager::fresh_session_id();
+            conversation.metadata.session_id = Some(fresh.clone());
+            conversation.mark_dirty_metadata();
+            Some(fresh)
+        } else {
+            None
+        }
+    };
+
+    if let Some(fresh) = fresh_session {
         let mut mgr = state
             .chat_manager
             .lock()
@@ -155,6 +223,10 @@ pub fn truncate_conversation(
         mgr.mode_source = None;
         drop(mgr);
         emit_session_id_changed(&app, &fresh);
+    }
+
+    if let Err(err) = save_active_conversation_delta(&app).await {
+        eprintln!("[CHAT] Failed to persist truncated conversation: {}", err);
     }
     Ok(())
 }
@@ -199,6 +271,9 @@ pub async fn load_conversation(
     app: AppHandle,
 ) -> Result<conversation_store::ConversationPage, String> {
     graceful_close_active_chat_session(state.inner()).await;
+    if let Err(err) = save_active_conversation_delta(&app).await {
+        eprintln!("[CHAT] Failed to persist active conversation before switching: {}", err);
+    }
     crate::commands::acp::end_agent_session_unless(&app, Some(&id));
 
     let app_for_task = app.clone();
@@ -275,11 +350,10 @@ pub async fn new_conversation(
         state.with_conversation_store(|store| {
             let delta = {
                 let conversation = state.conversation.lock().unwrap();
-                if conversation.is_empty() {
+                if conversation.is_empty() && conversation.dirty_from_sequence().is_none() {
                     None
                 } else {
-                    let start = store
-                        .changed_tail_start(&conversation.metadata.id, conversation.absolute_len());
+                    let start = store.changed_tail_start_for_history(&conversation);
                     Some(conversation_store::ConversationDelta::from_history(
                         &conversation,
                         start,
@@ -444,6 +518,13 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
         },
     );
 
+    let app_for_save = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = save_active_conversation_delta(&app_for_save).await {
+            eprintln!("[CHAT] Failed to persist conversation on stop_generation: {}", err);
+        }
+    });
+
     stopped
 }
 
@@ -452,6 +533,7 @@ pub async fn set_selected_model(
     model_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.wait_for_keyring_hydrated().await;
     if model_id.is_empty() {
         *state.selected_model.lock().unwrap() = None;
         return Ok(());

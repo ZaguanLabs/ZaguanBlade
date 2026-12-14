@@ -63,6 +63,13 @@ pub async fn graceful_shutdown_with_state(
     }
 
     crate::commands::chat::graceful_close_active_chat_session(state.inner()).await;
+    if let Err(err) = crate::commands::chat::save_active_conversation_delta(&app_handle).await {
+        eprintln!(
+            "[Backend] Failed to save active conversation during shutdown: {}",
+            err
+        );
+    }
+    state.drain_artifact_tasks().await;
     state.ws_connection.disconnect().await;
 
     // Kill any lingering background AI commands so they don't outlive the app.

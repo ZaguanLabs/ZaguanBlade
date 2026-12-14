@@ -10,6 +10,7 @@ pub async fn warmup_cache(
     editor_snapshot: Option<warmup_bundle::EditorWarmupSnapshot>,
     state: State<'_, AppState>,
 ) -> Result<warmup::WarmupResponse, String> {
+    state.wait_for_keyring_hydrated().await;
     // Warm under the CHAT session id (Blade-minted, and reused by the first
     // chat message) so zcoderd can attach the prewarmed bundle to the real
     // conversation. The frontend's synthetic workspace-hash id is only a

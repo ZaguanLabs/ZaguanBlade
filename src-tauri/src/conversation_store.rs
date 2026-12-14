@@ -635,8 +635,15 @@ impl ConversationStore {
                 continue;
             }
 
-            if is_migration_backup && self.canonical_tail_is_valid(expected_id) {
-                continue;
+            if is_migration_backup {
+                // Only recover from a `.migrated-v2*.bak` backup when a partial/corrupt
+                // canonical directory exists on disk. If the canonical directory was
+                // intentionally deleted, never resurrect the deleted conversation.
+                if !self.conversation_dir(expected_id).exists()
+                    || self.canonical_tail_is_valid(expected_id)
+                {
+                    continue;
+                }
             }
 
             // Artifact files have a different metadata schema, so streaming
@@ -733,6 +740,19 @@ impl ConversationStore {
             old_count.saturating_sub(1)
         } else {
             new_count - 1
+        }
+    }
+
+    /// Watermark-aware changed tail start that honors `ConversationHistory::dirty_from_sequence`
+    /// so truncate + re-push to the same length rewrites every replaced message sequence.
+    pub fn changed_tail_start_for_history(
+        &self,
+        history: &crate::conversation::ConversationHistory,
+    ) -> usize {
+        let inferred = self.changed_tail_start(&history.metadata.id, history.absolute_len());
+        match history.dirty_from_sequence() {
+            Some(dirty) => dirty.min(inferred),
+            None => inferred,
         }
     }
 
@@ -1001,6 +1021,20 @@ impl ConversationStore {
         if path.exists() {
             fs::remove_dir_all(&path)
                 .map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
+        }
+        // Also remove any legacy migration backups for this conversation so restarts
+        // never resurrect deleted conversations.
+        if let Some(legacy_dir) = self.legacy_path() {
+            if let Ok(entries) = fs::read_dir(&legacy_dir) {
+                let prefix = format!("{id}.json.migrated-v2");
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.starts_with(&prefix) && name.ends_with(".bak") {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
         self.index.conversations.retain(|m| m.id != id);
         if self.index.active_id.as_deref() == Some(id) {
@@ -1378,5 +1412,62 @@ mod tests {
         assert_eq!(loaded.messages.len(), 2);
         let reloaded_assistant: ChatMessage = loaded.messages[1].clone().into();
         assert_eq!(reloaded_assistant.blocks, Some(expected_blocks));
+    }
+
+    #[test]
+    fn truncate_and_repush_to_same_length_overwrites_replaced_messages_on_disk() {
+        let temp = TempDir::new().unwrap();
+        let mut store = ConversationStore::new(temp.path().join("conversations")).unwrap();
+
+        let mut history = crate::conversation::ConversationHistory::new();
+        history.metadata.id = "edit-resend".to_string();
+        history.push(ChatMessage::new(ChatRole::User, "first".to_string()));
+        history.push(ChatMessage::new(ChatRole::Assistant, "reply 1".to_string()));
+        history.push(ChatMessage::new(ChatRole::User, "old second".to_string()));
+        history.push(ChatMessage::new(ChatRole::Assistant, "old reply 2".to_string()));
+
+        let start = store.changed_tail_start_for_history(&history);
+        store
+            .save_delta(ConversationDelta::from_history(&history, start))
+            .unwrap();
+        history.mark_saved();
+
+        // Simulate editLastUserMessage + resend (count returns to 4 == old_count).
+        history.truncate(2);
+        history.push(ChatMessage::new(ChatRole::User, "new second".to_string()));
+        history.push(ChatMessage::new(ChatRole::Assistant, "new reply 2".to_string()));
+
+        let start2 = store.changed_tail_start_for_history(&history);
+        assert_eq!(start2, 2);
+        store
+            .save_delta(ConversationDelta::from_history(&history, start2))
+            .unwrap();
+
+        let reloaded = store.load_conversation("edit-resend").unwrap();
+        assert_eq!(reloaded.messages.len(), 4);
+        assert_eq!(reloaded.messages[2].content, "new second");
+        assert_eq!(reloaded.messages[3].content, "new reply 2");
+    }
+
+    #[test]
+    fn deleted_migrated_conversation_is_not_resurrected_on_reopen() {
+        let temp = TempDir::new().unwrap();
+        let legacy = temp.path().join("artifacts/conversations");
+        let canonical = temp.path().join("conversations");
+        fs::create_dir_all(&legacy).unwrap();
+        let source = legacy.join("legacy.json");
+        fs::write(&source, serde_json::to_vec(&stored("legacy", 2)).unwrap()).unwrap();
+
+        let mut store = ConversationStore::new(canonical.clone()).unwrap();
+        assert!(legacy.join("legacy.json.migrated-v2.bak").exists());
+        assert_eq!(store.load_conversation("legacy").unwrap().messages.len(), 2);
+
+        store.delete_conversation("legacy").unwrap();
+        assert!(!legacy.join("legacy.json.migrated-v2.bak").exists());
+        drop(store);
+
+        let reopened = ConversationStore::new(canonical).unwrap();
+        assert!(reopened.load_conversation("legacy").is_err());
+        assert!(reopened.list_conversations().is_empty());
     }
 }

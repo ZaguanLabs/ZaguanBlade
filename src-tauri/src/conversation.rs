@@ -12,6 +12,10 @@ pub struct ConversationHistory {
     /// Loaded conversations retain only a bounded tail in memory. New
     /// conversations use zero.
     storage_offset: usize,
+    /// Earliest absolute message sequence modified since the last successful
+    /// persistence. Prevents incremental tail saves from skipping edited or
+    /// truncated sequences when the total message count returns to `old_count`.
+    dirty_from_sequence: Option<usize>,
     pub metadata: ConversationMetadata,
 }
 
@@ -26,6 +30,7 @@ impl ConversationHistory {
         Self {
             messages: Vec::new(),
             storage_offset: 0,
+            dirty_from_sequence: None,
             metadata: ConversationMetadata {
                 id: Uuid::new_v4().to_string(),
                 title: "New Conversation".to_string(),
@@ -74,15 +79,38 @@ impl ConversationHistory {
         self.storage_offset.saturating_add(self.messages.len())
     }
 
+    pub fn dirty_from_sequence(&self) -> Option<usize> {
+        self.dirty_from_sequence
+    }
+
+    fn mark_dirty_from(&mut self, abs_sequence: usize) {
+        self.dirty_from_sequence = Some(
+            self.dirty_from_sequence
+                .map_or(abs_sequence, |prev| prev.min(abs_sequence)),
+        );
+    }
+
+    pub fn mark_dirty_metadata(&mut self) {
+        if self.dirty_from_sequence.is_none() {
+            self.dirty_from_sequence = Some(self.absolute_len());
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.dirty_from_sequence = None;
+    }
+
     pub fn push(&mut self, message: ChatMessage) {
         // Update title from first user message
         if self.messages.is_empty() && message.role == ChatRole::User {
             self.metadata.title = generate_title(&message.content);
         }
 
+        let seq = self.absolute_len();
         self.messages.push(message);
         self.metadata.message_count = self.absolute_len();
         self.metadata.updated_at = Utc::now();
+        self.mark_dirty_from(seq);
     }
 
     pub fn last(&self) -> Option<&ChatMessage> {
@@ -90,6 +118,10 @@ impl ConversationHistory {
     }
 
     pub fn last_mut(&mut self) -> Option<&mut ChatMessage> {
+        if !self.messages.is_empty() {
+            let seq = self.absolute_len().saturating_sub(1);
+            self.mark_dirty_from(seq);
+        }
         self.messages.last_mut()
     }
 
@@ -101,10 +133,13 @@ impl ConversationHistory {
     }
 
     pub fn last_assistant_mut(&mut self) -> Option<&mut ChatMessage> {
-        self.messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.role == ChatRole::Assistant)
+        let idx = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatRole::Assistant)?;
+        let abs_seq = self.storage_offset.saturating_add(idx);
+        self.mark_dirty_from(abs_seq);
+        self.messages.get_mut(idx)
     }
 
     pub fn update_tool_call_status(
@@ -137,8 +172,9 @@ impl ConversationHistory {
         truncate: bool,
     ) -> Vec<(String, Vec<ToolCall>)> {
         let mut updates: Vec<(String, Vec<ToolCall>)> = Vec::new();
+        let mut earliest_modified_idx: Option<usize> = None;
         for (call, result) in results {
-            for msg in self.messages.iter_mut().rev() {
+            for (idx, msg) in self.messages.iter_mut().enumerate().rev() {
                 if msg.role != ChatRole::Assistant {
                     continue;
                 }
@@ -167,6 +203,10 @@ impl ConversationHistory {
                             tc.result = new_result;
                             if changed {
                                 updated_call = Some(tc.clone());
+                                earliest_modified_idx = Some(
+                                    earliest_modified_idx
+                                        .map_or(idx, |prev| prev.min(idx)),
+                                );
                             }
                             matched = true;
                             break;
@@ -188,6 +228,10 @@ impl ConversationHistory {
                 }
             }
         }
+        if let Some(idx) = earliest_modified_idx {
+            let abs_seq = self.storage_offset.saturating_add(idx);
+            self.mark_dirty_from(abs_seq);
+        }
         updates
     }
 
@@ -204,12 +248,34 @@ impl ConversationHistory {
         self.storage_offset = 0;
         self.metadata.message_count = 0;
         self.metadata.updated_at = Utc::now();
+        self.mark_dirty_from(0);
     }
 
     pub fn truncate(&mut self, len: usize) {
         self.messages.truncate(len);
         self.metadata.message_count = self.absolute_len();
         self.metadata.updated_at = Utc::now();
+        let new_abs = self.absolute_len();
+        self.mark_dirty_from(new_abs);
+    }
+
+    /// Truncate using an absolute sequence length (accounting for `storage_offset`).
+    pub fn truncate_to_absolute(&mut self, abs_len: usize) -> Result<(), String> {
+        if abs_len < self.storage_offset {
+            return Err(format!(
+                "Cannot truncate conversation to {} messages; in-memory window starts at {}",
+                abs_len, self.storage_offset
+            ));
+        }
+        if abs_len > self.absolute_len() {
+            return Err(format!(
+                "Cannot truncate conversation to {} messages; current length is {}",
+                abs_len,
+                self.absolute_len()
+            ));
+        }
+        self.truncate(abs_len - self.storage_offset);
+        Ok(())
     }
 
     pub fn get(&self, index: usize) -> Option<&ChatMessage> {
@@ -314,6 +380,7 @@ impl ConversationHistory {
             metadata: stored.metadata,
             messages: stored.messages.into_iter().map(|m| m.into()).collect(),
             storage_offset: 0,
+            dirty_from_sequence: None,
         }
     }
 
@@ -327,6 +394,7 @@ impl ConversationHistory {
             metadata,
             messages,
             storage_offset,
+            dirty_from_sequence: None,
         }
     }
 }

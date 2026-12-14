@@ -100,6 +100,12 @@ impl WarmupClient {
         if let Ok(mut current_api_key) = self.api_key.write() {
             *current_api_key = api_key;
         }
+        if let Ok(mut last_bundle) = self.last_bundle.lock() {
+            *last_bundle = None;
+        }
+        if let Ok(mut last_warmup) = self.last_warmup.lock() {
+            *last_warmup = None;
+        }
     }
 
     /// Send a warmup request to zcoderd
@@ -158,6 +164,9 @@ impl WarmupClient {
             .read()
             .map_err(|e| format!("Failed to read warmup API key: {}", e))?
             .clone();
+        if api_key.trim().is_empty() {
+            return Ok(skipped("Skipped remote warmup: no API key configured"));
+        }
 
         let request = WarmupRequest {
             request_type: "warmup".to_string(),

@@ -503,6 +503,9 @@ pub struct ChatManager {
     /// open-file entry with a hash that agrees with the warmup snapshot. Taken
     /// (cleared) when consumed so it never leaks into a later turn.
     staged_active_file_identity: Option<crate::warmup_bundle::ActiveFileIdentity>,
+    /// Shared `LanguageService` staged by the orchestrator so `context_pack`
+    /// requests reuse the existing symbol store instead of re-opening SQLite.
+    staged_language_service: Option<Arc<crate::language_service::LanguageService>>,
 }
 
 fn supports_reasoning_tags(model_id: &str) -> bool {
@@ -556,6 +559,7 @@ impl ChatManager {
             active_request_id: None,
             ws_conversation_messages: Arc::new(Mutex::new(Vec::new())),
             staged_active_file_identity: None,
+            staged_language_service: None,
             native_mcp: None,
             turn_generation: uuid::Uuid::new_v4(),
         }
@@ -568,6 +572,13 @@ impl ChatManager {
         identity: Option<crate::warmup_bundle::ActiveFileIdentity>,
     ) {
         self.staged_active_file_identity = identity;
+    }
+
+    pub(crate) fn stage_language_service(
+        &mut self,
+        service: Option<Arc<crate::language_service::LanguageService>>,
+    ) {
+        self.staged_language_service = service;
     }
 
     pub(crate) fn composite_tools_enabled(&self) -> bool {
@@ -1012,6 +1023,7 @@ impl ChatManager {
         let ws_client = Arc::new(BladeWsClient::new(blade_url.clone(), api_key.clone()));
         self.ws_client = Some(ws_client.clone());
         let native_mcp = self.native_mcp.clone();
+        let shared_language_service = self.staged_language_service.clone();
         let session_id = self.session_id.clone();
         let model_id = model_id.to_string();
         let chat_request_id = BladeWsClient::new_chat_request_id();
@@ -1507,15 +1519,26 @@ impl ChatManager {
                                     include_project_index_min,
                                 };
 
+                                let shared_language_service = shared_language_service.clone();
                                 let payload = match tokio::time::timeout(
                                     std::time::Duration::from_secs(5),
                                     tokio::task::spawn_blocking(move || {
-                                        crate::context_pack::build_context_pack(
-                                            &workspace_root,
-                                            active_file.as_deref(),
-                                            &open_files,
-                                            &request,
-                                        )
+                                        if let Some(service) = shared_language_service.as_deref() {
+                                            crate::context_pack::build_context_pack_with_service(
+                                                &workspace_root,
+                                                active_file.as_deref(),
+                                                &open_files,
+                                                &request,
+                                                service,
+                                            )
+                                        } else {
+                                            crate::context_pack::build_context_pack(
+                                                &workspace_root,
+                                                active_file.as_deref(),
+                                                &open_files,
+                                                &request,
+                                            )
+                                        }
                                     }),
                                 )
                                 .await

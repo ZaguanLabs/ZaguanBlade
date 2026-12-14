@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_SNAPSHOTS_PER_FILE: usize = 50;
+
 fn default_file_existed() -> bool {
     true
 }
@@ -55,9 +57,14 @@ impl HistoryService {
     }
 
     fn save_index(&self) {
-        let index = self.index.lock().unwrap();
-        if let Ok(content) = serde_json::to_string_pretty(&*index) {
-            let _ = fs::write(&self.index_path, content);
+        let serialized = {
+            let index = self.index.lock().unwrap();
+            serde_json::to_vec_pretty(&*index)
+        };
+        if let Ok(content) = serialized {
+            if let Err(err) = crate::conversation_store::atomic_write(&self.index_path, &content) {
+                eprintln!("[History] Failed to save history index atomically: {}", err);
+            }
         }
     }
 
@@ -106,14 +113,24 @@ impl HistoryService {
             file_existed,
         };
 
-        {
+        let pruned_snapshots: Vec<PathBuf> = {
             let mut index = self.index.lock().unwrap();
-            index
-                .entry(file_path.to_path_buf())
-                .or_default()
-                .push(entry.clone());
-        }
+            let entries = index.entry(file_path.to_path_buf()).or_default();
+            entries.push(entry.clone());
+            if entries.len() > MAX_SNAPSHOTS_PER_FILE {
+                let excess = entries.len() - MAX_SNAPSHOTS_PER_FILE;
+                entries
+                    .drain(0..excess)
+                    .map(|old| old.snapshot_path)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         self.save_index();
+        for old_snapshot in pruned_snapshots {
+            let _ = fs::remove_file(old_snapshot);
+        }
 
         Ok(entry)
     }
@@ -173,42 +190,38 @@ impl HistoryService {
     }
 
     pub fn undo_batch(&self, group_id: &str) -> Result<Vec<String>, String> {
-        let index = self.index.lock().unwrap();
+        let earliest_by_file: HashMap<PathBuf, HistoryEntry> = {
+            let index = self.index.lock().unwrap();
 
-        // Find all entries for this group
-        let mut group_entries: Vec<HistoryEntry> = Vec::new();
-        for entries in index.values() {
-            for entry in entries {
-                if let Some(gid) = &entry.group_id {
-                    if gid == group_id {
-                        group_entries.push(entry.clone());
+            // Find all entries for this group while holding lock briefly,
+            // then drop the lock BEFORE performing any disk I/O.
+            let mut earliest: HashMap<PathBuf, HistoryEntry> = HashMap::new();
+            for entries in index.values() {
+                for entry in entries {
+                    if entry.group_id.as_deref() == Some(group_id) {
+                        earliest
+                            .entry(entry.file_path.clone())
+                            .and_modify(|e| {
+                                if entry.timestamp < e.timestamp {
+                                    *e = entry.clone();
+                                }
+                            })
+                            .or_insert_with(|| entry.clone());
                     }
                 }
             }
-        }
+            earliest
+        };
 
-        if group_entries.is_empty() {
+        if earliest_by_file.is_empty() {
             return Err(format!(
                 "No history entries found for group ID: {}",
                 group_id
             ));
         }
 
-        // Group by file path and find the earliest timestamp for each file
-        let mut earliest_by_file: HashMap<PathBuf, HistoryEntry> = HashMap::new();
-
-        for entry in group_entries {
-            earliest_by_file
-                .entry(entry.file_path.clone())
-                .and_modify(|e| {
-                    if entry.timestamp < e.timestamp {
-                        *e = entry.clone();
-                    }
-                })
-                .or_insert(entry);
-        }
-
         let mut reverted_files = Vec::new();
+        let mut errors = Vec::new();
 
         for (path, entry) in earliest_by_file {
             let result = if entry.file_existed {
@@ -220,8 +233,21 @@ impl HistoryService {
             };
             match result {
                 Ok(()) => reverted_files.push(path.to_string_lossy().into_owned()),
-                Err(e) => eprintln!("Failed to revert {}: {}", path.display(), e),
+                Err(e) => {
+                    let msg = format!("{}: {}", path.display(), e);
+                    eprintln!("Failed to revert {}", msg);
+                    errors.push(msg);
+                }
             }
+        }
+
+        if !errors.is_empty() {
+            return Err(format!(
+                "Failed to revert {} file(s) ({} succeeded): {}",
+                errors.len(),
+                reverted_files.len(),
+                errors.join("; ")
+            ));
         }
 
         Ok(reverted_files)

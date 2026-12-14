@@ -913,6 +913,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
         mentions?: ComposerMention[],
         mode?: ChatMode,
         resources?: ResourceAttachment[],
+        messageId?: string,
     ): Promise<boolean> => {
         try {
             dispatchInFlightRef.current = true;
@@ -926,6 +927,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 payload: {
                     content: text,
                     model,
+                    message_id: messageId,
                     images: attachments?.map((attachment) => ({
                         data: attachment.data,
                         mime_type: attachment.mime_type,
@@ -986,6 +988,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 nextMessage.mentions,
                 nextMessage.mode,
                 nextMessage.resources,
+                userMessage.id,
             );
             if (accepted) {
                 blockedQueuedRequestRef.current = null;
@@ -1656,7 +1659,14 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 mentions: request.mentions,
             };
             chatStore.updateMessages((messages) => [...messages, userMessage]);
-            void dispatchToBackend(request.text, request.attachments, request.mentions, request.mode, request.resources);
+            void dispatchToBackend(
+                request.text,
+                request.attachments,
+                request.mentions,
+                request.mode,
+                request.resources,
+                userMessage.id,
+            );
             return;
         }
 

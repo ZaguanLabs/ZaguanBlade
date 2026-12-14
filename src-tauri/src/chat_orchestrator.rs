@@ -255,6 +255,7 @@ async fn select_turn_model(
     state: &State<'_, AppState>,
     requested: Option<&str>,
 ) -> Result<crate::providers::ModelSelection, String> {
+    state.wait_for_keyring_hydrated().await;
     let config = state
         .config
         .lock()
@@ -281,6 +282,7 @@ async fn select_turn_model(
 
 pub async fn handle_send_message<R: Runtime>(
     message: String,
+    message_id: Option<String>,
     images: Option<Vec<crate::protocol::ChatImage>>,
     model_id: Option<String>,
     active_file: Option<String>,
@@ -564,6 +566,9 @@ pub async fn handle_send_message<R: Runtime>(
             crate::protocol::ChatRole::User,
             visible_user_message.clone(),
         );
+        if let Some(client_id) = message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            chat_msg.id = Some(client_id.to_string());
+        }
         chat_msg.backend_content = Some(actual_message.clone());
         chat_msg.images = images.clone();
         chat_msg.resources = resource_provenance;
@@ -704,6 +709,13 @@ pub async fn handle_send_message<R: Runtime>(
         // Hand the off-lock identity to the manager for this fresh turn; it is
         // consumed (taken) when the Zaguan workspace payload is built.
         mgr.stage_active_file_identity(active_file_identity);
+        let shared_ls = state
+            .language_service
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|svc| !svc.lifetime.is_cancelled());
+        mgr.stage_language_service(shared_ls);
 
         if let Some(previous) = mgr.native_mcp.take() {
             previous.cancel.cancel();
@@ -840,19 +852,28 @@ pub async fn handle_send_message<R: Runtime>(
                             let saved_id = state.with_conversation_store(|store| {
                                 // Capture only the changed tail while the live
                                 // history is locked; perform disk I/O afterward.
-                                let delta = {
+                                let (delta, saved_dirty, saved_len) = {
                                     let conversation = state.conversation.lock().unwrap();
-                                    let start = store.changed_tail_start(
-                                        &conversation.metadata.id,
+                                    let start = store.changed_tail_start_for_history(&conversation);
+                                    (
+                                        crate::conversation_store::ConversationDelta::from_history(
+                                            &conversation,
+                                            start,
+                                        ),
+                                        conversation.dirty_from_sequence(),
                                         conversation.absolute_len(),
-                                    );
-                                    crate::conversation_store::ConversationDelta::from_history(
-                                        &conversation,
-                                        start,
                                     )
                                 };
                                 let id = delta.conversation_id().to_string();
                                 store.save_delta(delta)?;
+                                if let Ok(mut conversation) = state.conversation.lock() {
+                                    if conversation.metadata.id == id
+                                        && conversation.dirty_from_sequence() == saved_dirty
+                                        && conversation.absolute_len() == saved_len
+                                    {
+                                        conversation.mark_saved();
+                                    }
+                                }
                                 Ok(id)
                             });
 
@@ -937,7 +958,7 @@ pub async fn handle_send_message<R: Runtime>(
                         .unwrap_or_default();
 
                     if let Some((ws_path, snapshot)) = local_artifact_task {
-                        tokio::task::spawn_blocking(move || {
+                        let artifact_handle = tokio::task::spawn_blocking(move || {
                             let _guard = LOCAL_ARTIFACT_SAVE_LOCK
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
@@ -977,6 +998,7 @@ pub async fn handle_send_message<R: Runtime>(
                                 );
                             }
                         });
+                        state.track_artifact_task(artifact_handle);
                     }
                     break;
                 }
@@ -1074,6 +1096,43 @@ pub async fn handle_send_message<R: Runtime>(
                 }
             } else if let DrainResult::Error(e) = result {
                 crate::telegram_service::cancel_telegram_interaction();
+                {
+                    let app_for_save = app_handle.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let state = app_for_save.state::<AppState>();
+                        let _ = state.with_conversation_store(|store| {
+                            let (delta, saved_dirty, saved_len) = {
+                                let conversation = state.conversation.lock().unwrap();
+                                if conversation.is_empty()
+                                    && conversation.dirty_from_sequence().is_none()
+                                {
+                                    return Ok(());
+                                }
+                                let start = store.changed_tail_start_for_history(&conversation);
+                                (
+                                    crate::conversation_store::ConversationDelta::from_history(
+                                        &conversation,
+                                        start,
+                                    ),
+                                    conversation.dirty_from_sequence(),
+                                    conversation.absolute_len(),
+                                )
+                            };
+                            let id = delta.conversation_id().to_string();
+                            store.save_delta(delta)?;
+                            if let Ok(mut conversation) = state.conversation.lock() {
+                                if conversation.metadata.id == id
+                                    && conversation.dirty_from_sequence() == saved_dirty
+                                    && conversation.absolute_len() == saved_len
+                                {
+                                    conversation.mark_saved();
+                                }
+                            }
+                            Ok(())
+                        });
+                    })
+                    .await;
+                }
                 blade_event_scheduler::flush_now();
                 window
                     .emit(

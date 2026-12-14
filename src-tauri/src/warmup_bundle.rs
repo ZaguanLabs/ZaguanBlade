@@ -293,17 +293,42 @@ fn build_active_file_snapshot(
             if is_modified {
                 return omitted("modified_buffer_unavailable", SnapshotSource::EditorBuffer);
             }
-            match fs::read(path) {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(text) if !text.contains('\0') => (text, SnapshotSource::Disk),
-                    _ => return omitted("binary", SnapshotSource::Disk),
-                },
+            let mut file = match fs::File::open(path) {
+                Ok(file) => file,
                 Err(_) => return omitted("unreadable", SnapshotSource::Disk),
+            };
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            if file
+                .by_ref()
+                .take((MAX_ACTIVE_FILE_BYTES as u64).saturating_add(4))
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return omitted("unreadable", SnapshotSource::Disk);
             }
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(valid) => valid.to_string(),
+                Err(err) if err.error_len().is_none() => {
+                    // Truncated in the middle of a multi-byte UTF-8 char at the bounded read cap.
+                    match std::str::from_utf8(&bytes[..err.valid_up_to()]) {
+                        Ok(valid) => valid.to_string(),
+                        Err(_) => return omitted("binary", SnapshotSource::Disk),
+                    }
+                }
+                Err(_) => return omitted("binary", SnapshotSource::Disk),
+            };
+            if text.contains('\0') {
+                return omitted("binary", SnapshotSource::Disk);
+            }
+            (text, SnapshotSource::Disk)
         }
     };
 
-    let (sent, truncated) = truncate_at_char_boundary(&owned, MAX_ACTIVE_FILE_BYTES);
+    let (sent, mut truncated) = truncate_at_char_boundary(&owned, MAX_ACTIVE_FILE_BYTES);
+    if matches!(source, SnapshotSource::Disk) && disk_len > MAX_ACTIVE_FILE_BYTES as u64 {
+        truncated = true;
+    }
     ActiveFileSnapshot {
         path: path_str,
         hash: Some(sha256_hex(sent.as_bytes())),
@@ -466,8 +491,19 @@ pub fn active_file_identity(
         return None;
     }
     let active_path = resolve_in_workspace(&root, active_file)?;
-    let gitignore = crate::gitignore_filter::GitignoreFilter::new(&root);
     let is_modified = dirty_buffer.is_some();
+    if !is_modified
+        && fs::metadata(&active_path)
+            .map(|m| m.len())
+            .unwrap_or(0)
+            > MAX_ACTIVE_FILE_BYTES as u64
+    {
+        return Some(ActiveFileIdentity {
+            hash: None,
+            is_modified: false,
+        });
+    }
+    let gitignore = crate::gitignore_filter::GitignoreFilter::new(&root);
 
     let snapshot = build_active_file_snapshot(
         &active_path,

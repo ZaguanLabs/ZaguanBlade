@@ -62,8 +62,10 @@ impl LocalIndex {
         let db_path = index_dir.join("conversations.db");
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode and busy timeout for concurrent background writes
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
+        // Enable foreign keys, WAL mode, and busy timeout for concurrent background writes
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;",
+        )?;
 
         let index = Self { conn };
         index.init_schema()?;
@@ -418,10 +420,23 @@ impl LocalIndex {
         rows.collect()
     }
 
-    /// Delete a conversation and all related data
+    /// Delete a conversation and all related data (cascading moments/code_references
+    /// via foreign keys and updating aggregate `file_references` counts).
     pub fn delete_conversation(&self, id: &str) -> SqliteResult<()> {
-        self.conn
-            .execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        tx.execute_batch(
+            r#"
+            UPDATE file_references
+            SET reference_count = (
+                SELECT COUNT(*)
+                FROM code_references
+                WHERE code_references.file_path = file_references.file_path
+            );
+            DELETE FROM file_references WHERE reference_count = 0;
+            "#,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -460,8 +475,12 @@ impl LocalIndex {
         Ok(())
     }
 
-    /// Search moments using full-text search
+    /// Search moments using full-text search with FTS5-safe query escaping so
+    /// arbitrary coding symbols (`::`, `-`, `"`, `/`, `NOT`) never fail to parse.
     pub fn search_moments(&self, query: &str, limit: i32) -> SqliteResult<Vec<MomentIndex>> {
+        let Some(safe_query) = build_safe_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
         let mut stmt = self.conn.prepare(
             r#"
             SELECT m.id, m.conversation_id, m.moment_type, m.content, m.context, m.tags, m.created_at, m.relevance_score, m.artifact_path
@@ -473,7 +492,7 @@ impl LocalIndex {
             "#
         )?;
 
-        let rows = stmt.query_map(params![query, limit], |row| {
+        let rows = stmt.query_map(params![safe_query, limit], |row| {
             let tags_json: String = row.get(5)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
 
@@ -597,6 +616,33 @@ impl LocalIndex {
         })?;
 
         rows.collect()
+    }
+}
+
+/// Convert an arbitrary user/code query string into a safe FTS5 MATCH expression.
+/// Each whitespace/punctuation-delimited token is double-quoted (with internal `"`
+/// doubled) and joined with `OR` so FTS5 operators (`NOT`, `AND`, `NEAR`), colons
+/// (`std::sync::Mutex`), hyphens (`foo-bar`), slashes, and stray quotes never fail.
+fn build_safe_fts5_query(raw: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for part in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '<' | '>')) {
+        let trimmed = part.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | '.' | '*' | '^' | '+' | '-'));
+        if trimmed.is_empty() {
+            continue;
+        }
+        let escaped = trimmed.replace('"', "\"\"");
+        let quoted = format!("\"{escaped}\"");
+        if !terms.contains(&quoted) {
+            terms.push(quoted);
+        }
+        if terms.len() >= 16 {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
     }
 }
 
@@ -726,5 +772,61 @@ mod tests {
         // Get by conversation
         let refs = index.get_references_for_conversation("conv_123").unwrap();
         assert_eq!(refs.len(), 1);
+
+        // Deleting the conversation cascades to code_references and prunes file_references
+        index.delete_conversation("conv_123").unwrap();
+        assert!(index.get_references_for_conversation("conv_123").unwrap().is_empty());
+        let remaining_file_refs: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_references WHERE file_path = ?1",
+                ["src/auth.ts"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_file_refs, 0);
+    }
+
+    #[test]
+    fn search_moments_handles_coding_punctuation_without_fts5_syntax_errors() {
+        let temp = tempdir().unwrap();
+        crate::project_settings::init_zblade_dir(temp.path()).unwrap();
+        let index = LocalIndex::open(temp.path()).unwrap();
+        let conv = ConversationIndex {
+            id: "conv_fts".to_string(),
+            project_id: "proj_1".to_string(),
+            title: "FTS test".to_string(),
+            created_at: "2026-01-17T14:00:00Z".to_string(),
+            updated_at: "2026-01-17T14:00:00Z".to_string(),
+            message_count: 1,
+            tags: vec![],
+            artifact_path: "fts.json".to_string(),
+        };
+        index.upsert_conversation(&conv).unwrap();
+        index
+            .upsert_moment(&MomentIndex {
+                id: "m1".to_string(),
+                conversation_id: "conv_fts".to_string(),
+                moment_type: "decision".to_string(),
+                content: "Use std::sync::Mutex for config-lock".to_string(),
+                context: Some("src/config.rs".to_string()),
+                tags: vec!["rust".to_string()],
+                created_at: "2026-01-17T14:00:00Z".to_string(),
+                relevance_score: 0.9,
+                artifact_path: "fts.json".to_string(),
+            })
+            .unwrap();
+
+        for tricky in [
+            "std::sync::Mutex",
+            "config-lock",
+            "\"unterminated quote",
+            "NOT OR AND (foo/bar)",
+            "   ",
+        ] {
+            let res = index.search_moments(tricky, 10);
+            assert!(res.is_ok(), "FTS5 query failed for {tricky:?}: {:?}", res);
+        }
+        assert_eq!(index.search_moments("std::sync::Mutex", 10).unwrap().len(), 1);
     }
 }

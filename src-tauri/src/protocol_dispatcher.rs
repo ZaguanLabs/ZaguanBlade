@@ -6,7 +6,7 @@ use crate::commands::{chat, files, tools};
 use crate::core_state::TabInfo;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tokio::fs;
 
 fn emit_blade_event(
@@ -58,6 +58,7 @@ fn hydrate_loaded_conversation(
     window: &tauri::Window,
     intent_id: uuid::Uuid,
     conversation_id: String,
+    stored_local: Option<crate::conversation_store::StoredConversation>,
     full_conversation: blade_protocol::FullConversation,
 ) {
     eprintln!(
@@ -66,39 +67,67 @@ fn hydrate_loaded_conversation(
         full_conversation.session_id
     );
 
-    {
-        let mut conversation = state.conversation.lock().unwrap();
-        conversation.clear();
-        conversation.metadata.id = conversation_id;
-        conversation.metadata.session_id = Some(full_conversation.session_id.clone());
-        conversation.metadata.title = full_conversation.title.clone();
-
-        for msg in &full_conversation.messages {
-            let role = match msg.role.as_str() {
-                "user" => crate::protocol::ChatRole::User,
-                "assistant" => crate::protocol::ChatRole::Assistant,
-                "system" => crate::protocol::ChatRole::System,
-                "tool" => crate::protocol::ChatRole::Tool,
-                _ => crate::protocol::ChatRole::User,
-            };
-
-            let mut chat_msg = crate::protocol::ChatMessage::new(role, msg.content.clone());
-            if let Some(ref tc_val) = msg.tool_calls {
-                if let Ok(tool_calls) =
-                    serde_json::from_value::<Vec<crate::protocol::ToolCall>>(tc_val.clone())
-                {
-                    chat_msg.tool_calls = Some(tool_calls);
-                }
-            }
-            chat_msg.tool_call_id = msg.tool_call_id.clone();
-            conversation.push(chat_msg);
-        }
-    }
-
-    {
+    // Acquire chat_manager BEFORE conversation to match the global lock order
+    // (chat_manager -> conversation) and prevent AB-BA deadlocks.
+    let session_id = {
         let mut mgr = state.chat_manager.lock().unwrap();
-        mgr.session_id = Some(full_conversation.session_id.clone());
-    }
+        let mut conversation = state.conversation.lock().unwrap();
+        if let Some(stored) = stored_local {
+            let session_id = stored
+                .metadata
+                .session_id
+                .clone()
+                .unwrap_or_else(|| full_conversation.session_id.clone());
+            let planning_mode = stored.metadata.planning_mode;
+            let runtime_mode = stored.metadata.runtime_mode.clone();
+            let mode_source = stored.metadata.mode_source.clone();
+            *conversation = crate::conversation::ConversationHistory::from_stored(stored);
+            conversation.metadata.session_id = Some(session_id.clone());
+            mgr.session_id = Some(session_id.clone());
+            mgr.planning_mode = planning_mode;
+            mgr.runtime_mode = runtime_mode;
+            mgr.mode_source = mode_source;
+            session_id
+        } else {
+            conversation.clear();
+            conversation.metadata.id = conversation_id;
+            conversation.metadata.session_id = Some(full_conversation.session_id.clone());
+            conversation.metadata.title = full_conversation.title.clone();
+
+            for msg in &full_conversation.messages {
+                let role = match msg.role.as_str() {
+                    "user" => crate::protocol::ChatRole::User,
+                    "assistant" => crate::protocol::ChatRole::Assistant,
+                    "system" => crate::protocol::ChatRole::System,
+                    "tool" => crate::protocol::ChatRole::Tool,
+                    _ => crate::protocol::ChatRole::User,
+                };
+
+                let mut chat_msg = crate::protocol::ChatMessage::new(role, msg.content.clone());
+                if let Some(ref tc_val) = msg.tool_calls {
+                    if let Ok(tool_calls) =
+                        serde_json::from_value::<Vec<crate::protocol::ToolCall>>(tc_val.clone())
+                    {
+                        chat_msg.tool_calls = Some(tool_calls);
+                    }
+                }
+                chat_msg.tool_call_id = msg.tool_call_id.clone();
+                conversation.push(chat_msg);
+            }
+            conversation.mark_saved();
+            mgr.session_id = Some(full_conversation.session_id.clone());
+            mgr.planning_mode = None;
+            mgr.runtime_mode = None;
+            mgr.mode_source = None;
+            full_conversation.session_id.clone()
+        }
+    };
+
+    crate::blade_event_scheduler::reset_chat_stream();
+    let _ = window.app_handle().emit(
+        crate::events::event_names::SESSION_ID_CHANGED,
+        session_id,
+    );
 
     emit_blade_event(
         window,
@@ -195,6 +224,7 @@ pub async fn dispatch(
                 blade_protocol::ChatIntent::SendMessage {
                     content,
                     model,
+                    message_id,
                     images,
                     context,
                     mentions,
@@ -229,6 +259,7 @@ pub async fn dispatch(
 
                     handle_send_message(
                         content,
+                        message_id,
                         images,
                         Some(model),
                         active_file,
@@ -257,6 +288,8 @@ pub async fn dispatch(
                     Ok(())
                 }
                 blade_protocol::ChatIntent::ClearHistory {} => {
+                    chat::graceful_close_active_chat_session(state.inner()).await;
+                    let fresh_session = crate::chat_manager::fresh_session_id();
                     {
                         let mut manager = state.chat_manager.lock().map_err(|_| {
                             blade_protocol::BladeError::Internal {
@@ -264,17 +297,27 @@ pub async fn dispatch(
                                 message: "chat state unavailable".into(),
                             }
                         })?;
-                        manager.request_stop();
-                        manager.invalidate_turn();
+                        let mut conversation = state.conversation.lock().map_err(|e| {
+                            blade_protocol::BladeError::Internal {
+                                trace_id: intent_id.to_string(),
+                                message: format!("Failed to lock conversation state: {}", e),
+                            }
+                        })?;
+                        conversation.clear();
+                        conversation.metadata.session_id = Some(fresh_session.clone());
+                        manager.session_id = Some(fresh_session.clone());
+                        manager.planning_mode = None;
+                        manager.runtime_mode = None;
+                        manager.mode_source = None;
                     }
-                    let mut conversation = state.conversation.lock().map_err(|e| {
-                        blade_protocol::BladeError::Internal {
-                            trace_id: intent_id.to_string(),
-                            message: format!("Failed to lock conversation state: {}", e),
-                        }
-                    })?;
-                    conversation.clear();
+                    if let Err(err) = chat::save_active_conversation_delta(&app_handle).await {
+                        eprintln!("[CHAT] Failed to persist cleared conversation: {}", err);
+                    }
                     crate::blade_event_scheduler::reset_chat_stream();
+                    let _ = app_handle.emit(
+                        crate::events::event_names::SESSION_ID_CHANGED,
+                        fresh_session,
+                    );
                     emit_blade_event(
                         &window,
                         Some(intent_id.to_string()),
@@ -1097,6 +1140,11 @@ pub async fn dispatch(
             blade_protocol::HistoryIntent::LoadConversation { session_id } => {
                 println!("[History] LoadConversation: session={}", session_id);
 
+                chat::graceful_close_active_chat_session(state.inner()).await;
+                if let Err(err) = chat::save_active_conversation_delta(&app_handle).await {
+                    eprintln!("[History] Failed to save active conversation before load: {}", err);
+                }
+
                 let is_local = state.is_local_model_active().await;
                 let loaded = if is_local {
                     let blocking_app_handle = app_handle.clone();
@@ -1104,17 +1152,22 @@ pub async fn dispatch(
                     tokio::task::spawn_blocking(move || {
                         let state = blocking_app_handle.state::<AppState>();
                         let stored = state.with_conversation_store(|store| {
-                            store.load_conversation(&session_id_for_load)
+                            let loaded = store.load_conversation(&session_id_for_load)?;
+                            store.set_active(&session_id_for_load)?;
+                            Ok(loaded)
                         })?;
                         let messages = stored
                             .messages
-                            .into_iter()
+                            .iter()
                             .map(|m| blade_protocol::HistoryMessage {
-                                role: m.role,
-                                content: m.content,
-                                tool_calls: None,
-                                tool_call_id: m.tool_call_id,
-                                created_at: chrono::Utc::now().to_rfc3339(),
+                                role: m.role.clone(),
+                                content: m.content.clone(),
+                                tool_calls: m
+                                    .tool_calls
+                                    .as_ref()
+                                    .and_then(|tc| serde_json::to_value(tc).ok()),
+                                tool_call_id: m.tool_call_id.clone(),
+                                created_at: stored.metadata.updated_at.to_rfc3339(),
                             })
                             .collect();
 
@@ -1125,16 +1178,22 @@ pub async fn dispatch(
                             .unwrap_or_else(|| "unknown".to_string());
 
                         let full_conversation = blade_protocol::FullConversation {
-                            session_id: stored.metadata.session_id.unwrap_or(session_id_for_load),
+                            session_id: stored
+                                .metadata
+                                .session_id
+                                .clone()
+                                .unwrap_or(session_id_for_load),
                             project_id,
-                            title: stored.metadata.title,
+                            title: stored.metadata.title.clone(),
                             created_at: stored.metadata.created_at.to_rfc3339(),
                             last_active_at: stored.metadata.updated_at.to_rfc3339(),
                             message_count: stored.metadata.message_count as u32,
                             messages,
                         };
-                        Ok::<(String, blade_protocol::FullConversation), String>((
-                            stored.metadata.id,
+                        let conv_id = stored.metadata.id.clone();
+                        Ok::<(String, Option<crate::conversation_store::StoredConversation>, blade_protocol::FullConversation), String>((
+                            conv_id,
+                            Some(stored),
                             full_conversation,
                         ))
                     })
@@ -1146,16 +1205,17 @@ pub async fn dispatch(
                     ws_manager
                         .request_history_detail(session_id)
                         .await
-                        .map(|full| (uuid::Uuid::new_v4().to_string(), full))
+                        .map(|full| (uuid::Uuid::new_v4().to_string(), None, full))
                 };
 
                 match loaded {
-                    Ok((conversation_id, full_conversation)) => {
+                    Ok((conversation_id, stored_local, full_conversation)) => {
                         hydrate_loaded_conversation(
                             &state,
                             &window,
                             intent_id,
                             conversation_id,
+                            stored_local,
                             full_conversation,
                         );
                         Ok(())

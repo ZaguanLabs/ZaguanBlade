@@ -76,6 +76,7 @@ fn build_context_pack_internal(
     provided_service: Option<&LanguageService>,
 ) -> ContextPackPayload {
     let started_at = Instant::now();
+    let walk_deadline = started_at + std::time::Duration::from_secs(3);
     let queries = normalized_queries(&request.query, &request.queries);
     if queries.is_empty() {
         return error_payload("unsupported", "fast_context requires a non-empty query");
@@ -140,6 +141,7 @@ fn build_context_pack_internal(
         normalized_open_files.clone(),
     );
 
+    let workspace_files = collect_workspace_file_list(workspace_root, 15_000, walk_deadline);
     let owned_service;
     let service = if let Some(service) = provided_service {
         service
@@ -150,13 +152,14 @@ fn build_context_pack_internal(
                 let mut payload = error_payload("index_unavailable", &error);
                 payload.queries_used = queries;
                 payload.workspace = Some(workspace);
-                payload.project_context = Some(build_project_context(
+                payload.project_context = Some(build_project_context_with_files(
                     workspace_root,
                     include_project_index_min,
                     normalized_active_file.as_deref(),
                     &normalized_open_files,
                     &[],
                     None,
+                    &workspace_files,
                 ));
                 payload.timing_ms = Some(started_at.elapsed().as_millis() as u64);
                 return payload;
@@ -176,11 +179,15 @@ fn build_context_pack_internal(
     );
 
     if primary.is_empty() {
-        primary = collect_fallback_path_matches_for_queries(workspace_root, &queries, max_results);
+        primary = collect_fallback_path_matches_for_queries_with_files(
+            &workspace_files,
+            &queries,
+            max_results,
+        );
     }
 
     let related_tests = if include_tests {
-        collect_related_tests(workspace_root, &primary, max_results.min(6))
+        collect_related_tests(&workspace_files, &primary, max_results.min(6))
     } else {
         Vec::new()
     };
@@ -189,7 +196,7 @@ fn build_context_pack_internal(
     let related_docs = if include_docs {
         collect_related_docs(
             service,
-            workspace_root,
+            &workspace_files,
             &combined_query,
             max_results.min(6),
         )
@@ -207,8 +214,8 @@ fn build_context_pack_internal(
     let related_files = collect_related_files_from_enrichments(&enriched_files, max_results);
 
     let confidence = context_pack_confidence(&primary, &enriched_files, index_health.as_ref());
-    let impact = build_context_impact(
-        workspace_root,
+    let impact = build_context_impact_with_files(
+        &workspace_files,
         service,
         &queries,
         request.intent.as_deref(),
@@ -221,13 +228,14 @@ fn build_context_pack_internal(
         .iter()
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
-    let project_context = build_project_context(
+    let project_context = build_project_context_with_files(
         workspace_root,
         include_project_index_min,
         normalized_active_file.as_deref(),
         &normalized_open_files,
         &primary_paths,
         index_health.as_ref(),
+        &workspace_files,
     );
 
     let summary = if let Some(first) = primary.first() {
@@ -406,6 +414,7 @@ fn build_workspace_payload(
     }
 }
 
+#[cfg(test)]
 fn build_project_context(
     workspace_root: &Path,
     include_project_index_min: bool,
@@ -413,6 +422,31 @@ fn build_project_context(
     open_files: &[String],
     candidate_paths: &[String],
     index_health: Option<&IndexHealthSnapshot>,
+) -> ContextProjectInfo {
+    let files = collect_workspace_file_list(
+        workspace_root,
+        15_000,
+        Instant::now() + std::time::Duration::from_secs(3),
+    );
+    build_project_context_with_files(
+        workspace_root,
+        include_project_index_min,
+        active_file,
+        open_files,
+        candidate_paths,
+        index_health,
+        &files,
+    )
+}
+
+fn build_project_context_with_files(
+    workspace_root: &Path,
+    include_project_index_min: bool,
+    active_file: Option<&str>,
+    open_files: &[String],
+    candidate_paths: &[String],
+    index_health: Option<&IndexHealthSnapshot>,
+    workspace_files: &[String],
 ) -> ContextProjectInfo {
     let context_dir = get_zblade_dir(workspace_root).join("context");
     let project_index_min_path = context_dir.join("project_index_min.md");
@@ -434,7 +468,7 @@ fn build_project_context(
         project_index_min_included,
     );
     let (source, confidence, reason) = structured_project_source(index_health);
-    let source_files = collect_project_source_files(workspace_root, 5_000);
+    let source_files = collect_project_source_files_from_list(workspace_files, 5_000);
     let languages = project_language_summaries(&source_files);
     let top_directories = project_directory_summaries(&source_files);
     let likely_entry_points = likely_entry_points(&source_files);
@@ -528,34 +562,65 @@ fn structured_project_source(
     }
 }
 
-fn collect_project_source_files(workspace_root: &Path, limit: usize) -> Vec<String> {
+/// Single `.gitignore`-aware, deadline-bounded workspace walk shared across
+/// project summary, fallback path matching, test discovery, and doc discovery.
+fn collect_workspace_file_list(
+    workspace_root: &Path,
+    max_files: usize,
+    deadline: Instant,
+) -> Vec<String> {
     let mut files = Vec::new();
-
-    for entry in walkdir::WalkDir::new(workspace_root)
+    let mut builder = ignore::WalkBuilder::new(workspace_root);
+    builder
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            let relative = relative_path(workspace_root, entry.path());
-            !should_skip_path(&relative)
-        })
-        .filter_map(Result::ok)
-    {
-        if !entry.file_type().is_file() {
+        .max_depth(Some(8))
+        .standard_filters(true)
+        .hidden(false)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true);
+
+    let root_for_filter = workspace_root.to_path_buf();
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let relative = relative_path(&root_for_filter, entry.path());
+        !should_skip_path(&relative)
+    });
+
+    for (seen, entry) in builder.build().enumerate() {
+        if seen % 256 == 0 && Instant::now() >= deadline {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let relative = relative_path(workspace_root, entry.path());
-        let relative_path = PathBuf::from(&relative);
-        if !is_code_file(&relative_path) {
+        let rel = relative_path(workspace_root, entry.path());
+        if rel.is_empty() || should_skip_path(&rel) {
             continue;
         }
-        files.push(relative);
-        if files.len() >= limit {
+        files.push(rel);
+        if files.len() >= max_files {
             break;
         }
     }
 
     files.sort();
     files
+}
+
+fn collect_project_source_files_from_list(workspace_files: &[String], limit: usize) -> Vec<String> {
+    workspace_files
+        .iter()
+        .filter(|relative| is_code_file(Path::new(relative)))
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 fn project_language_summaries(files: &[String]) -> Vec<ProjectLanguageSummary> {
@@ -845,8 +910,22 @@ fn aggregate_primary_hits(
     })
 }
 
+#[cfg(test)]
 fn collect_fallback_path_matches_for_queries(
     workspace_root: &Path,
+    queries: &[String],
+    max_results: usize,
+) -> Vec<ContextFileResult> {
+    let files = collect_workspace_file_list(
+        workspace_root,
+        15_000,
+        Instant::now() + std::time::Duration::from_secs(3),
+    );
+    collect_fallback_path_matches_for_queries_with_files(&files, queries, max_results)
+}
+
+fn collect_fallback_path_matches_for_queries_with_files(
+    workspace_files: &[String],
     queries: &[String],
     max_results: usize,
 ) -> Vec<ContextFileResult> {
@@ -859,22 +938,8 @@ fn collect_fallback_path_matches_for_queries(
     }
 
     let mut items = Vec::new();
-    for entry in walkdir::WalkDir::new(workspace_root)
-        .follow_links(false)
-        .max_depth(8)
-        .into_iter()
-        .filter_entry(|entry| {
-            let relative = relative_path(workspace_root, entry.path());
-            !should_skip_path(&relative)
-        })
-        .filter_map(Result::ok)
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let rel = relative_path(workspace_root, path);
-        if is_test_path(&rel) || is_doc_path(&rel) {
+    for rel in workspace_files {
+        if is_test_path(rel) || is_doc_path(rel) {
             continue;
         }
         let lower = rel.to_ascii_lowercase();
@@ -883,7 +948,7 @@ fn collect_fallback_path_matches_for_queries(
             continue;
         }
         items.push(ContextFileResult {
-            path: rel,
+            path: rel.clone(),
             score: (45 + matches as u32 * 8).min(70),
             reason: "File path matches terms from the request.".to_string(),
             why: vec![
@@ -1197,8 +1262,36 @@ fn collect_context_related_files(
     Ok(related)
 }
 
+#[cfg(test)]
 fn build_context_impact(
     workspace_root: &Path,
+    service: &LanguageService,
+    queries: &[String],
+    intent: Option<&str>,
+    primary: &[ContextFileResult],
+    enriched_files: &[ContextFileEnrichment],
+    index_health: Option<&IndexHealthSnapshot>,
+    max_results: usize,
+) -> Option<ContextImpactSummary> {
+    let files = collect_workspace_file_list(
+        workspace_root,
+        15_000,
+        Instant::now() + std::time::Duration::from_secs(3),
+    );
+    build_context_impact_with_files(
+        &files,
+        service,
+        queries,
+        intent,
+        primary,
+        enriched_files,
+        index_health,
+        max_results,
+    )
+}
+
+fn build_context_impact_with_files(
+    workspace_files: &[String],
     service: &LanguageService,
     queries: &[String],
     intent: Option<&str>,
@@ -1355,7 +1448,7 @@ fn build_context_impact(
         })
         .collect::<Vec<_>>();
     let likely_tests =
-        collect_related_tests(workspace_root, &impacted_as_results, max_results.min(6));
+        collect_related_tests(workspace_files, &impacted_as_results, max_results.min(6));
     let index_fresh =
         index_health.is_some_and(|health| matches!(health.status, IndexHealthStatus::Fresh));
     let risk = context_impact_risk(impacted_files.len(), reference_count, likely_tests.len());
@@ -1684,7 +1777,7 @@ fn range_cap_for_path(path: &str) -> u32 {
 }
 
 fn collect_related_tests(
-    workspace_root: &Path,
+    workspace_files: &[String],
     primary: &[ContextFileResult],
     limit: usize,
 ) -> Vec<ContextFileResult> {
@@ -1692,27 +1785,10 @@ fn collect_related_tests(
         return Vec::new();
     }
 
-    // Walk the workspace once (pruning skipped directories at descent time)
-    // instead of one full walk per primary file.
-    let mut test_paths = Vec::new();
-    for entry in walkdir::WalkDir::new(workspace_root)
-        .follow_links(false)
-        .max_depth(8)
-        .into_iter()
-        .filter_entry(|entry| {
-            let relative = relative_path(workspace_root, entry.path());
-            !should_skip_path(&relative)
-        })
-        .filter_map(Result::ok)
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = relative_path(workspace_root, entry.path());
-        if is_test_path(&rel) {
-            test_paths.push(rel);
-        }
-    }
+    let test_paths: Vec<&String> = workspace_files
+        .iter()
+        .filter(|rel| is_test_path(rel))
+        .collect();
 
     let mut seen = HashSet::new();
     let mut tests = Vec::new();
@@ -1726,6 +1802,7 @@ fn collect_related_tests(
         let stem_lower = stem.to_ascii_lowercase();
 
         for rel in &test_paths {
+            let rel: &String = rel;
             if seen.contains(rel) {
                 continue;
             }
@@ -1759,7 +1836,7 @@ fn collect_related_tests(
 
 fn collect_related_docs(
     service: &LanguageService,
-    workspace_root: &Path,
+    workspace_files: &[String],
     query: &str,
     limit: usize,
 ) -> Vec<ContextFileResult> {
@@ -1768,7 +1845,7 @@ fn collect_related_docs(
         return indexed;
     }
 
-    collect_related_docs_by_path(workspace_root, query, limit)
+    collect_related_docs_by_path(workspace_files, query, limit)
 }
 
 fn collect_indexed_doc_sections(
@@ -1850,7 +1927,7 @@ fn markdown_heading_level(symbol: &Symbol) -> Option<usize> {
 }
 
 fn collect_related_docs_by_path(
-    workspace_root: &Path,
+    workspace_files: &[String],
     query: &str,
     limit: usize,
 ) -> Vec<ContextFileResult> {
@@ -1860,21 +1937,8 @@ fn collect_related_docs_by_path(
     }
 
     let mut docs = Vec::new();
-    for entry in walkdir::WalkDir::new(workspace_root)
-        .follow_links(false)
-        .max_depth(6)
-        .into_iter()
-        .filter_entry(|entry| {
-            let relative = relative_path(workspace_root, entry.path());
-            !should_skip_path(&relative)
-        })
-        .filter_map(Result::ok)
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = relative_path(workspace_root, entry.path());
-        if !is_doc_path(&rel) {
+    for rel in workspace_files {
+        if !is_doc_path(rel) {
             continue;
         }
         let lower = rel.to_ascii_lowercase();
@@ -1883,7 +1947,7 @@ fn collect_related_docs_by_path(
             continue;
         }
         docs.push(ContextFileResult {
-            path: rel,
+            path: rel.clone(),
             score: (50 + matches as u32 * 6).min(72),
             reason: "Documentation path matches terms from the request.".to_string(),
             why: vec![format!(

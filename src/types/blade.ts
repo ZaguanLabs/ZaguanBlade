@@ -53,7 +53,7 @@ export type ChatMention = {
 };
 
 export type ChatIntent =
-    | { type: "SendMessage"; payload: { content: string; model: string; images?: ChatImagePayload[]; context?: EditorContext; mentions?: ChatMention[]; resources?: ChatResourcePayload[]; mode?: ChatMode } }
+    | { type: "SendMessage"; payload: { content: string; model: string; message_id?: string; images?: ChatImagePayload[]; context?: EditorContext; mentions?: ChatMention[]; resources?: ChatResourcePayload[]; mode?: ChatMode } }
     | { type: "StopGeneration"; payload: Record<string, never> }
     | { type: "ClearHistory"; payload: Record<string, never> }
     | { type: "NewConversation"; payload: { model: string } }

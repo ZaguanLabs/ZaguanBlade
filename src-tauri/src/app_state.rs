@@ -97,6 +97,7 @@ pub struct AppState {
     pub ws_connection: Arc<WsConnectionManager>,       // Persistent WebSocket connection to zcoderd
     pub pending_error_feedback: Mutex<Option<String>>, // Recovery hint to prepend to next user message
     pub remote_control: crate::remote_control::RemoteControlService,
+    pub active_artifact_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     keyring_hydrated_tx: tokio::sync::watch::Sender<bool>,
     keyring_hydrated_rx: tokio::sync::watch::Receiver<bool>,
 }
@@ -192,6 +193,7 @@ impl AppState {
             ws_connection,
             pending_error_feedback: Mutex::new(None),
             remote_control: crate::remote_control::RemoteControlService::new(),
+            active_artifact_tasks: Mutex::new(Vec::new()),
             keyring_hydrated_tx,
             keyring_hydrated_rx,
         }
@@ -407,7 +409,33 @@ impl AppState {
         Ok(())
     }
 
+    pub fn track_artifact_task(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut tasks) = self.active_artifact_tasks.lock() {
+            tasks.retain(|existing| !existing.is_finished());
+            tasks.push(handle);
+        }
+    }
+
+    pub async fn drain_artifact_tasks(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            match self.active_artifact_tasks.lock() {
+                Ok(mut tasks) => std::mem::take(&mut *tasks),
+                Err(_) => Vec::new(),
+            }
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+
     pub async fn is_local_model_active(&self) -> bool {
+        self.wait_for_keyring_hydrated().await;
         if let Some(selected) = self.selected_model.lock().unwrap().as_ref() {
             return selected.is_local();
         }
