@@ -9,6 +9,7 @@ use tauri::{Manager, State};
 
 use crate::app_state::AppState;
 use crate::blade_protocol::Version;
+use crate::commands::require_main_window;
 use crate::config::RemoteAiConfig;
 use crate::core_state::{
     ChatStateSnapshot, CoreStateSnapshot, EditorStateSnapshot, PendingApproval, ProtocolInfo,
@@ -92,7 +93,11 @@ fn build_core_state_snapshot(state: &AppState) -> CoreStateSnapshot {
 /// Returns the startup bootstrap payload used to hydrate the frontend shell
 /// in a single atomic roundtrip (avoiding sequential post-mount waterfalls).
 #[tauri::command]
-pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapState, String> {
+pub async fn bootstrap_state(
+    window: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+) -> Result<BootstrapState, String> {
+    require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
         let state = app_handle.state::<AppState>();
         let workspace_root = state.workspace.lock().unwrap().workspace.clone();
@@ -142,6 +147,10 @@ pub async fn bootstrap_state(app_handle: tauri::AppHandle) -> Result<BootstrapSt
 
 /// Returns the current feature flags configuration.
 #[tauri::command]
-pub fn get_feature_flags(state: State<'_, AppState>) -> FeatureFlagsSnapshot {
-    state.feature_flags.snapshot()
+pub fn get_feature_flags(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<FeatureFlagsSnapshot, String> {
+    require_main_window(&window)?;
+    Ok(state.feature_flags.snapshot())
 }

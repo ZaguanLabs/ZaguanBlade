@@ -18,6 +18,7 @@
 const SECRET_FILE_EXTENSIONS: &[&str] = &[
     ".pem",
     ".key",
+    ".p8",
     ".p12",
     ".pfx",
     ".keystore",
@@ -25,6 +26,8 @@ const SECRET_FILE_EXTENSIONS: &[&str] = &[
     ".ppk",
     ".asc",
     ".gpg",
+    ".kdbx",
+    ".ovpn",
 ];
 
 /// Exact secret file names (SSH keys, package-manager auth, etc.).
@@ -38,7 +41,10 @@ const SECRET_FILE_NAMES: &[&str] = &[
     ".pypirc",
     ".pgpass",
     "credentials.json",
+    "auth.json",
 ];
+
+const SSH_PRIVATE_KEY_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
 /// True when `path` names a file that is credentials/key-material end to end, so
 /// it should never be scanned for semantic anchors. Conservative on purpose:
@@ -47,12 +53,19 @@ pub fn is_secret_file(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
 
-    if SECRET_FILE_NAMES.iter().any(|n| lower == *n) {
-        return true;
-    }
     // `id_rsa.pub` and friends are public keys — do not deny those.
     if lower.ends_with(".pub") {
         return false;
+    }
+    if SECRET_FILE_NAMES.iter().any(|n| lower == *n) {
+        return true;
+    }
+    if SSH_PRIVATE_KEY_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('-'))
+    }) {
+        return true;
     }
     SECRET_FILE_EXTENSIONS
         .iter()
@@ -88,6 +101,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "sk-", // Stripe / OpenAI-style
     "shpat_",
     "shpss_",     // Shopify
+    "SG.",        // SendGrid
     "eyJ",        // JWT (base64 of `{"`)
     "-----BEGIN", // PEM block header
 ];
@@ -128,10 +142,11 @@ fn flush_token(token: &mut String, out: &mut String) {
 }
 
 /// Chars that stay *inside* a token. Structural punctuation (quotes, brackets,
-/// `:`, `,`, whitespace, …) is a boundary, so paths, routes and URLs break into
-/// short, non-secret pieces while contiguous keys stay whole.
+/// `:`, `,`, `=`, `@`, whitespace, …) is a boundary so `.env` `KEY=VALUE`,
+/// query params `?token=...`, and URL credentials `user:pass@host` break into
+/// distinct value tokens that match prefixes and entropy checks.
 fn is_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+' | '=' | '.' | '@' | '~')
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+' | '.' | '~')
 }
 
 fn looks_secret(token: &str) -> bool {
@@ -155,17 +170,28 @@ fn generic_high_entropy_secret(token: &str) -> bool {
     if token.len() < 24 {
         return false;
     }
+    // Never mistake URLs (`//host/path`) or path+extension segments for secrets.
+    if token.contains("//") || (token.contains('.') && token.contains('/')) {
+        return false;
+    }
     if !token
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.'))
     {
         return false;
     }
     let has_digit = token.chars().any(|c| c.is_ascii_digit());
     let has_alpha = token.chars().any(|c| c.is_ascii_alphabetic());
+    let has_upper = token.chars().any(|c| c.is_ascii_uppercase());
     let has_base64_symbol = token.chars().any(|c| matches!(c, '+' | '/' | '='));
     let looks_hex = token.len() >= 32 && token.chars().all(|c| c.is_ascii_hexdigit());
-    let credential_shape = (has_digit && has_alpha) || has_base64_symbol || looks_hex;
+    let credential_shape = if token.contains('.') {
+        // Dotted tokens (outside known prefixes like `eyJ` / `SG.`) require mixed case + digits
+        // so hostnames, version strings, and dotted i18n/config keys are preserved.
+        has_digit && has_alpha && has_upper
+    } else {
+        (has_digit && has_alpha) || has_base64_symbol || looks_hex
+    };
     if !credential_shape {
         return false;
     }
@@ -293,6 +319,39 @@ mod tests {
         assert!(out.starts_with("apiKey=\""));
         assert!(out.contains("<redacted>"));
         assert!(out.contains("region=\"us-east-1\"")); // untouched
+    }
+
+    #[test]
+    fn redacts_unspaced_env_and_url_credentials() {
+        for (input, leaked) in [
+            (
+                "JWT=eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            ),
+            (
+                "GOOGLE_TOKEN=ya29.a0AfH6SMBx1234567890",
+                "ya29.a0AfH6SMBx1234567890",
+            ),
+            ("OPENAI_KEY=sk-1234567890", "sk-1234567890"),
+            (
+                "https://api.example.com?token=eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            ),
+            (
+                "postgres://user:aB3xQ9zL2mN8pR4tV6wY0cE5dF7gH1jK@db.internal/app",
+                "aB3xQ9zL2mN8pR4tV6wY0cE5dF7gH1jK",
+            ),
+        ] {
+            let out = redact_secret_tokens(input);
+            assert!(
+                out.contains("<redacted>") && !out.contains(leaked),
+                "expected redaction for {input}, got {out}"
+            );
+        }
+        assert!(is_secret_file("/home/u/.ssh/id_ed25519_work"));
+        assert!(!is_secret_file("/home/u/.ssh/id_ed25519_work.pub"));
+        assert!(is_secret_file("AuthKey.p8"));
+        assert!(is_secret_file("config/auth.json"));
     }
 
     #[test]

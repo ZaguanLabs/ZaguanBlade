@@ -1,5 +1,7 @@
 export interface RemoteAiConfig {
     api_key: string;
+    has_api_key?: boolean;
+    clear_api_key?: boolean;
     user_id: string;
     user_email: string;
     tier: string;
@@ -8,7 +10,6 @@ export interface RemoteAiConfig {
     language: string;
     editor_font_size: number;
     chat_font_size: number;
-    telegram_bot_token?: string;
 }
 
 export interface LocalAiConfig {
@@ -16,6 +17,8 @@ export interface LocalAiConfig {
     ollama_url: string;
     ollama_cloud_enabled: boolean;
     ollama_cloud_api_key: string;
+    has_ollama_cloud_api_key?: boolean;
+    clear_ollama_cloud_api_key?: boolean;
     openai_compat_enabled: boolean;
     openai_compat_url: string;
     hidden_local_models: string[];

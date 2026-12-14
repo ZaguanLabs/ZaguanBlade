@@ -34,6 +34,8 @@ export interface SettingsState extends ProjectPreferences {
     };
     account: {
         apiKey: string;
+        hasApiKey: boolean;
+        clearApiKey: boolean;
         userId: string;
         email: string;
         tier: string;
@@ -43,11 +45,12 @@ export interface SettingsState extends ProjectPreferences {
         ollamaUrl: string;
         ollamaCloudEnabled: boolean;
         ollamaCloudApiKey: string;
+        hasOllamaCloudApiKey: boolean;
+        clearOllamaCloudApiKey: boolean;
         openaiCompatEnabled: boolean;
         openaiCompatUrl: string;
         hiddenModels: string[];
     };
-    telegramBotToken?: string;
 }
 
 export function normalizeOpenAiCompatUrl(url: string): string {
@@ -89,6 +92,8 @@ export const defaultSettings: SettingsState = {
     },
     account: {
         apiKey: '',
+        hasApiKey: false,
+        clearApiKey: false,
         userId: '',
         email: '',
         tier: '',
@@ -98,6 +103,8 @@ export const defaultSettings: SettingsState = {
         ollamaUrl: 'http://localhost:11434',
         ollamaCloudEnabled: false,
         ollamaCloudApiKey: '',
+        hasOllamaCloudApiKey: false,
+        clearOllamaCloudApiKey: false,
         openaiCompatEnabled: false,
         openaiCompatUrl: 'http://localhost:8080',
         hiddenModels: [],
@@ -107,7 +114,7 @@ export const defaultSettings: SettingsState = {
     warmupContextPrefetch: true, // Default: enabled (opt-out)
 };
 
-export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsState, 'account' | 'configuration' | 'telegramBotToken'> {
+export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsState, 'account' | 'configuration'> {
     return {
         configuration: {
             theme: normalizeThemeId(backend.theme),
@@ -117,12 +124,13 @@ export function backendRemoteToFrontend(backend: RemoteAiConfig): Pick<SettingsS
             chatFontSize: Math.max(MIN_CONTENT_FONT_SIZE, Math.min(MAX_CONTENT_FONT_SIZE, Math.round(backend.chat_font_size || DEFAULT_CHAT_FONT_SIZE))),
         },
         account: {
-            apiKey: backend.api_key,
+            apiKey: '',
+            hasApiKey: Boolean(backend.has_api_key || backend.api_key),
+            clearApiKey: false,
             userId: backend.user_id,
             email: backend.user_email,
             tier: backend.tier,
         },
-        ...(backend.telegram_bot_token !== undefined ? { telegramBotToken: backend.telegram_bot_token } : {}),
     };
 }
 
@@ -132,7 +140,9 @@ export function backendLocalToFrontend(backend: LocalAiConfig): Pick<SettingsSta
             ollamaEnabled: backend.ollama_enabled,
             ollamaUrl: backend.ollama_url,
             ollamaCloudEnabled: backend.ollama_cloud_enabled,
-            ollamaCloudApiKey: backend.ollama_cloud_api_key,
+            ollamaCloudApiKey: '',
+            hasOllamaCloudApiKey: Boolean(backend.has_ollama_cloud_api_key || backend.ollama_cloud_api_key),
+            clearOllamaCloudApiKey: false,
             openaiCompatEnabled: backend.openai_compat_enabled,
             openaiCompatUrl: normalizeOpenAiCompatUrl(backend.openai_compat_url),
             hiddenModels: backend.hidden_local_models ?? [],
@@ -143,6 +153,8 @@ export function backendLocalToFrontend(backend: LocalAiConfig): Pick<SettingsSta
 export function frontendRemoteToBackend(frontend: SettingsState): RemoteAiConfig {
     return {
         api_key: frontend.account.apiKey,
+        has_api_key: frontend.account.hasApiKey,
+        clear_api_key: frontend.account.clearApiKey,
         user_id: frontend.account.userId,
         user_email: frontend.account.email,
         tier: frontend.account.tier,
@@ -151,7 +163,6 @@ export function frontendRemoteToBackend(frontend: SettingsState): RemoteAiConfig
         language: normalizeAppLanguage(frontend.configuration.language),
         editor_font_size: frontend.configuration.editorFontSize,
         chat_font_size: frontend.configuration.chatFontSize,
-        ...(frontend.telegramBotToken !== undefined ? { telegram_bot_token: frontend.telegramBotToken } : {}),
     };
 }
 
@@ -161,6 +172,8 @@ export function frontendLocalToBackend(frontend: SettingsState): LocalAiConfig {
         ollama_url: frontend.localAi.ollamaUrl,
         ollama_cloud_enabled: frontend.localAi.ollamaCloudEnabled,
         ollama_cloud_api_key: frontend.localAi.ollamaCloudApiKey,
+        has_ollama_cloud_api_key: frontend.localAi.hasOllamaCloudApiKey,
+        clear_ollama_cloud_api_key: frontend.localAi.clearOllamaCloudApiKey,
         openai_compat_enabled: frontend.localAi.openaiCompatEnabled,
         openai_compat_url: normalizeOpenAiCompatUrl(frontend.localAi.openaiCompatUrl),
         hidden_local_models: frontend.localAi.hiddenModels,

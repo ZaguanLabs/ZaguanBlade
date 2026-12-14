@@ -565,7 +565,9 @@
     "ollamaCloud": {
       "title": "Ollama Cloud",
       "description": "Activa los modelos de Ollama Cloud (requiere clave API para los modelos cloud terminados en :cloud).",
-      "apiKeyHelp": "Necesaria para los modelos cloud (los que terminan en :cloud). Consigue tu clave en ollama.com."
+      "apiKeyHelp": "Necesaria para los modelos cloud (los que terminan en :cloud). Consigue tu clave en ollama.com.",
+      "apiKeyStoredPlaceholder": "Guardada en el llavero del sistema (introduce una clave nueva para sustituirla)",
+      "clearSavedApiKey": "Borrar clave guardada"
     },
     "openaiCompat": {
       "title": "Servidor compatible con OpenAI",
@@ -678,6 +680,8 @@
       "openVerification": "Abrir página de verificación",
       "manualApiKey": "Clave API manual",
       "manualApiKeyHint": "Úsala solo para una clave existente o desarrollo local.",
+      "apiKeyStoredPlaceholder": "Guardada en el llavero del sistema (introduce una clave nueva para sustituirla)",
+      "clearSavedApiKey": "Borrar clave guardada",
       "ssoFailed": "Error al iniciar sesión.",
       "ssoStatus": {
         "starting": "Iniciando sesión en el navegador...",
@@ -747,7 +751,10 @@
         "missingBotDetails": "Telegram aceptó el token, pero no devolvió los datos del bot. Vuelve a intentarlo o genera un token nuevo con BotFather."
       },
       "showBotToken": "Mostrar token del bot",
-      "hideBotToken": "Ocultar token del bot"
+      "hideBotToken": "Ocultar token del bot",
+      "pairingCodeExpired": "Tu código de emparejamiento de un solo uso ha caducado. Genera un código nuevo para emparejar Telegram.",
+      "regeneratePairingCode": "Nuevo código de emparejamiento",
+      "pairedSessionHint": "Este bot está emparejado con tu chat de Telegram y se mantendrá emparejado entre reinicios. Desconéctalo para desvincularlo o emparejar otro chat."
     },
     "integrations": {
       "title": "MCP / ACP",

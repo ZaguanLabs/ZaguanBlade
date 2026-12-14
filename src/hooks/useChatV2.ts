@@ -1051,7 +1051,7 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
             modelRefreshRef.current = null;
             unlisten();
         };
-    }, [refreshModels, remoteSettings?.api_key, remoteSettings?.user_id, remoteSettings?.tier]);
+    }, [refreshModels, remoteSettings?.has_api_key, remoteSettings?.api_key, remoteSettings?.user_id, remoteSettings?.tier]);
 
     // Main Tauri & Blade event bridge
     useEffect(() => {
@@ -1225,7 +1225,12 @@ export function useChatV2(options: UseChatV2Options = {}): ChatRuntimeActions {
                 decision: payload.decision,
             };
 
-            if (autoApproveRunCommandsRef.current && request.toolName === 'run_command') {
+            // Hook and server policy APPROVAL_REQUEST escalations must never be
+            // silently bypassed by per-project autoApproveRunCommands (YOLO mode).
+            const isPolicyOrHookEscalation = Boolean(
+                request.source?.trim() || request.ruleName?.trim() || request.message?.trim()
+            );
+            if (autoApproveRunCommandsRef.current && request.toolName === 'run_command' && !isPolicyOrHookEscalation) {
                 markToolCallsExecutingLocallyRef.current([request.toolCallId]);
                 chatStore.setPendingApprovalRequest(null);
                 chatStore.setWaitingForApproval(false);

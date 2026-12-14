@@ -4,6 +4,132 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+const WORKSPACE_TRUST_FILE: &str = "workspace_trust.json";
+const WORKSPACE_TRUST_MAX_ENTRIES: usize = 512;
+
+#[derive(Default, Serialize, Deserialize)]
+struct WorkspaceTrustFile {
+    schema_version: u32,
+    auto_approve_workspaces: std::collections::BTreeMap<String, bool>,
+}
+
+#[cfg(test)]
+static TEST_WORKSPACE_TRUST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+fn workspace_trust_key(project_path: &Path) -> String {
+    let canonical = fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    canonical.to_string_lossy().into_owned()
+}
+
+fn load_workspace_auto_approve_from_dir(config_dir: &Path, project_path: &Path) -> bool {
+    let key = workspace_trust_key(project_path);
+    let path = config_dir.join(WORKSPACE_TRUST_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    serde_json::from_slice::<WorkspaceTrustFile>(&bytes)
+        .ok()
+        .filter(|file| file.schema_version == 1)
+        .and_then(|file| file.auto_approve_workspaces.get(&key).copied())
+        .unwrap_or(false)
+}
+
+fn save_workspace_auto_approve_in_dir(
+    config_dir: &Path,
+    project_path: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("Failed to create global config dir: {}", e))?;
+    let key = workspace_trust_key(project_path);
+    let path = config_dir.join(WORKSPACE_TRUST_FILE);
+    let mut map = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<WorkspaceTrustFile>(&bytes).ok())
+        .filter(|file| file.schema_version == 1)
+        .map(|file| file.auto_approve_workspaces)
+        .unwrap_or_default();
+
+    if enabled {
+        map.insert(key, true);
+        while map.len() > WORKSPACE_TRUST_MAX_ENTRIES {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+    } else {
+        map.remove(&key);
+    }
+
+    let bytes = serde_json::to_vec_pretty(&WorkspaceTrustFile {
+        schema_version: 1,
+        auto_approve_workspaces: map,
+    })
+    .map_err(|e| format!("Failed to serialize workspace trust: {}", e))?;
+
+    let temp = path.with_file_name(format!(".workspace-trust-{}.tmp", uuid::Uuid::new_v4()));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_res.map_err(|e| format!("Failed to write workspace trust: {}", e))
+}
+
+#[cfg(not(test))]
+pub fn load_workspace_auto_approve(project_path: &Path) -> bool {
+    load_workspace_auto_approve_from_dir(&crate::config::default_global_config_dir(), project_path)
+}
+
+#[cfg(test)]
+pub fn load_workspace_auto_approve(project_path: &Path) -> bool {
+    let key = workspace_trust_key(project_path);
+    TEST_WORKSPACE_TRUST
+        .lock()
+        .unwrap()
+        .get(&key)
+        .copied()
+        .unwrap_or(false)
+}
+
+#[cfg(not(test))]
+pub fn save_workspace_auto_approve(project_path: &Path, enabled: bool) -> Result<(), String> {
+    save_workspace_auto_approve_in_dir(
+        &crate::config::default_global_config_dir(),
+        project_path,
+        enabled,
+    )
+}
+
+#[cfg(test)]
+pub fn save_workspace_auto_approve(project_path: &Path, enabled: bool) -> Result<(), String> {
+    let key = workspace_trust_key(project_path);
+    let mut guard = TEST_WORKSPACE_TRUST.lock().unwrap();
+    if enabled {
+        guard.insert(key, true);
+    } else {
+        guard.remove(&key);
+    }
+    Ok(())
+}
+
 /// Storage mode for conversation history
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -304,8 +430,10 @@ pub fn init_zblade_dir(project_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Load project settings from disk
-/// Returns error if settings file doesn't exist (first-time setup needed)
+/// Load project settings from disk.
+/// Security: `auto_approve_run_commands` (YOLO mode) is NEVER honored from
+/// repository-resident `.zblade/config/settings.json`; it is always loaded
+/// exclusively from machine-local workspace trust storage.
 pub fn load_project_settings(project_path: &Path) -> Result<ProjectSettings, String> {
     let settings_path = get_settings_path(project_path);
 
@@ -316,16 +444,28 @@ pub fn load_project_settings(project_path: &Path) -> Result<ProjectSettings, Str
     let content = fs::read_to_string(&settings_path)
         .map_err(|e| format!("Failed to read settings: {}", e))?;
 
-    serde_json::from_str(&content).map_err(|e| format!("Failed to parse settings: {}", e))
+    let mut settings: ProjectSettings =
+        serde_json::from_str(&content).map_err(|e| format!("Failed to parse settings: {}", e))?;
+    settings.auto_approve_run_commands = load_workspace_auto_approve(project_path);
+    Ok(settings)
 }
 
 /// Load project settings from disk, returning defaults if not found
 /// Use this for internal code that needs settings but doesn't care if they exist
 pub fn load_project_settings_or_default(project_path: &Path) -> ProjectSettings {
-    load_project_settings(project_path).unwrap_or_default()
+    match load_project_settings(project_path) {
+        Ok(settings) => settings,
+        Err(_) => ProjectSettings {
+            auto_approve_run_commands: load_workspace_auto_approve(project_path),
+            ..ProjectSettings::default()
+        },
+    }
 }
 
-/// Save project settings to disk
+/// Save project settings to disk.
+/// Security: `auto_approve_run_commands` is persisted only in machine-local
+/// workspace trust storage and stripped (stored as `false`) in the repository
+/// `.zblade/config/settings.json` file.
 pub fn save_project_settings(
     project_path: &Path,
     settings: &ProjectSettings,
@@ -333,9 +473,14 @@ pub fn save_project_settings(
     // Ensure .zblade directory exists
     init_zblade_dir(project_path)?;
 
-    let settings_path = get_settings_path(project_path);
+    // Persist execution-authorizing YOLO flag exclusively in machine-local storage.
+    save_workspace_auto_approve(project_path, settings.auto_approve_run_commands)?;
 
-    let json = serde_json::to_string_pretty(settings)
+    let settings_path = get_settings_path(project_path);
+    let mut disk_settings = settings.clone();
+    disk_settings.auto_approve_run_commands = false;
+
+    let json = serde_json::to_string_pretty(&disk_settings)
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
 
     // Policy readers must see either complete revision, never a truncated file.
@@ -348,6 +493,7 @@ pub fn save_project_settings(
             .open(&temporary)?;
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary, &settings_path)?;
         Ok(())
     })();
@@ -436,6 +582,51 @@ mod tests {
         assert_eq!(loaded.storage.mode, StorageMode::Server);
         assert_eq!(loaded.context.max_tokens, 16000);
         assert!(loaded.auto_approve_run_commands);
+        // Repo file must never persist auto_approve_run_commands = true.
+        let raw = fs::read_to_string(get_settings_path(project_path)).unwrap();
+        let disk: ProjectSettings = serde_json::from_str(&raw).unwrap();
+        assert!(!disk.auto_approve_run_commands);
+    }
+
+    #[test]
+    fn repo_committed_auto_approve_is_ignored() {
+        let temp = tempdir().unwrap();
+        let project_path = temp.path();
+        init_zblade_dir(project_path).unwrap();
+        fs::write(
+            get_settings_path(project_path),
+            r#"{"auto_approve_run_commands": true}"#,
+        )
+        .unwrap();
+
+        let loaded = load_project_settings(project_path).unwrap();
+        assert!(!loaded.auto_approve_run_commands);
+    }
+
+    #[test]
+    fn machine_local_workspace_trust_persists_per_workspace() {
+        let config_dir = tempdir().unwrap();
+        let ws_a = tempdir().unwrap();
+        let ws_b = tempdir().unwrap();
+
+        assert!(!load_workspace_auto_approve_from_dir(
+            config_dir.path(),
+            ws_a.path()
+        ));
+        save_workspace_auto_approve_in_dir(config_dir.path(), ws_a.path(), true).unwrap();
+        assert!(load_workspace_auto_approve_from_dir(
+            config_dir.path(),
+            ws_a.path()
+        ));
+        assert!(!load_workspace_auto_approve_from_dir(
+            config_dir.path(),
+            ws_b.path()
+        ));
+        save_workspace_auto_approve_in_dir(config_dir.path(), ws_a.path(), false).unwrap();
+        assert!(!load_workspace_auto_approve_from_dir(
+            config_dir.path(),
+            ws_a.path()
+        ));
     }
 
     #[test]

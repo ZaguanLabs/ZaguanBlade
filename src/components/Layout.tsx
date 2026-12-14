@@ -935,8 +935,8 @@ const AppLayoutInner: React.FC = () => {
     const bootstrapAppliedRef = useRef(Boolean(bootstrap));
     const bootstrapWorkspacePathRef = useRef<string | null>(bootstrap?.core_state.workspace.path ?? null);
     const bootstrapHasApiKey = useMemo(() => {
-        const apiKey = bootstrap?.remote_settings.api_key;
-        return apiKey ? apiKey.length > 0 : null;
+        if (!bootstrap) return null;
+        return Boolean(bootstrap.remote_settings.has_api_key || bootstrap.remote_settings.api_key);
     }, [bootstrap]);
 
     const projectName = useMemo(() => {

@@ -97,12 +97,10 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
     }, [bootstrap]);
     const [editorFontSize, setEditorFontSizeState] = useState(initialFontSizes.editorFontSize);
     const [chatFontSize, setChatFontSizeState] = useState(initialFontSizes.chatFontSize);
-    const latestRemoteSettingsRef = useRef<RemoteAiConfig | null>(bootstrap?.remote_settings ?? null);
     const latestFontSizesRef = useRef(initialFontSizes);
     const saveTimeoutRef = useRef<number | null>(null);
 
     const applySettings = useCallback((settings: RemoteAiConfig) => {
-        latestRemoteSettingsRef.current = settings;
         const normalized = normalizeRemoteFontSettings(settings);
         latestFontSizesRef.current = normalized;
         setEditorFontSizeState(normalized.editorFontSize);
@@ -150,19 +148,10 @@ export const DisplaySettingsProvider: React.FC<React.PropsWithChildren> = ({ chi
 
         saveTimeoutRef.current = window.setTimeout(() => {
             saveTimeoutRef.current = null;
-            const remoteSettings = latestRemoteSettingsRef.current;
-            if (!remoteSettings) {
-                return;
-            }
-
-            const nextRemoteSettings: RemoteAiConfig = {
-                ...remoteSettings,
-                editor_font_size: nextFontSizes.editorFontSize,
-                chat_font_size: nextFontSizes.chatFontSize,
-            };
-
-            latestRemoteSettingsRef.current = nextRemoteSettings;
-            void invoke('save_remote_ai_settings', { settings: nextRemoteSettings })
+            void invoke('save_display_settings', {
+                editorFontSize: nextFontSizes.editorFontSize,
+                chatFontSize: nextFontSizes.chatFontSize,
+            })
                 .then(() => emit('remote-settings-changed'))
                 .catch((error) => {
                     console.error('[DisplaySettings] Failed to save font settings:', error);

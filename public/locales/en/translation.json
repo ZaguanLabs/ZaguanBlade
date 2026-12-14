@@ -565,7 +565,9 @@
     "ollamaCloud": {
       "title": "Ollama Cloud",
       "description": "Enable Ollama Cloud models (requires API key for cloud models ending with :cloud).",
-      "apiKeyHelp": "Required for cloud models (models ending with :cloud). Get your key from ollama.com."
+      "apiKeyHelp": "Required for cloud models (models ending with :cloud). Get your key from ollama.com.",
+      "apiKeyStoredPlaceholder": "Stored in system keyring (enter a new key to replace)",
+      "clearSavedApiKey": "Clear saved key"
     },
     "openaiCompat": {
       "title": "OpenAI-compatible Server",
@@ -678,6 +680,8 @@
       "openVerification": "Open verification page",
       "manualApiKey": "Manual API key",
       "manualApiKeyHint": "Use this only for an existing key or local development.",
+      "apiKeyStoredPlaceholder": "Stored in system keyring (enter a new key to replace)",
+      "clearSavedApiKey": "Clear saved key",
       "ssoFailed": "Sign-in failed.",
       "ssoStatus": {
         "starting": "Starting browser sign-in...",
@@ -747,7 +751,10 @@
         "missingBotDetails": "Telegram accepted the token but returned no bot details. Try again, or generate a new token with BotFather."
       },
       "showBotToken": "Show bot token",
-      "hideBotToken": "Hide bot token"
+      "hideBotToken": "Hide bot token",
+      "pairingCodeExpired": "Your single-use pairing code has expired. Generate a new code to pair Telegram.",
+      "regeneratePairingCode": "New pairing code",
+      "pairedSessionHint": "This bot is paired with your Telegram chat and stays paired across restarts. Disconnect to unpair or pair a different chat."
     },
     "integrations": {
       "title": "MCP / ACP",

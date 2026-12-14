@@ -82,7 +82,13 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
         setOllamaTestResult('idle');
         setOllamaTestMessage(null);
         try {
-            await invoke('test_local_ollama_connection', { ollamaUrl: settings.ollamaUrl });
+            await invoke('test_local_ollama_connection', {
+                ollamaUrl: settings.ollamaUrl,
+                ollamaCloudEnabled: settings.ollamaCloudEnabled,
+                ...(settings.ollamaCloudApiKey.trim().length > 0
+                    ? { ollamaCloudApiKey: settings.ollamaCloudApiKey.trim() }
+                    : {}),
+            });
             setOllamaTestResult('success');
             setOllamaTestMessage(t('settings.connectionSuccessful'));
         } catch (e) {
@@ -236,9 +242,26 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
                     />
                     {settings.ollamaCloudEnabled && (
                         <div className="space-y-1.5 border-t border-(--border-subtle) bg-(--bg-editor)/45 px-4 py-3">
-                            <label htmlFor={ollamaCloudApiKeyId} className="block text-xs font-medium text-(--fg-secondary)">
-                                {t('settings.apiKey')}
-                            </label>
+                            <div className="flex items-center justify-between gap-2">
+                                <label htmlFor={ollamaCloudApiKeyId} className="block text-xs font-medium text-(--fg-secondary)">
+                                    {t('settings.apiKey')}
+                                </label>
+                                {settings.hasOllamaCloudApiKey && !settings.clearOllamaCloudApiKey && (
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            onChange({
+                                                ollamaCloudApiKey: '',
+                                                hasOllamaCloudApiKey: false,
+                                                clearOllamaCloudApiKey: true,
+                                            })
+                                        }
+                                        className="text-[11px] font-medium text-(--fg-tertiary) transition-colors hover:text-(--state-danger) cursor-pointer"
+                                    >
+                                        {t('settings.ollamaCloud.clearSavedApiKey')}
+                                    </button>
+                                )}
+                            </div>
                             <div className="relative">
                                 <input
                                     id={ollamaCloudApiKeyId}
@@ -246,8 +269,17 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
                                     spellCheck={false}
                                     autoComplete="off"
                                     value={settings.ollamaCloudApiKey}
-                                    onChange={(e) => onChange({ ollamaCloudApiKey: e.target.value })}
-                                    placeholder={t('settings.apiKeyPlaceholder')}
+                                    onChange={(e) =>
+                                        onChange({
+                                            ollamaCloudApiKey: e.target.value,
+                                            clearOllamaCloudApiKey: false,
+                                        })
+                                    }
+                                    placeholder={
+                                        settings.hasOllamaCloudApiKey && !settings.clearOllamaCloudApiKey
+                                            ? t('settings.ollamaCloud.apiKeyStoredPlaceholder')
+                                            : t('settings.apiKeyPlaceholder')
+                                    }
                                     className={`${settingsInputClass} pr-9 font-mono`}
                                 />
                                 <button

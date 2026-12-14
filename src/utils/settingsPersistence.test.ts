@@ -128,10 +128,10 @@ for (const protocol of ['mcp_enabled', 'acp_enabled'] as const) {
     });
 }
 
-test('remote settings round-trip preserves telegram_bot_token', () => {
+test('remote settings round-trip masks secrets and preserves has_api_key without telegram_bot_token', () => {
     const backend = {
         ...payload().remote,
-        telegram_bot_token: '123456:ABC-DEF',
+        has_api_key: true,
     };
     const state = {
         ...defaultSettings,
@@ -139,6 +139,9 @@ test('remote settings round-trip preserves telegram_bot_token', () => {
     };
     state.configuration = { ...state.configuration, theme: 'blade-cream' };
     const roundTripped = frontendRemoteToBackend(state);
-    assert.equal(roundTripped.telegram_bot_token, '123456:ABC-DEF');
+    assert.equal(roundTripped.api_key, '');
+    assert.equal(roundTripped.has_api_key, true);
+    assert.equal(roundTripped.clear_api_key, false);
+    assert.equal('telegram_bot_token' in roundTripped, false);
     assert.equal(roundTripped.theme, 'blade-cream');
 });

@@ -188,72 +188,95 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                use std::sync::atomic::Ordering;
                 use tauri::{Emitter, Manager};
                 let state = handle.state::<AppState>();
                 let config_path = crate::config::default_api_config_path();
 
-                // Hydrate OS keyring API key concurrently with WebView startup (never blocking window creation).
-                let needs_keyring = state.config.lock().unwrap().api_key.trim().is_empty();
-                if needs_keyring {
-                    let keyring_key =
-                        tokio::task::spawn_blocking(crate::config::load_valid_keyring_api_key)
-                            .await
-                            .ok()
-                            .flatten();
-                    if let Some(api_key) = keyring_key {
-                        let user_id = {
-                            let mut cfg = state.config.lock().unwrap();
-                            if cfg.api_key.trim().is_empty() {
-                                cfg.api_key = api_key.clone();
-                            }
-                            cfg.user_id.clone()
-                        };
-                        let blade_url = crate::config::default_blade_url();
-                        state
-                            .warmup_client
-                            .update_credentials(blade_url.clone(), api_key.clone(), user_id);
-                        state
-                            .ws_connection
-                            .update_credentials(blade_url, api_key)
-                            .await;
-                        state.mark_keyring_hydrated();
-                        let _ = handle.emit("remote-settings-changed", ());
-                    } else {
-                        state.mark_keyring_hydrated();
+                // Hydrate all OS keyring secrets (and migrate any legacy plaintext api.json secrets)
+                // concurrently with WebView startup (never blocking window creation).
+                let mut legacy_disk_cfg = state.config.lock().unwrap().clone();
+                if state.api_key_from_env.load(Ordering::Relaxed) {
+                    // Never treat an ephemeral BLADE_API_KEY env override as a legacy disk secret.
+                    legacy_disk_cfg.api_key.clear();
+                }
+                let hydrate_path = config_path.clone();
+                let hydrated = tokio::task::spawn_blocking(move || {
+                    crate::config::hydrate_and_migrate_secrets(&hydrate_path, &legacy_disk_cfg)
+                })
+                .await
+                .unwrap_or_default();
+
+                let mut remote_changed = false;
+                let mut local_changed = false;
+                let mut ws_api_key_update: Option<(String, String)> = None;
+                {
+                    let mut cfg = state.config.lock().unwrap();
+                    if !state.api_key_from_env.load(Ordering::Relaxed) && cfg.api_key.trim().is_empty()
+                    {
+                        if let Some(api_key) = hydrated.api_key {
+                            cfg.api_key = api_key.clone();
+                            ws_api_key_update = Some((api_key, cfg.user_id.clone()));
+                            remote_changed = true;
+                        }
                     }
-                } else {
-                    state.mark_keyring_hydrated();
+                    if cfg.telegram_bot_token.trim().is_empty() {
+                        if let Some(token) = hydrated.telegram_bot_token {
+                            cfg.telegram_bot_token = token;
+                        }
+                    }
+                    if cfg.ollama_cloud_api_key.trim().is_empty() {
+                        if let Some(cloud_key) = hydrated.ollama_cloud_api_key {
+                            cfg.ollama_cloud_api_key = cloud_key;
+                            local_changed = true;
+                        }
+                    }
+                }
+                if let Some((api_key, user_id)) = ws_api_key_update {
+                    let blade_url = crate::config::default_blade_url();
+                    state
+                        .warmup_client
+                        .update_credentials(blade_url.clone(), api_key.clone(), user_id);
+                    state
+                        .ws_connection
+                        .update_credentials(blade_url, api_key)
+                        .await;
+                }
+                state.mark_keyring_hydrated();
+                if remote_changed {
+                    let _ = handle.emit("remote-settings-changed", ());
+                }
+                if local_changed {
+                    let _ = handle.emit("local-ai-settings-changed", ());
                 }
 
                 // Ensure prompts dir in background instead of blocking AppState::new().
                 let _ = tokio::task::spawn_blocking(crate::config::ensure_global_prompts_dir).await;
 
                 let default_ollama_url = crate::config::default_ollama_url();
-                let (should_detect_local_ollama, telegram_bot_token) = {
+                let (should_detect_local_ollama, telegram_bot_token, persisted_chat_id) = {
                     let config = state.config.lock().unwrap();
                     let detect = !config.ollama_enabled
                         && (config.ollama_url.trim().is_empty()
                             || config.ollama_url.trim_end_matches('/')
                                 == default_ollama_url.trim_end_matches('/'));
-                    (detect, config.telegram_bot_token.trim().to_string())
+                    (
+                        detect,
+                        config.telegram_bot_token.trim().to_string(),
+                        config.telegram_chat_id.clone(),
+                    )
                 };
 
                 if should_detect_local_ollama
-                    && crate::models::ollama::test_connection(&default_ollama_url)
+                    && crate::models::ollama::test_connection(&default_ollama_url, false, "")
                         .await
                         .is_ok()
                 {
-                    let updated_config = {
-                        let mut config = state.config.lock().unwrap();
-                        config.ollama_enabled = true;
-                        config.ollama_url = default_ollama_url.clone();
-                        config.clone()
-                    };
-
-                    crate::models::ollama::clear_cache();
+                    let _write_guard = state.config_write_lock.lock().await;
                     let save_path = config_path.clone();
+                    let url_to_save = default_ollama_url.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        crate::config::save_api_config(&save_path, &updated_config)
+                        crate::config::save_ollama_auto_detected(&save_path, &url_to_save)
                     })
                     .await
                     .map_err(|e| format!("auto-save Ollama settings task failed: {}", e))
@@ -261,6 +284,12 @@ pub fn run() {
                     {
                         eprintln!("[CONFIG] Failed to persist detected Ollama settings: {}", e);
                     } else {
+                        {
+                            let mut config = state.config.lock().unwrap();
+                            config.ollama_enabled = true;
+                            config.ollama_url = default_ollama_url.clone();
+                        }
+                        crate::models::ollama::clear_cache();
                         eprintln!(
                             "[CONFIG] Detected local Ollama at {}; enabled local AI settings",
                             default_ollama_url
@@ -270,30 +299,21 @@ pub fn run() {
                 }
 
                 if !telegram_bot_token.is_empty() {
-                    if let Ok(res) = state
-                        .http_client
-                        .get(format!(
-                            "https://api.telegram.org/bot{}/getMe",
-                            telegram_bot_token
-                        ))
-                        .send()
-                        .await
-                    {
-                        if let Ok(get_me) = res.json::<serde_json::Value>().await {
-                            if get_me["ok"].as_bool() == Some(true) {
-                                if let Some(bot_username) = get_me["result"]["username"].as_str() {
-                                    state
-                                        .remote_control
-                                        .set_configured(bot_username.to_string())
-                                        .await;
-                                    crate::telegram_service::start_polling(
-                                        handle.clone(),
-                                        telegram_bot_token,
-                                        bot_username.to_string(),
-                                    )
-                                    .await;
-                                }
-                            }
+                    match crate::telegram_service::fetch_bot_username(&telegram_bot_token).await {
+                        Ok(bot_username) => {
+                            state
+                                .remote_control
+                                .set_configured_with_chat(bot_username.clone(), persisted_chat_id)
+                                .await;
+                            crate::telegram_service::start_polling(
+                                handle.clone(),
+                                telegram_bot_token,
+                                bot_username,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            eprintln!("[Telegram] Failed to verify saved bot token at startup: {}", e);
                         }
                     }
                 }
@@ -379,6 +399,7 @@ pub fn run() {
             commands::acp::close_acp_conversation,
             commands::settings_remote::get_remote_ai_settings,
             commands::settings_remote::save_remote_ai_settings,
+            commands::settings_remote::save_display_settings,
             commands::sso::start_sso_login,
             commands::sso::cancel_sso_login,
             commands::sso::sign_out_zaguan,
@@ -450,6 +471,7 @@ pub fn run() {
             // Remote Control
             commands::remote_control::get_remote_control_status,
             commands::remote_control::set_telegram_bot_token,
+            commands::remote_control::regenerate_telegram_pairing_token,
             commands::remote_control::disconnect_remote_control,
             // Ephemeral
             ephemeral_commands::close_ephemeral_document,

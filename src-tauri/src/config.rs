@@ -1,11 +1,16 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+static CONFIG_DISK_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct ApiConfig {
-    #[serde(default)]
+    /// Stored in OS keyring; `skip_serializing` prevents accidental plaintext disk writes.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
     #[serde(default)]
     pub user_id: String,
@@ -19,7 +24,8 @@ pub struct ApiConfig {
     pub ollama_url: String,
     #[serde(default)]
     pub ollama_cloud_enabled: bool,
-    #[serde(default)]
+    /// Stored in OS keyring; `skip_serializing` prevents accidental plaintext disk writes.
+    #[serde(default, skip_serializing)]
     pub ollama_cloud_api_key: String,
     #[serde(default)]
     pub openai_compat_enabled: bool,
@@ -37,14 +43,25 @@ pub struct ApiConfig {
     pub editor_font_size: u8,
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: u8,
-    #[serde(default)]
+    /// Stored in OS keyring; `skip_serializing` prevents accidental plaintext disk writes.
+    #[serde(default, skip_serializing)]
     pub telegram_bot_token: String,
+    /// Persisted paired Telegram chat ID so restarts never re-open pairing.
+    #[serde(default)]
+    pub telegram_chat_id: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct RemoteAiConfig {
+    /// Write-only input when the user sets a new manual API key; always empty in responses.
     #[serde(default)]
     pub api_key: String,
+    /// Indicates whether a Zaguán API key is currently configured (never exposes raw secret).
+    #[serde(default)]
+    pub has_api_key: bool,
+    /// Explicit flag to clear the stored API key; empty `api_key` alone preserves existing key.
+    #[serde(default)]
+    pub clear_api_key: bool,
     #[serde(default)]
     pub user_id: String,
     #[serde(default)]
@@ -61,8 +78,6 @@ pub struct RemoteAiConfig {
     pub editor_font_size: u8,
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: u8,
-    #[serde(default)]
-    pub telegram_bot_token: String,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -73,8 +88,15 @@ pub struct LocalAiConfig {
     pub ollama_url: String,
     #[serde(default)]
     pub ollama_cloud_enabled: bool,
+    /// Write-only input when the user sets a new Ollama Cloud API key; always empty in responses.
     #[serde(default)]
     pub ollama_cloud_api_key: String,
+    /// Indicates whether an Ollama Cloud API key is currently configured.
+    #[serde(default)]
+    pub has_ollama_cloud_api_key: bool,
+    /// Explicit flag to clear the stored Ollama Cloud API key.
+    #[serde(default)]
+    pub clear_ollama_cloud_api_key: bool,
     #[serde(default)]
     pub openai_compat_enabled: bool,
     #[serde(default = "default_openai_compat_url")]
@@ -86,7 +108,9 @@ pub struct LocalAiConfig {
 impl ApiConfig {
     pub fn remote_config(&self) -> RemoteAiConfig {
         RemoteAiConfig {
-            api_key: self.api_key.clone(),
+            api_key: String::new(),
+            has_api_key: !self.api_key.trim().is_empty(),
+            clear_api_key: false,
             user_id: self.user_id.clone(),
             user_email: self.user_email.clone(),
             tier: self.tier.clone(),
@@ -95,7 +119,6 @@ impl ApiConfig {
             language: self.language.clone(),
             editor_font_size: clamp_font_size(self.editor_font_size, default_editor_font_size()),
             chat_font_size: clamp_font_size(self.chat_font_size, default_chat_font_size()),
-            telegram_bot_token: self.telegram_bot_token.clone(),
         }
     }
 
@@ -104,7 +127,9 @@ impl ApiConfig {
             ollama_enabled: self.ollama_enabled,
             ollama_url: self.ollama_url.clone(),
             ollama_cloud_enabled: self.ollama_cloud_enabled,
-            ollama_cloud_api_key: self.ollama_cloud_api_key.clone(),
+            ollama_cloud_api_key: String::new(),
+            has_ollama_cloud_api_key: !self.ollama_cloud_api_key.trim().is_empty(),
+            clear_ollama_cloud_api_key: false,
             openai_compat_enabled: self.openai_compat_enabled,
             openai_compat_url: self.openai_compat_url.clone(),
             hidden_local_models: self.hidden_local_models.clone(),
@@ -112,7 +137,11 @@ impl ApiConfig {
     }
 
     pub fn apply_remote_config(&mut self, remote: &RemoteAiConfig) {
-        self.api_key = remote.api_key.clone();
+        if remote.clear_api_key {
+            self.api_key.clear();
+        } else if !remote.api_key.trim().is_empty() {
+            self.api_key = remote.api_key.trim().to_string();
+        }
         self.user_id = remote.user_id.clone();
         self.user_email = remote.user_email.clone();
         self.tier = remote.tier.clone();
@@ -122,18 +151,87 @@ impl ApiConfig {
         self.editor_font_size =
             clamp_font_size(remote.editor_font_size, default_editor_font_size());
         self.chat_font_size = clamp_font_size(remote.chat_font_size, default_chat_font_size());
-        self.telegram_bot_token = remote.telegram_bot_token.clone();
     }
 
     pub fn apply_local_ai_config(&mut self, local: &LocalAiConfig) {
         self.ollama_enabled = local.ollama_enabled;
         self.ollama_url = local.ollama_url.clone();
         self.ollama_cloud_enabled = local.ollama_cloud_enabled;
-        self.ollama_cloud_api_key = local.ollama_cloud_api_key.clone();
+        if local.clear_ollama_cloud_api_key {
+            self.ollama_cloud_api_key.clear();
+        } else if !local.ollama_cloud_api_key.trim().is_empty() {
+            self.ollama_cloud_api_key = local.ollama_cloud_api_key.trim().to_string();
+        }
         self.openai_compat_enabled = local.openai_compat_enabled;
         self.openai_compat_url = normalize_openai_compat_url(&local.openai_compat_url);
         self.hidden_local_models = local.hidden_local_models.clone();
     }
+}
+
+/// Validate a user-configured HTTP/HTTPS base endpoint URL (e.g. Ollama or OpenAI-compatible).
+/// Rejects non-HTTP(S) schemes, missing hosts, embedded userinfo, and query/fragment smuggling.
+pub fn validate_http_endpoint_url(raw: &str, label: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} URL cannot be empty"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid {label} URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Invalid {label} URL: only http:// and https:// URLs are allowed"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("Invalid {label} URL: missing host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Invalid {label} URL: embedded credentials are not allowed"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "Invalid {label} URL: query parameters and fragments are not allowed"
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Returns true only when it is safe to attach a Bearer credential to `url`
+/// (HTTPS anywhere, or plain HTTP strictly on loopback).
+pub fn can_send_bearer_over_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(url))
+}
+
+/// Read at most `max_bytes` from an HTTP response body (for safe error diagnostics).
+pub async fn read_capped_response_body(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub fn default_blade_url() -> String {
@@ -681,23 +779,109 @@ pub fn read_prompt_for_model(model_name: &str) -> Result<Option<String>, String>
 /// `read_prompt_for_model`, but does NOT fall back to the bundled default — a
 /// `false` result means the model will use the built-in prompt.
 pub fn local_prompt_status_for_model(model_name: &str) -> (bool, Option<String>) {
-    // Resolve with the same key chat time uses: `chat_manager` strips the provider
-    // prefix ("ollama/" / "openai-compat/") before loading the prompt, so pre-strip
-    // here too — otherwise this status could report a match that chat never uses.
-    let key = model_name
-        .strip_prefix("ollama/")
-        .or_else(|| model_name.strip_prefix("openai-compat/"))
-        .unwrap_or(model_name);
-    match resolve_prompt_path_for_model(&global_prompts_dir(), key) {
-        Ok(Some(path)) => {
-            let file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string());
-            (true, file)
+    local_prompt_statuses_for_models(&[model_name.to_string()])
+        .into_iter()
+        .next()
+        .unwrap_or((false, None))
+}
+
+/// Batch-resolve user prompt files for many models while reading `prompts_dir` only once.
+pub fn local_prompt_statuses_for_models(model_ids: &[String]) -> Vec<(bool, Option<String>)> {
+    let prompts_dir = global_prompts_dir();
+    let entries = read_sorted_prompt_entries(&prompts_dir);
+    model_ids
+        .iter()
+        .map(|model_id| {
+            let key = model_id
+                .strip_prefix("ollama/")
+                .or_else(|| model_id.strip_prefix("openai-compat/"))
+                .unwrap_or(model_id);
+            match resolve_prompt_path_from_entries(&prompts_dir, &entries, key) {
+                Some(path) => {
+                    let file = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string());
+                    (true, file)
+                }
+                None => (false, None),
+            }
+        })
+        .collect()
+}
+
+fn read_sorted_prompt_entries(prompts_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(read_dir) = fs::read_dir(prompts_dir) else {
+        return Vec::new();
+    };
+    let mut entries = read_dir
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_str()?.to_string();
+            Some((file_name, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(file_name, _)| file_name.to_ascii_lowercase());
+    entries
+}
+
+fn resolve_prompt_path_from_entries(
+    prompts_dir: &Path,
+    sorted_entries: &[(String, PathBuf)],
+    model_name: &str,
+) -> Option<PathBuf> {
+    let candidates = prompt_model_name_candidates(model_name);
+    for candidate in &candidates {
+        if !candidate.contains('/') && !candidate.contains('\\') && !candidate.contains("..") {
+            let expected = format!("{}.md", candidate);
+            if let Some((_, path)) = sorted_entries
+                .iter()
+                .find(|(file_name, _)| file_name == &expected)
+            {
+                return Some(path.clone());
+            }
         }
-        _ => (false, None),
     }
+
+    let candidate_filenames = candidates
+        .iter()
+        .map(|candidate| format!("{}.md", candidate).to_ascii_lowercase())
+        .collect::<Vec<_>>();
+
+    for (file_name, path) in sorted_entries {
+        if candidate_filenames
+            .iter()
+            .any(|candidate| candidate == &file_name.to_ascii_lowercase())
+        {
+            return Some(path.clone());
+        }
+    }
+
+    let family_keys = prompt_model_family_keys(model_name);
+    if family_keys.is_empty() {
+        return None;
+    }
+
+    for (file_name, path) in sorted_entries {
+        let lower_file_name = file_name.to_ascii_lowercase();
+        if !lower_file_name.ends_with(".md") {
+            continue;
+        }
+        let stem = &file_name[..file_name.len() - 3];
+        let Some(file_family_key) = prompt_family_key(stem) else {
+            continue;
+        };
+        if family_keys
+            .iter()
+            .any(|family_key| family_key == &file_family_key)
+        {
+            return Some(path.clone());
+        }
+    }
+
+    let _ = prompts_dir;
+    None
 }
 
 /// Canonical Zaguán API key contract, shared with CoreX and zcoderd:
@@ -715,28 +899,150 @@ pub fn is_valid_zaguan_api_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
+#[derive(Debug, Default)]
+pub struct HydratedSecrets {
+    pub api_key: Option<String>,
+    pub telegram_bot_token: Option<String>,
+    pub ollama_cloud_api_key: Option<String>,
+    pub keyring_unavailable: bool,
+}
+
 // A malformed keyring credential (e.g. a legacy 16-char-suffix key) can never
 // authenticate against CoreX; loading it would only produce a reconnect loop.
-// Drop it so the app behaves as signed-out and the user is asked to sign in.
-pub fn load_valid_keyring_api_key() -> Option<String> {
-    let api_key = crate::credential_store::load_api_key()?;
+// Drop it ONLY when keyring read succeeded with an invalid key (never when locked/unavailable).
+pub fn load_valid_keyring_api_key_result() -> Result<Option<String>, crate::credential_store::KeyringError> {
+    let Some(api_key) = crate::credential_store::load_api_key_result()? else {
+        return Ok(None);
+    };
     if is_valid_zaguan_api_key(&api_key) {
-        return Some(api_key);
+        return Ok(Some(api_key));
     }
     eprintln!(
         "[CONFIG] Stored API key does not match the Zaguán key contract; removing it. Sign in again from Settings."
     );
     crate::credential_store::delete_api_key();
-    None
+    Ok(None)
+}
+
+pub fn load_valid_keyring_api_key() -> Option<String> {
+    load_valid_keyring_api_key_result().ok().flatten()
+}
+
+/// Hydrate all secrets from OS keyring and migrate any legacy plaintext secrets
+/// from pre-v1.1.1 `api.json` into the keyring, scrubbing plaintext from disk once stored.
+pub fn hydrate_and_migrate_secrets(path: &Path, legacy_disk_cfg: &ApiConfig) -> HydratedSecrets {
+    let mut out = HydratedSecrets::default();
+    let mut scrub_disk = false;
+
+    let legacy_api_key = legacy_disk_cfg.api_key.trim();
+    if !legacy_api_key.is_empty() {
+        if is_valid_zaguan_api_key(legacy_api_key) {
+            if let Err(err) = crate::credential_store::store_api_key(legacy_api_key) {
+                eprintln!("[CONFIG] Failed to migrate legacy api_key into OS keyring: {err}");
+                out.keyring_unavailable = true;
+            } else {
+                scrub_disk = true;
+            }
+            out.api_key = Some(legacy_api_key.to_string());
+        } else {
+            eprintln!("[CONFIG] Ignoring invalid legacy api_key in api.json.");
+            scrub_disk = true;
+        }
+    }
+    if out.api_key.is_none() {
+        match load_valid_keyring_api_key_result() {
+            Ok(key) => out.api_key = key,
+            Err(err) => {
+                eprintln!("[CONFIG] Could not read Zaguán API key from OS keyring (preserving existing entry): {err}");
+                out.keyring_unavailable = true;
+            }
+        }
+    }
+
+    let legacy_tg = legacy_disk_cfg.telegram_bot_token.trim();
+    if !legacy_tg.is_empty() {
+        if let Err(err) = crate::credential_store::store_telegram_bot_token(legacy_tg) {
+            eprintln!("[CONFIG] Failed to migrate legacy telegram_bot_token into OS keyring: {err}");
+            out.keyring_unavailable = true;
+        } else {
+            scrub_disk = true;
+        }
+        out.telegram_bot_token = Some(legacy_tg.to_string());
+    } else {
+        match crate::credential_store::load_telegram_bot_token() {
+            Ok(token) => out.telegram_bot_token = token,
+            Err(err) => {
+                eprintln!("[CONFIG] Could not read Telegram bot token from OS keyring: {err}");
+                out.keyring_unavailable = true;
+            }
+        }
+    }
+
+    let legacy_ollama = legacy_disk_cfg.ollama_cloud_api_key.trim();
+    if !legacy_ollama.is_empty() {
+        if let Err(err) = crate::credential_store::store_ollama_cloud_api_key(legacy_ollama) {
+            eprintln!("[CONFIG] Failed to migrate legacy ollama_cloud_api_key into OS keyring: {err}");
+            out.keyring_unavailable = true;
+        } else {
+            scrub_disk = true;
+        }
+        out.ollama_cloud_api_key = Some(legacy_ollama.to_string());
+    } else {
+        match crate::credential_store::load_ollama_cloud_api_key() {
+            Ok(key) => out.ollama_cloud_api_key = key,
+            Err(err) => {
+                eprintln!("[CONFIG] Could not read Ollama Cloud API key from OS keyring: {err}");
+                out.keyring_unavailable = true;
+            }
+        }
+    }
+
+    if scrub_disk {
+        if let Err(err) = update_api_config_disk(path, |_| {}) {
+            eprintln!("[CONFIG] Failed to scrub migrated legacy secrets from api.json: {err}");
+        }
+    }
+
+    out
+}
+
+fn backup_corrupt_config(path: &Path) {
+    let ts = chrono::Utc::now().timestamp_millis();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("api.json");
+    let backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+    if let Err(err) = fs::rename(path, &backup) {
+        eprintln!(
+            "[CONFIG] Failed to back up corrupt config {} to {}: {err}",
+            path.display(),
+            backup.display()
+        );
+    } else {
+        eprintln!(
+            "[CONFIG] Corrupt config {} backed up to {}",
+            path.display(),
+            backup.display()
+        );
+    }
 }
 
 /// Fast, non-blocking JSON-only config loader for process startup.
 /// Avoids hitting the OS keyring synchronously before the WebView initializes.
+/// Preserves corrupt files as a `.corrupt.<ts>` backup instead of silently destroying them.
 pub fn load_api_config_without_keyring(path: &Path) -> ApiConfig {
     let Ok(bytes) = fs::read(path) else {
         return ApiConfig::default();
     };
-    serde_json::from_slice::<ApiConfig>(&bytes).unwrap_or_default()
+    match serde_json::from_slice::<ApiConfig>(&bytes) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("[CONFIG] Failed to parse {}: {err}", path.display());
+            backup_corrupt_config(path);
+            ApiConfig::default()
+        }
+    }
 }
 
 pub fn load_api_config(path: &Path) -> ApiConfig {
@@ -746,41 +1052,211 @@ pub fn load_api_config(path: &Path) -> ApiConfig {
             cfg.api_key = api_key;
         }
     }
+    if cfg.telegram_bot_token.trim().is_empty() {
+        if let Ok(Some(token)) = crate::credential_store::load_telegram_bot_token() {
+            cfg.telegram_bot_token = token;
+        }
+    }
+    if cfg.ollama_cloud_api_key.trim().is_empty() {
+        if let Ok(Some(key)) = crate::credential_store::load_ollama_cloud_api_key() {
+            cfg.ollama_cloud_api_key = key;
+        }
+    }
     cfg
 }
 
-pub fn save_api_config(path: &Path, cfg: &ApiConfig) -> Result<(), String> {
-    let mut cfg_to_write = cfg.clone();
-    if cfg_to_write.api_key.trim().is_empty() {
-        crate::credential_store::delete_api_key();
-    } else if crate::credential_store::store_api_key(&cfg_to_write.api_key).is_ok() {
-        cfg_to_write.api_key.clear();
-    }
+fn write_api_config_atomic(path: &Path, cfg: &ApiConfig) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Config path has no parent directory: {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 
-    let json = serde_json::to_vec_pretty(&cfg_to_write).map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("api.json"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| e.to_string())?;
+        file.write_all(&json).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        set_owner_only_permissions(&tmp_path)?;
+
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                    fs::rename(&tmp_path, path).map_err(|e| format!("{err}; retry: {e}"))?;
+                } else {
+                    return Err(err.to_string());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::write(path, json).map_err(|e| e.to_string())?;
-    set_owner_only_permissions(path)?;
-    Ok(())
+    write_result
+}
+
+fn update_api_config_disk(
+    path: &Path,
+    mutate: impl FnOnce(&mut ApiConfig),
+) -> Result<ApiConfig, String> {
+    let _disk_guard = CONFIG_DISK_LOCK
+        .lock()
+        .map_err(|e| format!("Failed to lock config disk mutex: {e}"))?;
+    let mut cfg = load_api_config_without_keyring(path);
+    mutate(&mut cfg);
+    write_api_config_atomic(path, &cfg)?;
+    Ok(cfg)
+}
+
+/// Persist non-secret fields from `cfg` atomically to `api.json`, and store any
+/// non-empty secrets into the OS keyring. Never deletes unrelated keyring keys.
+pub fn save_api_config(path: &Path, cfg: &ApiConfig) -> Result<(), String> {
+    if !cfg.api_key.trim().is_empty() {
+        crate::credential_store::store_api_key(cfg.api_key.trim())?;
+    }
+    if !cfg.telegram_bot_token.trim().is_empty() {
+        crate::credential_store::store_telegram_bot_token(cfg.telegram_bot_token.trim())?;
+    }
+    if !cfg.ollama_cloud_api_key.trim().is_empty() {
+        crate::credential_store::store_ollama_cloud_api_key(cfg.ollama_cloud_api_key.trim())?;
+    }
+    let _disk_guard = CONFIG_DISK_LOCK
+        .lock()
+        .map_err(|e| format!("Failed to lock config disk mutex: {e}"))?;
+    write_api_config_atomic(path, cfg)
 }
 
 pub fn save_remote_ai_config(path: &Path, remote: &RemoteAiConfig) -> Result<(), String> {
-    let mut cfg = load_api_config(path);
-    cfg.apply_remote_config(remote);
-    save_api_config(path, &cfg)
+    // Only mutate the keyring API key when explicitly set or explicitly cleared.
+    if remote.clear_api_key {
+        crate::credential_store::delete_api_key_result()?;
+    } else if !remote.api_key.trim().is_empty() {
+        crate::credential_store::store_api_key(remote.api_key.trim())?;
+    }
+    update_api_config_disk(path, |cfg| {
+        cfg.apply_remote_config(remote);
+    })?;
+    Ok(())
 }
 
 pub fn save_local_ai_config(path: &Path, local: &LocalAiConfig) -> Result<(), String> {
-    let mut cfg = load_api_config(path);
-    cfg.apply_local_ai_config(local);
-    save_api_config(path, &cfg)
+    // Only mutate the keyring Ollama Cloud key when explicitly set or explicitly cleared.
+    if local.clear_ollama_cloud_api_key {
+        crate::credential_store::delete_ollama_cloud_api_key()?;
+    } else if !local.ollama_cloud_api_key.trim().is_empty() {
+        crate::credential_store::store_ollama_cloud_api_key(local.ollama_cloud_api_key.trim())?;
+    }
+    update_api_config_disk(path, |cfg| {
+        cfg.apply_local_ai_config(local);
+    })?;
+    Ok(())
+}
+
+/// Narrow preference persistence for editor/chat font sizes; never touches credentials or theme.
+pub fn save_display_settings(
+    path: &Path,
+    editor_font_size: u8,
+    chat_font_size: u8,
+) -> Result<(u8, u8), String> {
+    let editor = clamp_font_size(editor_font_size, default_editor_font_size());
+    let chat = clamp_font_size(chat_font_size, default_chat_font_size());
+    update_api_config_disk(path, |cfg| {
+        cfg.editor_font_size = editor;
+        cfg.chat_font_size = chat;
+    })?;
+    Ok((editor, chat))
+}
+
+/// Persist auto-detected local Ollama availability without touching any keyring entries.
+pub fn save_ollama_auto_detected(path: &Path, ollama_url: &str) -> Result<(), String> {
+    update_api_config_disk(path, |cfg| {
+        cfg.ollama_enabled = true;
+        cfg.ollama_url = ollama_url.to_string();
+    })?;
+    Ok(())
+}
+
+pub fn save_telegram_bot_token(
+    path: &Path,
+    token: &str,
+    chat_id: Option<&str>,
+) -> Result<(), String> {
+    crate::credential_store::store_telegram_bot_token(token)?;
+    update_api_config_disk(path, |cfg| {
+        cfg.telegram_chat_id = chat_id.map(str::to_string);
+    })?;
+    Ok(())
+}
+
+pub fn clear_telegram_credentials(path: &Path) -> Result<(), String> {
+    crate::credential_store::delete_telegram_bot_token()?;
+    update_api_config_disk(path, |cfg| {
+        cfg.telegram_chat_id = None;
+    })?;
+    Ok(())
+}
+
+pub fn save_telegram_chat_id(path: &Path, chat_id: Option<&str>) -> Result<(), String> {
+    update_api_config_disk(path, |cfg| {
+        cfg.telegram_chat_id = chat_id.map(str::to_string);
+    })?;
+    Ok(())
+}
+
+pub fn save_sso_credentials(
+    path: &Path,
+    api_key: &str,
+    user_id: &str,
+    user_email: &str,
+    tier: &str,
+) -> Result<(), String> {
+    crate::credential_store::store_api_key(api_key)?;
+    update_api_config_disk(path, |cfg| {
+        cfg.user_id = user_id.to_string();
+        cfg.user_email = user_email.to_string();
+        cfg.tier = tier.to_string();
+    })?;
+    Ok(())
+}
+
+pub fn clear_zaguan_account(path: &Path) -> Result<(), String> {
+    crate::credential_store::delete_api_key_result()?;
+    update_api_config_disk(path, |cfg| {
+        cfg.user_id.clear();
+        cfg.user_email.clear();
+        cfg.tier.clear();
+    })?;
+    Ok(())
 }
 
 /// Return the persisted server-provided user ID, if any.
 pub fn get_or_create_user_id(config_path: &Path) -> String {
-    load_api_config(config_path).user_id
+    load_api_config_without_keyring(config_path).user_id
 }
 
 #[cfg(unix)]
@@ -998,5 +1474,84 @@ mod tests {
             .expect("prompt should resolve");
 
         assert_eq!(resolved, prompt_path);
+    }
+
+    #[test]
+    fn api_json_never_writes_plaintext_secrets_and_remote_config_masks_them() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("api.json");
+
+        let mut cfg = ApiConfig {
+            api_key: "ps_live_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345".to_string(),
+            ollama_cloud_api_key: "ollama-secret-123".to_string(),
+            telegram_bot_token: "123456789:AAH_valid-token_1234567890abcdef".to_string(),
+            telegram_chat_id: Some("424242".to_string()),
+            theme: "blade-cream".to_string(),
+            ..ApiConfig::default()
+        };
+
+        save_api_config(&path, &cfg).expect("save api config");
+        let raw_disk = fs::read_to_string(&path).expect("read api.json");
+        assert!(!raw_disk.contains("ps_live_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"));
+        assert!(!raw_disk.contains("ollama-secret-123"));
+        assert!(!raw_disk.contains("123456789:AAH_valid-token"));
+        assert!(raw_disk.contains("424242"));
+
+        let remote = cfg.remote_config();
+        assert_eq!(remote.api_key, "");
+        assert!(remote.has_api_key);
+
+        let local = cfg.local_ai_config();
+        assert_eq!(local.ollama_cloud_api_key, "");
+        assert!(local.has_ollama_cloud_api_key);
+
+        // Changing theme with empty api_key and clear_api_key=false preserves api_key
+        let mut updated_remote = remote;
+        updated_remote.theme = "alpine-frost".to_string();
+        cfg.apply_remote_config(&updated_remote);
+        assert_eq!(cfg.api_key, "ps_live_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+        assert_eq!(cfg.theme, "alpine-frost");
+
+        // Display settings save preserves theme, telegram_chat_id, and keyring secrets
+        let (e, c) = save_display_settings(&path, 16, 15).expect("save display settings");
+        assert_eq!((e, c), (16, 15));
+        let reloaded = load_api_config_without_keyring(&path);
+        assert_eq!(reloaded.theme, "blade-cream");
+        assert_eq!(reloaded.telegram_chat_id.as_deref(), Some("424242"));
+        assert_eq!(reloaded.editor_font_size, 16);
+        assert_eq!(reloaded.chat_font_size, 15);
+    }
+
+    #[test]
+    fn corrupt_api_json_is_backed_up_before_defaulting() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("api.json");
+        fs::write(&path, "{not valid json").expect("write corrupt file");
+
+        let cfg = load_api_config_without_keyring(&path);
+        assert_eq!(cfg.theme, "");
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("api.json.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+    }
+
+    #[test]
+    fn http_endpoint_validation_and_bearer_policy() {
+        assert!(validate_http_endpoint_url("file:///etc/passwd", "Ollama").is_err());
+        assert!(validate_http_endpoint_url("http://user:pass@localhost:11434", "Ollama").is_err());
+        assert!(validate_http_endpoint_url("http://localhost:11434?x=1", "Ollama").is_err());
+
+        let local = validate_http_endpoint_url("http://127.0.0.1:11434", "Ollama").unwrap();
+        assert!(can_send_bearer_over_url(&local));
+
+        let remote_http = validate_http_endpoint_url("http://ollama.example.com", "Ollama").unwrap();
+        assert!(!can_send_bearer_over_url(&remote_http));
+
+        let remote_https =
+            validate_http_endpoint_url("https://ollama.example.com", "Ollama").unwrap();
+        assert!(can_send_bearer_over_url(&remote_https));
     }
 }

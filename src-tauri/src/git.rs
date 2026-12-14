@@ -108,7 +108,14 @@ async fn generate_commit_message_via_openai_compat(
 ) -> Result<String, String> {
     let model_name = model_id.strip_prefix("openai-compat/").unwrap_or(model_id);
     let openai_compat_base_url = normalize_openai_compat_url(&api_config.openai_compat_url);
-    let url = format!("{}/v1/chat/completions", openai_compat_base_url);
+    let parsed_openai_url = crate::config::validate_http_endpoint_url(
+        &openai_compat_base_url,
+        "OpenAI-compatible server",
+    )?;
+    let url = format!(
+        "{}/v1/chat/completions",
+        parsed_openai_url.as_str().trim_end_matches('/')
+    );
 
     let body = build_openai_compat_commit_message_body(model_name, prompt);
 
@@ -639,16 +646,24 @@ async fn generate_commit_message_via_ollama(
     prompt: &str,
 ) -> Result<String, String> {
     let model_name = model_id.strip_prefix("ollama/").unwrap_or(model_id);
-    let url = format!("{}/api/chat", api_config.ollama_url.trim_end_matches('/'));
+    let parsed_ollama_url =
+        crate::config::validate_http_endpoint_url(&api_config.ollama_url, "Ollama")?;
+    let url = format!("{}/api/chat", parsed_ollama_url.as_str().trim_end_matches('/'));
 
     let body = build_ollama_commit_message_body(model_name, prompt);
 
     let mut request = client.post(&url).json(&body);
 
-    if api_config.ollama_cloud_enabled && !api_config.ollama_cloud_api_key.is_empty() {
+    if api_config.ollama_cloud_enabled && !api_config.ollama_cloud_api_key.trim().is_empty() {
+        if !crate::config::can_send_bearer_over_url(&parsed_ollama_url) {
+            return Err(
+                "Refusing to send Ollama Cloud API key over unencrypted remote HTTP. Use https://."
+                    .to_string(),
+            );
+        }
         request = request.header(
             "Authorization",
-            format!("Bearer {}", api_config.ollama_cloud_api_key),
+            format!("Bearer {}", api_config.ollama_cloud_api_key.trim()),
         );
     }
 

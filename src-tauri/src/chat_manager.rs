@@ -1798,18 +1798,28 @@ impl ChatManager {
             }),
         };
 
-        let (tx, rx) = mpsc::channel();
-        let tx = ProviderEventSender::new(tx, self.event_notify.clone());
-        let url = format!("{}/api/chat", api_config.ollama_url.trim_end_matches('/'));
+        let parsed_ollama_url =
+            crate::config::validate_http_endpoint_url(&api_config.ollama_url, "Ollama")?;
+        let url = format!("{}/api/chat", parsed_ollama_url.as_str().trim_end_matches('/'));
 
-        // Send Authorization header whenever cloud is enabled and we have an API key.
-        // The Ollama server may require auth for ALL requests, not just :cloud models.
+        // Send Authorization header whenever cloud is enabled and we have an API key,
+        // but never transmit bearer credentials over unencrypted remote HTTP.
         let cloud_api_key =
-            if api_config.ollama_cloud_enabled && !api_config.ollama_cloud_api_key.is_empty() {
-                api_config.ollama_cloud_api_key.clone()
+            if api_config.ollama_cloud_enabled && !api_config.ollama_cloud_api_key.trim().is_empty()
+            {
+                if !crate::config::can_send_bearer_over_url(&parsed_ollama_url) {
+                    return Err(
+                        "Refusing to send Ollama Cloud API key over unencrypted remote HTTP. Use https://."
+                            .to_string(),
+                    );
+                }
+                api_config.ollama_cloud_api_key.trim().to_string()
             } else {
                 String::new()
             };
+
+        let (tx, rx) = mpsc::channel();
+        let tx = ProviderEventSender::new(tx, self.event_notify.clone());
 
         let task = tokio::spawn(async move {
             // CRITICAL FIX: Only use reasoning parser for models that actually support reasoning tags.
@@ -2313,8 +2323,15 @@ impl ChatManager {
         };
 
         let openai_compat_base_url = normalize_openai_compat_url(&api_config.openai_compat_url);
+        let parsed_openai_url = crate::config::validate_http_endpoint_url(
+            &openai_compat_base_url,
+            "OpenAI-compatible server",
+        )?;
         // OpenAI-compatible servers follow the /v1/chat/completions path; base URL should be versionless
-        let url = format!("{}/v1/chat/completions", openai_compat_base_url);
+        let url = format!(
+            "{}/v1/chat/completions",
+            parsed_openai_url.as_str().trim_end_matches('/')
+        );
         let (tx, rx) = mpsc::channel();
         let tx = ProviderEventSender::new(tx, self.event_notify.clone());
 

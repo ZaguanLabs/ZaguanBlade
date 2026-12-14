@@ -733,4 +733,41 @@ mod tests {
                 .contains(r#"window.label() != "main""#));
         }
     }
+
+    #[test]
+    fn privileged_settings_sso_remote_state_and_screenshot_commands_refuse_other_windows() {
+        let mut checked = 0;
+        for (file, source) in [
+            ("settings_remote.rs", include_str!("settings_remote.rs")),
+            ("settings_local_ai.rs", include_str!("settings_local_ai.rs")),
+            ("remote_control.rs", include_str!("remote_control.rs")),
+            ("sso.rs", include_str!("sso.rs")),
+            ("screenshot.rs", include_str!("screenshot.rs")),
+            ("state.rs", include_str!("state.rs")),
+        ] {
+            for command in source.split(concat!("#[tauri::", "command]")).skip(1) {
+                let name = command
+                    .split("fn ")
+                    .nth(1)
+                    .and_then(|rest| rest.split('(').next())
+                    .unwrap();
+                let body = command.split("\n}\n").next().unwrap();
+                assert!(
+                    body.contains("window: tauri::WebviewWindow"),
+                    "{file}: {name} does not take its window"
+                );
+                assert!(
+                    body.contains("require_main_window(&window)"),
+                    "{file}: {name} does not call require_main_window(&window)"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "only {checked} privileged commands found");
+        let mod_source = include_str!("mod.rs");
+        assert!(
+            mod_source.contains(r#"window.label() != "main""#),
+            "commands/mod.rs require_main_window must check window.label() != \"main\""
+        );
+    }
 }

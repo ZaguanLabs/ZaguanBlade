@@ -1,8 +1,13 @@
 use super::cache::ModelCache;
+use crate::config::{
+    can_send_bearer_over_url, read_capped_response_body, validate_http_endpoint_url,
+};
 use crate::models::registry::ModelInfo;
 use serde::Deserialize;
 use std::sync::LazyLock;
 use std::time::Duration;
+
+const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 struct OllamaTagsResponse {
@@ -21,19 +26,38 @@ async fn fetch_models_from_server(
     cloud_enabled: bool,
     cloud_api_key: &str,
 ) -> Result<Vec<ModelInfo>, Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
+    let parsed_base = validate_http_endpoint_url(ollama_url, "Ollama")
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let url = format!("{}/api/tags", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let mut request = client.get(&url);
 
-    // Add Authorization header if cloud is enabled and we have an API key
-    if cloud_enabled && !cloud_api_key.is_empty() {
-        request = request.header("Authorization", format!("Bearer {}", cloud_api_key));
+    // Add Authorization header only when cloud is enabled, key is present,
+    // and transport is HTTPS or loopback HTTP (never send bearer over cleartext remote HTTP).
+    if cloud_enabled && !cloud_api_key.trim().is_empty() {
+        if !can_send_bearer_over_url(&parsed_base) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Refusing to send Ollama Cloud API key over unencrypted remote HTTP; use https://",
+            )));
+        }
+        request = request.header("Authorization", format!("Bearer {}", cloud_api_key.trim()));
     }
 
     let response = request.send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = read_capped_response_body(response, MAX_ERROR_BODY_BYTES).await;
+        return Err(Box::new(std::io::Error::other(format!(
+            "Ollama returned {}: {}",
+            status, text
+        ))));
+    }
     let response_text = response.text().await?;
 
     let tags_response: OllamaTagsResponse = match serde_json::from_str(&response_text) {
@@ -83,24 +107,41 @@ pub async fn get_models(
         .await
 }
 
-pub async fn test_connection(ollama_url: &str) -> Result<(), String> {
-    let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
+pub async fn test_connection(
+    ollama_url: &str,
+    cloud_enabled: bool,
+    cloud_api_key: &str,
+) -> Result<(), String> {
+    let parsed_base = validate_http_endpoint_url(ollama_url, "Ollama")?;
+    let url = format!("{}/api/tags", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
-    let response = client
-        .get(&url)
+    let mut request = client.get(&url);
+    if cloud_enabled && !cloud_api_key.trim().is_empty() {
+        if !can_send_bearer_over_url(&parsed_base) {
+            return Err(
+                "Refusing to send Ollama Cloud API key over unencrypted remote HTTP. Use https://."
+                    .to_string(),
+            );
+        }
+        request = request.header("Authorization", format!("Bearer {}", cloud_api_key.trim()));
+    }
+
+    let response = request
         .send()
         .await
-        .map_err(|e| format!("Failed to connect to Ollama: {}", e))?;
+        .map_err(|e| format!("Failed to connect to Ollama: {}", e.without_url()))?;
 
     if response.status().is_success() {
         Ok(())
     } else {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = read_capped_response_body(response, MAX_ERROR_BODY_BYTES).await;
         Err(format!("Ollama returned {}: {}", status, text))
     }
 }

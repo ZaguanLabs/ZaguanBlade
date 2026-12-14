@@ -9,6 +9,7 @@ import {
     Eye,
     EyeOff,
     Loader2,
+    RefreshCw,
     Smartphone,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
@@ -20,6 +21,7 @@ import {
     settingsDangerButtonClass,
     settingsInputClass,
     settingsPrimaryButtonClass,
+    settingsSubtleButtonClass,
 } from './SettingsPrimitives';
 
 interface RemoteControlStatusData {
@@ -28,6 +30,8 @@ interface RemoteControlStatusData {
     telegram_chat_id: string | null;
     connected_at: number | null;
     bot_username: string | null;
+    pairing_url?: string | null;
+    pairing_expires_at?: number | null;
 }
 
 interface RemoteSettingsProps {
@@ -97,9 +101,23 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
         }
     };
 
+    const handleRegeneratePairing = async () => {
+        if (isLoading) return;
+        setIsLoading(true);
+        setError(null);
+        try {
+            const s = await invoke<RemoteControlStatusData>('regenerate_telegram_pairing_token');
+            setStatus(s);
+        } catch (e) {
+            setError(String(e));
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
     const isDisconnected = !status || status.state === 'disconnected';
     const isConnected = status?.state === 'connected';
-    const botUrl = status?.bot_username ? `https://t.me/${status.bot_username}` : null;
+    const pairingUrl = !status?.paired ? (status?.pairing_url ?? null) : null;
 
     return (
         <div className="space-y-6">
@@ -248,26 +266,43 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
 
                     {/* QR + Capabilities Side-by-Side */}
                     <div className="grid gap-5 p-4 sm:grid-cols-[auto_1fr] sm:items-center">
-                        {botUrl && (
+                        {!status.paired && (
                             <div className="flex flex-col items-center gap-2">
-                                <div className="rounded-(--radius-popover) border border-(--border-default) bg-white p-2.5 shadow-sm">
-                                    <QRCodeSVG
-                                        value={botUrl}
-                                        size={136}
-                                        fgColor="#111827"
-                                        bgColor="#ffffff"
-                                        level="M"
-                                    />
-                                </div>
-                                <a
-                                    href={botUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="inline-flex items-center gap-1 font-mono text-[11px] text-(--accent-ai) hover:underline underline-offset-2"
+                                {pairingUrl ? (
+                                    <>
+                                        <div className="rounded-(--radius-popover) border border-(--border-default) bg-white p-2.5 shadow-sm">
+                                            <QRCodeSVG
+                                                value={pairingUrl}
+                                                size={136}
+                                                fgColor="#111827"
+                                                bgColor="#ffffff"
+                                                level="M"
+                                            />
+                                        </div>
+                                        <a
+                                            href={pairingUrl}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="inline-flex items-center gap-1 font-mono text-[11px] text-(--accent-ai) hover:underline underline-offset-2"
+                                        >
+                                            @{status.bot_username}
+                                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                        </a>
+                                    </>
+                                ) : (
+                                    <p className="max-w-[160px] text-center text-xs text-(--fg-tertiary)">
+                                        {t('settings.remote.pairingCodeExpired')}
+                                    </p>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => void handleRegeneratePairing()}
+                                    disabled={isLoading}
+                                    className={settingsSubtleButtonClass}
                                 >
-                                    @{status.bot_username}
-                                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                </a>
+                                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                    {t('settings.remote.regeneratePairingCode')}
+                                </button>
                             </div>
                         )}
 
@@ -276,13 +311,19 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
                                 <div className="text-[13px] font-medium text-(--fg-primary)">
                                     {t('settings.remote.openChatTitle')}
                                 </div>
-                                <p className="mt-0.5 text-xs leading-relaxed text-(--fg-tertiary)">
-                                    {t('settings.remote.qrDescription')}{' '}
-                                    <code className="rounded bg-(--bg-surface) px-1 py-0.5 font-mono text-[11px] text-(--fg-primary)">
-                                        /start
-                                    </code>{' '}
-                                    {t('settings.remote.qrDescriptionSuffix')}
-                                </p>
+                                {status.paired ? (
+                                    <p className="mt-0.5 text-xs leading-relaxed text-(--fg-tertiary)">
+                                        {t('settings.remote.pairedSessionHint')}
+                                    </p>
+                                ) : (
+                                    <p className="mt-0.5 text-xs leading-relaxed text-(--fg-tertiary)">
+                                        {t('settings.remote.qrDescription')}{' '}
+                                        <code className="rounded bg-(--bg-surface) px-1 py-0.5 font-mono text-[11px] text-(--fg-primary)">
+                                            /start
+                                        </code>{' '}
+                                        {t('settings.remote.qrDescriptionSuffix')}
+                                    </p>
+                                )}
                             </div>
 
                             <div className="space-y-1.5 border-t border-(--border-subtle) pt-2.5">

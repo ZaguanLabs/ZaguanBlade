@@ -1073,6 +1073,7 @@ pub async fn handle_send_message<R: Runtime>(
                     });
                 }
             } else if let DrainResult::Error(e) = result {
+                crate::telegram_service::cancel_telegram_interaction();
                 blade_event_scheduler::flush_now();
                 window
                     .emit(

@@ -1,9 +1,13 @@
 use super::cache::ModelCache;
-use crate::config::normalize_openai_compat_url;
+use crate::config::{
+    normalize_openai_compat_url, read_capped_response_body, validate_http_endpoint_url,
+};
 use crate::models::registry::ModelInfo;
 use serde::Deserialize;
 use std::sync::LazyLock;
 use std::time::Duration;
+
+const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 struct OpenAIModelsResponse {
@@ -23,13 +27,25 @@ async fn fetch_models_from_server(
     server_url: &str,
 ) -> Result<Vec<ModelInfo>, Box<dyn std::error::Error + Send + Sync>> {
     let base_url = normalize_openai_compat_url(server_url);
-    let url = format!("{}/v1/models", base_url);
+    let parsed_base = validate_http_endpoint_url(&base_url, "OpenAI-compatible server")
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let url = format!("{}/v1/models", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     // CRITICAL: No API key - these are keyless local servers
     let response = client.get(&url).send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = read_capped_response_body(response, MAX_ERROR_BODY_BYTES).await;
+        return Err(Box::new(std::io::Error::other(format!(
+            "Server returned {}: {}",
+            status, text
+        ))));
+    }
     let response_text = response.text().await?;
 
     let models_response: OpenAIModelsResponse = match serde_json::from_str(&response_text) {
@@ -80,9 +96,12 @@ pub async fn get_models(server_url: &str) -> Vec<ModelInfo> {
 
 pub async fn test_connection(server_url: &str) -> Result<(), String> {
     let base_url = normalize_openai_compat_url(server_url);
-    let url = format!("{}/v1/models", base_url);
+    let parsed_base = validate_http_endpoint_url(&base_url, "OpenAI-compatible server")?;
+    let url = format!("{}/v1/models", parsed_base.as_str().trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -91,13 +110,13 @@ pub async fn test_connection(server_url: &str) -> Result<(), String> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Failed to connect to OpenAI-compatible server: {}", e))?;
+        .map_err(|e| format!("Failed to connect to OpenAI-compatible server: {}", e.without_url()))?;
 
     if response.status().is_success() {
         Ok(())
     } else {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = read_capped_response_body(response, MAX_ERROR_BODY_BYTES).await;
         Err(format!("Server returned {}: {}", status, text))
     }
 }

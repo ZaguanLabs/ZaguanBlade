@@ -321,6 +321,7 @@ pub async fn new_conversation(
 }
 
 pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> bool {
+    crate::telegram_service::cancel_telegram_interaction();
     let (stop_signal_target, stopped, stopped_generation) = {
         let mut mgr = state.chat_manager.lock().unwrap();
         let stop_signal_target = mgr.stop_signal_target();

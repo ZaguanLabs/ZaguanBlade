@@ -14,7 +14,7 @@ use notify::RecommendedWatcher;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::AtomicBool,
+    atomic::{AtomicBool, AtomicU64},
     Arc, Mutex, RwLock,
 };
 
@@ -61,10 +61,13 @@ pub struct AppState {
     pub conversation_store: Mutex<Option<conversation_store::ConversationStore>>,
     pub workspace: Mutex<WorkspaceManager>,
     pub config: Mutex<ApiConfig>,
+    pub config_write_lock: tokio::sync::Mutex<()>,
+    pub api_key_from_env: AtomicBool,
     pub workflow: Mutex<AiWorkflow>,
 
     pub pending_approval: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
-    pub sso_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub sso_cancel: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
+    pub sso_generation: AtomicU64,
     pub pending_batch: Mutex<Option<crate::ai_workflow::PendingToolBatch>>,
     pub selected_model: Mutex<Option<crate::providers::ModelSelection>>,
     pub ephemeral_docs: ephemeral_documents::EphemeralDocumentStore,
@@ -109,16 +112,20 @@ impl AppState {
         // blade_endpoint.rs are the only source of truth.
         let blade_url = config::default_blade_url();
 
-        // Fallback for api_key from environment variable
+        // Fallback for api_key from environment variable (runtime override only; never persisted)
+        let mut api_key_from_env = false;
         if config.api_key.trim().is_empty() {
             if let Ok(key) = std::env::var("BLADE_API_KEY") {
-                config.api_key = key;
+                if !key.trim().is_empty() {
+                    config.api_key = key;
+                    api_key_from_env = true;
+                }
             }
         }
 
-        let already_has_key = !config.api_key.trim().is_empty();
-        let (keyring_hydrated_tx, keyring_hydrated_rx) =
-            tokio::sync::watch::channel(already_has_key);
+        // Always wait for startup keyring hydration so Telegram and Ollama Cloud
+        // credentials are hydrated too (even when BLADE_API_KEY is set).
+        let (keyring_hydrated_tx, keyring_hydrated_rx) = tokio::sync::watch::channel(false);
 
         let mut workspace_manager = WorkspaceManager::new();
         // Override workspace if provided via CLI
@@ -152,9 +159,12 @@ impl AppState {
             conversation_store: Mutex::new(None),
             workspace: Mutex::new(workspace_manager),
             config: Mutex::new(config),
+            config_write_lock: tokio::sync::Mutex::new(()),
+            api_key_from_env: AtomicBool::new(api_key_from_env),
             workflow: Mutex::new(AiWorkflow::new()),
             pending_approval: Mutex::new(None),
             sso_cancel: Mutex::new(None),
+            sso_generation: AtomicU64::new(0),
             pending_batch: Mutex::new(None),
             selected_model: Mutex::new(None),
             ephemeral_docs: ephemeral_documents::EphemeralDocumentStore::new(),

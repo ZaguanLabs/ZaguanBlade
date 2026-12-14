@@ -254,22 +254,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
 
     const syncSavedRemoteAccount = useCallback((remoteSettings: RemoteAiConfig) => {
-        const { account, telegramBotToken } = backendRemoteToFrontend(remoteSettings);
-        setSettings(prev => ({ ...prev, account, ...(telegramBotToken !== undefined ? { telegramBotToken } : {}) }));
-        setLoadedSettings(prev => ({ ...prev, account, ...(telegramBotToken !== undefined ? { telegramBotToken } : {}) }));
-    }, []);
-
-    const syncSavedRemoteToken = useCallback(async () => {
-        try {
-            const remoteSettings = await invoke<RemoteAiConfig>('get_remote_ai_settings');
-            const { telegramBotToken } = backendRemoteToFrontend(remoteSettings);
-            if (telegramBotToken !== undefined) {
-                setSettings(prev => ({ ...prev, telegramBotToken }));
-                setLoadedSettings(prev => ({ ...prev, telegramBotToken }));
-            }
-        } catch {
-            // Best-effort sync; keep existing state if backend call fails.
-        }
+        const { account } = backendRemoteToFrontend(remoteSettings);
+        setSettings(prev => ({ ...prev, account }));
+        setLoadedSettings(prev => ({ ...prev, account }));
     }, []);
 
     const handleRevert = useCallback(() => {
@@ -327,7 +314,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             if (session !== settingsSession.current) return false;
             committedThemeRef.current = settingsSnapshot.configuration.theme;
-            setLoadedSettings(settingsSnapshot);
+            const committedSettings: SettingsState = {
+                ...settingsSnapshot,
+                account: {
+                    ...settingsSnapshot.account,
+                    apiKey: '',
+                    hasApiKey: settingsSnapshot.account.clearApiKey
+                        ? false
+                        : settingsSnapshot.account.apiKey.trim().length > 0 || settingsSnapshot.account.hasApiKey,
+                    clearApiKey: false,
+                },
+                localAi: {
+                    ...settingsSnapshot.localAi,
+                    ollamaCloudApiKey: '',
+                    hasOllamaCloudApiKey: settingsSnapshot.localAi.clearOllamaCloudApiKey
+                        ? false
+                        : settingsSnapshot.localAi.ollamaCloudApiKey.trim().length > 0 || settingsSnapshot.localAi.hasOllamaCloudApiKey,
+                    clearOllamaCloudApiKey: false,
+                },
+            };
+            setSettings(committedSettings);
+            setLoadedSettings(committedSettings);
             return true;
         } catch (err) {
             if (session === settingsSession.current) setError(formatUnknownBackendError(err));
@@ -616,7 +623,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                             />
                                         )}
                                         {activeSection === 'remote' && (
-                                            <RemoteSettings onTokenChanged={syncSavedRemoteToken} />
+                                            <RemoteSettings />
                                         )}
                                         {activeSection === 'about' && <AboutSettings />}
                                     </fieldset>

@@ -84,7 +84,8 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
     const [ssoError, setSsoError] = useState<string | null>(null);
     const [copiedCode, setCopiedCode] = useState(false);
     const apiKeyInputId = useId();
-    const isConnected = settings.apiKey.trim().length > 0;
+    const hasStoredKey = settings.hasApiKey && !settings.clearApiKey;
+    const isConnected = hasStoredKey || settings.apiKey.trim().length > 0;
     const accountLabel = settings.email || settings.userId;
     const statusText = getSsoStatusText(t, ssoProgress);
 
@@ -362,9 +363,29 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
                             {t('settings.account.manualApiKeyHint')}
                         </p>
                         <div className="space-y-1.5">
-                            <label htmlFor={apiKeyInputId} className="block text-xs font-medium text-(--fg-secondary)">
-                                {t('settings.apiKey')}
-                            </label>
+                            <div className="flex items-center justify-between gap-2">
+                                <label htmlFor={apiKeyInputId} className="block text-xs font-medium text-(--fg-secondary)">
+                                    {t('settings.apiKey')}
+                                </label>
+                                {hasStoredKey && (
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            onChange({
+                                                apiKey: '',
+                                                hasApiKey: false,
+                                                clearApiKey: true,
+                                                userId: '',
+                                                email: '',
+                                                tier: '',
+                                            })
+                                        }
+                                        className="text-[11px] font-medium text-(--fg-tertiary) transition-colors hover:text-(--state-danger) cursor-pointer"
+                                    >
+                                        {t('settings.account.clearSavedApiKey')}
+                                    </button>
+                                )}
+                            </div>
                             <div className="relative">
                                 <input
                                     id={apiKeyInputId}
@@ -375,12 +396,17 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
                                     onChange={(e) =>
                                         onChange({
                                             apiKey: e.target.value,
-                                            userId: '',
-                                            email: '',
-                                            tier: '',
+                                            clearApiKey: false,
+                                            ...(e.target.value.trim().length > 0
+                                                ? { userId: '', email: '', tier: '' }
+                                                : {}),
                                         })
                                     }
-                                    placeholder={t('settings.apiKeyPlaceholder')}
+                                    placeholder={
+                                        hasStoredKey
+                                            ? t('settings.account.apiKeyStoredPlaceholder')
+                                            : t('settings.apiKeyPlaceholder')
+                                    }
                                     className={`${settingsInputClass} pr-9 font-mono`}
                                 />
                                 <button

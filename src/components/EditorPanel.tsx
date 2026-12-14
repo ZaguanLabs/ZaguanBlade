@@ -77,8 +77,8 @@ const WelcomePage: React.FC<{
             }
 
             try {
-                const settings = await invoke<{ api_key: string }>('get_remote_ai_settings');
-                setHasApiKey(!!settings.api_key && settings.api_key.length > 0);
+                const settings = await invoke<{ api_key: string; has_api_key?: boolean }>('get_remote_ai_settings');
+                setHasApiKey(Boolean(settings.has_api_key || (settings.api_key && settings.api_key.length > 0)));
             } catch (e) {
                 console.warn('Failed to check API key status:', e);
             } finally {
