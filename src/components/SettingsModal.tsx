@@ -138,25 +138,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         [dirtySections],
     );
 
+    const [childBusyCount, setChildBusyCount] = useState(0);
+    const isChildMutating = childBusyCount > 0;
+    const handleChildBusyChange = useCallback((busy: boolean) => {
+        setChildBusyCount(count => Math.max(0, count + (busy ? 1 : -1)));
+    }, []);
+
     // Live theme preview while editing; restore saved theme on cancel/unmount
+    const setThemeId = themeContext?.setThemeId;
     useEffect(() => {
-        if (!isOpen || !isLoaded || !themeContext) return;
-        themeContext.setThemeId(settings.configuration.theme);
-    }, [isOpen, isLoaded, settings.configuration.theme, themeContext]);
+        if (!isOpen || !isLoaded || !setThemeId) return;
+        setThemeId(settings.configuration.theme);
+    }, [isOpen, isLoaded, settings.configuration.theme, setThemeId]);
 
     const restoreSavedTheme = useCallback(() => {
-        if (themeContext && committedThemeRef.current) {
-            themeContext.setThemeId(committedThemeRef.current);
+        if (setThemeId && committedThemeRef.current) {
+            setThemeId(committedThemeRef.current);
         }
-    }, [themeContext]);
+    }, [setThemeId]);
 
     useEffect(() => {
         return () => {
-            if (themeContext && committedThemeRef.current) {
-                themeContext.setThemeId(committedThemeRef.current);
+            if (setThemeId && committedThemeRef.current) {
+                setThemeId(committedThemeRef.current);
             }
         };
-    }, [themeContext]);
+    }, [setThemeId]);
 
     const closeWithoutSaving = useCallback(() => {
         restoreSavedTheme();
@@ -269,13 +276,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     /** Saves every draft change and keeps Settings open. Resolves true once
      * everything is written, false when nothing was saved or saving failed. */
     const saveChanges = useCallback(async (): Promise<boolean> => {
-        if (isSaving || isLoading || !isLoaded || !hasChanges || integrationRevision === null) return false;
+        if (isSaving || isLoading || !isLoaded || !hasChanges || integrationRevision === null || isChildMutating) return false;
         const session = settingsSession.current;
 
         const settingsSnapshot = settings;
         const loadedSettingsSnapshot = loadedSettings;
         const workspacePathSnapshot = workspacePath;
         const refreshModels = onRefreshModels;
+
+        const committedAccount: SettingsState['account'] = {
+            ...settingsSnapshot.account,
+            apiKey: '',
+            hasApiKey: settingsSnapshot.account.clearApiKey
+                ? false
+                : settingsSnapshot.account.apiKey.trim().length > 0 || settingsSnapshot.account.hasApiKey,
+            clearApiKey: false,
+        };
+        const committedLocalAi: SettingsState['localAi'] = {
+            ...settingsSnapshot.localAi,
+            ollamaCloudApiKey: '',
+            hasOllamaCloudApiKey: settingsSnapshot.localAi.clearOllamaCloudApiKey
+                ? false
+                : settingsSnapshot.localAi.ollamaCloudApiKey.trim().length > 0 || settingsSnapshot.localAi.hasOllamaCloudApiKey,
+            clearOllamaCloudApiKey: false,
+        };
 
         setIsSaving(true);
         setError(null);
@@ -305,8 +329,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     },
                     emit: event => emit(event),
                     changeLanguage: language => i18n.changeLanguage(normalizeAppLanguage(language)),
+                    remoteSaved: () => {
+                        if (session !== settingsSession.current) return;
+                        committedThemeRef.current = settingsSnapshot.configuration.theme;
+                        setSettings(prev => ({
+                            ...prev,
+                            configuration: settingsSnapshot.configuration,
+                            account: committedAccount,
+                        }));
+                        setLoadedSettings(prev => ({
+                            ...prev,
+                            configuration: settingsSnapshot.configuration,
+                            account: committedAccount,
+                        }));
+                    },
+                    localSaved: () => {
+                        if (session !== settingsSession.current) return;
+                        setSettings(prev => ({ ...prev, localAi: committedLocalAi }));
+                        setLoadedSettings(prev => ({ ...prev, localAi: committedLocalAi }));
+                    },
+                    projectSaved: () => {
+                        if (session !== settingsSession.current) return;
+                        setLoadedSettings(prev => ({
+                            ...prev,
+                            storage: settingsSnapshot.storage,
+                            context: settingsSnapshot.context,
+                            privacy: settingsSnapshot.privacy,
+                            editor: settingsSnapshot.editor,
+                            allowGitIgnoredFiles: settingsSnapshot.allowGitIgnoredFiles,
+                            autoApproveRunCommands: settingsSnapshot.autoApproveRunCommands,
+                            warmupContextPrefetch: settingsSnapshot.warmupContextPrefetch,
+                            workspaceIntegrations: settingsSnapshot.workspaceIntegrations,
+                        }));
+                    },
                     integrationSaved: revision => {
-                        if (session === settingsSession.current) setIntegrationRevision(revision);
+                        if (session !== settingsSession.current) return;
+                        setIntegrationRevision(revision);
+                        setLoadedSettings(prev => ({
+                            ...prev,
+                            integrationConfig: settingsSnapshot.integrationConfig,
+                        }));
                     },
                     refreshModels,
                 },
@@ -316,22 +378,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             committedThemeRef.current = settingsSnapshot.configuration.theme;
             const committedSettings: SettingsState = {
                 ...settingsSnapshot,
-                account: {
-                    ...settingsSnapshot.account,
-                    apiKey: '',
-                    hasApiKey: settingsSnapshot.account.clearApiKey
-                        ? false
-                        : settingsSnapshot.account.apiKey.trim().length > 0 || settingsSnapshot.account.hasApiKey,
-                    clearApiKey: false,
-                },
-                localAi: {
-                    ...settingsSnapshot.localAi,
-                    ollamaCloudApiKey: '',
-                    hasOllamaCloudApiKey: settingsSnapshot.localAi.clearOllamaCloudApiKey
-                        ? false
-                        : settingsSnapshot.localAi.ollamaCloudApiKey.trim().length > 0 || settingsSnapshot.localAi.hasOllamaCloudApiKey,
-                    clearOllamaCloudApiKey: false,
-                },
+                account: committedAccount,
+                localAi: committedLocalAi,
             };
             setSettings(committedSettings);
             setLoadedSettings(committedSettings);
@@ -342,7 +390,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         } finally {
             if (session === settingsSession.current) setIsSaving(false);
         }
-    }, [hasChanges, integrationRevision, isLoaded, isLoading, isSaving, loadedSettings, onRefreshModels, settings, workspacePath]);
+    }, [hasChanges, integrationRevision, isChildMutating, isLoaded, isLoading, isSaving, loadedSettings, onRefreshModels, settings, workspacePath]);
 
     const handleSaveAndClose = useCallback(() => {
         void saveChanges().then(saved => {
@@ -362,7 +410,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                 e.preventDefault();
-                if (hasChanges && !isSaving && !isLoading && isLoaded) {
+                if (hasChanges && !isSaving && !isLoading && isLoaded && !isChildMutating) {
                     void saveChanges();
                 }
             }
@@ -370,7 +418,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         document.addEventListener('keydown', handleKeyDown);
         return () => document.removeEventListener('keydown', handleKeyDown);
-    }, [hasChanges, isLoaded, isLoading, isOpen, isSaving, requestClose, saveChanges, showDiscardConfirm]);
+    }, [hasChanges, isChildMutating, isLoaded, isLoading, isOpen, isSaving, requestClose, saveChanges, showDiscardConfirm]);
 
     if (!isOpen) return null;
 
@@ -577,6 +625,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                                 settings={settings.account}
                                                 onChange={(updates) => updateSettings('account', updates)}
                                                 onConnected={syncSavedRemoteAccount}
+                                                onBusyChange={handleChildBusyChange}
                                             />
                                         )}
                                         {activeSection === 'localai' && (
@@ -623,7 +672,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                             />
                                         )}
                                         {activeSection === 'remote' && (
-                                            <RemoteSettings />
+                                            <RemoteSettings onBusyChange={handleChildBusyChange} />
                                         )}
                                         {activeSection === 'about' && <AboutSettings />}
                                     </fieldset>
@@ -670,7 +719,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <button
                             type="button"
                             onClick={handleSaveAndClose}
-                            disabled={!hasChanges || isSaving || isLoading || !isLoaded}
+                            disabled={!hasChanges || isSaving || isLoading || !isLoaded || isChildMutating}
                             className={settingsPrimaryButtonClass}
                         >
                             {isSaving && <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />}

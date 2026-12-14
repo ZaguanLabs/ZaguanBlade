@@ -16,12 +16,16 @@ export interface WorkspaceDiagnostic {
     timestamp: number;
 }
 
-const MAX_BUFFER_LENGTH = 30000;
+const MAX_PARTIAL_LINE_LENGTH = 4096;
+const MAX_QUEUED_LINES_PER_TERMINAL = 400;
+const PARSE_BATCH_DELAY_MS = 120;
 const MAX_DIAGNOSTICS = 80;
 const ACTIVE_DIAGNOSTIC_TTL_MS = 20 * 60 * 1000;
 
 const diagnosticsById = new Map<string, WorkspaceDiagnostic>();
-const terminalBuffers = new Map<string, string>();
+const terminalLineRemainders = new Map<string, string>();
+const terminalPendingLines = new Map<string, string[]>();
+let parseBatchTimer: ReturnType<typeof setTimeout> | null = null;
 let terminalCaptureUnsubscribe: (() => void) | null = null;
 
 function stripAnsi(value: string): string {
@@ -47,6 +51,18 @@ function diagnosticKey(diagnostic: Omit<WorkspaceDiagnostic, 'id' | 'timestamp'>
     ].join('\u001f');
 }
 
+function pruneDiagnosticsToLimit(): void {
+    if (diagnosticsById.size <= MAX_DIAGNOSTICS) {
+        return;
+    }
+
+    const sortedByAge = [...diagnosticsById.values()].sort((a, b) => a.timestamp - b.timestamp);
+    const excess = diagnosticsById.size - MAX_DIAGNOSTICS;
+    for (let i = 0; i < excess && i < sortedByAge.length; i += 1) {
+        diagnosticsById.delete(sortedByAge[i].id);
+    }
+}
+
 function upsertDiagnostic(diagnostic: Omit<WorkspaceDiagnostic, 'id' | 'timestamp'>): void {
     const id = diagnosticKey(diagnostic);
     diagnosticsById.set(id, {
@@ -56,14 +72,7 @@ function upsertDiagnostic(diagnostic: Omit<WorkspaceDiagnostic, 'id' | 'timestam
         timestamp: Date.now(),
     });
 
-    if (diagnosticsById.size <= MAX_DIAGNOSTICS) {
-        return;
-    }
-
-    const oldest = [...diagnosticsById.values()].sort((a, b) => a.timestamp - b.timestamp)[0];
-    if (oldest) {
-        diagnosticsById.delete(oldest.id);
-    }
+    pruneDiagnosticsToLimit();
 }
 
 function importTraceFrom(lines: string[], index: number): string | undefined {
@@ -97,11 +106,12 @@ function classifySource(line: string): string {
     return 'terminal';
 }
 
-function parseTerminalDiagnostics(terminalId: string, buffer: string): void {
-    const lines = buffer.split('\n');
-
+function parseTerminalLines(terminalId: string, lines: string[]): void {
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
+        if (!line) {
+            continue;
+        }
         const cssMatch = line.match(/CssSyntaxError:\s+(.+?):(\d+):(\d+):\s+(.+)/);
         const tsMatch = line.match(/(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)/);
         const genericMatch = line.match(/(?:Error:\s+)?(.+\.(?:ts|tsx|js|jsx|css|scss|sass|json|rs|py|go|md|mdx)):(\d+):(\d+):\s+(.+)/);
@@ -133,22 +143,121 @@ function parseTerminalDiagnostics(terminalId: string, buffer: string): void {
     }
 }
 
+export function flushPendingTerminalDiagnostics(): void {
+    if (parseBatchTimer !== null) {
+        clearTimeout(parseBatchTimer);
+        parseBatchTimer = null;
+    }
+
+    if (terminalPendingLines.size === 0) {
+        return;
+    }
+
+    const batch = [...terminalPendingLines.entries()];
+    terminalPendingLines.clear();
+
+    for (const [terminalId, lines] of batch) {
+        if (lines.length > 0) {
+            parseTerminalLines(terminalId, lines);
+        }
+    }
+}
+
+function scheduleTerminalParse(): void {
+    if (parseBatchTimer !== null) {
+        return;
+    }
+
+    parseBatchTimer = setTimeout(() => {
+        parseBatchTimer = null;
+        flushPendingTerminalDiagnostics();
+    }, PARSE_BATCH_DELAY_MS);
+}
+
+export function ingestTerminalOutput(terminalId: string, data: string, immediate = false): void {
+    const cleaned = stripAnsi(data);
+    if (!cleaned) {
+        return;
+    }
+
+    const previous = terminalLineRemainders.get(terminalId) ?? '';
+    const combined = previous + cleaned;
+    const parts = combined.split('\n');
+    const trailingPartial = parts.pop() ?? '';
+
+    if (trailingPartial.length > 0) {
+        terminalLineRemainders.set(terminalId, trailingPartial.slice(-MAX_PARTIAL_LINE_LENGTH));
+    } else {
+        terminalLineRemainders.delete(terminalId);
+    }
+
+    if (parts.length === 0) {
+        return;
+    }
+
+    const queued = terminalPendingLines.get(terminalId) ?? [];
+    for (const line of parts) {
+        if (line.length > 0) {
+            queued.push(line);
+        }
+    }
+    if (queued.length > MAX_QUEUED_LINES_PER_TERMINAL) {
+        queued.splice(0, queued.length - MAX_QUEUED_LINES_PER_TERMINAL);
+    }
+    if (queued.length > 0) {
+        terminalPendingLines.set(terminalId, queued);
+        if (immediate) {
+            flushPendingTerminalDiagnostics();
+        } else {
+            scheduleTerminalParse();
+        }
+    }
+}
+
+export function releaseTerminalBuffer(terminalId: string): void {
+    const trailing = terminalLineRemainders.get(terminalId);
+    terminalLineRemainders.delete(terminalId);
+
+    const queued = terminalPendingLines.get(terminalId) ?? [];
+    terminalPendingLines.delete(terminalId);
+    if (trailing && trailing.trim().length > 0) {
+        queued.push(trailing);
+    }
+    if (queued.length > 0) {
+        parseTerminalLines(terminalId, queued);
+    }
+}
+
+export function getTrackedTerminalBufferCount(): number {
+    return terminalLineRemainders.size + terminalPendingLines.size;
+}
+
+export function resetProblemStore(): void {
+    if (parseBatchTimer !== null) {
+        clearTimeout(parseBatchTimer);
+        parseBatchTimer = null;
+    }
+    diagnosticsById.clear();
+    terminalLineRemainders.clear();
+    terminalPendingLines.clear();
+}
+
 export function ensureProblemCaptureStarted(): void {
     if (terminalCaptureUnsubscribe || typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
         return;
     }
 
-    terminalCaptureUnsubscribe = subscribeBladeNestedEventType('Terminal', 'Output', (payload) => {
-        const cleaned = stripAnsi(payload.data);
-        if (!cleaned) {
-            return;
-        }
-
-        const previous = terminalBuffers.get(payload.id) ?? '';
-        const next = (previous + cleaned).slice(-MAX_BUFFER_LENGTH);
-        terminalBuffers.set(payload.id, next);
-        parseTerminalDiagnostics(payload.id, next);
+    const unsubscribeOutput = subscribeBladeNestedEventType('Terminal', 'Output', (payload) => {
+        ingestTerminalOutput(payload.id, payload.data);
     });
+    const unsubscribeExit = subscribeBladeNestedEventType('Terminal', 'Exit', (payload) => {
+        releaseTerminalBuffer(payload.id);
+    });
+
+    terminalCaptureUnsubscribe = () => {
+        unsubscribeOutput();
+        unsubscribeExit();
+    };
 }
 
 export function recordZlpDiagnostics(file: string, errors: ZLPValidationError[]): void {
@@ -178,6 +287,8 @@ export function recordZlpDiagnostics(file: string, errors: ZLPValidationError[])
             timestamp: now,
         });
     }
+
+    pruneDiagnosticsToLimit();
 }
 
 export function getActiveDiagnostics(activeFile: string | null, openFiles: string[], limit = 12): WorkspaceDiagnostic[] {
@@ -192,7 +303,7 @@ export function getActiveDiagnostics(activeFile: string | null, openFiles: strin
             if (!diagnostic.file) {
                 return true;
             }
-            if (diagnostic.severity === 'error' && diagnostic.source !== 'zlp') {
+            if (diagnostic.severity === 'error' && !diagnostic.source.startsWith('zlp')) {
                 return true;
             }
             return diagnostic.file === normalizedActiveFile || normalizedOpenFiles.has(diagnostic.file);

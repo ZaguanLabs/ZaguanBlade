@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { CheckCircle2, Eye, EyeOff, FileCode2, Loader2, RefreshCw } from 'lucide-react';
 import type { ModelInfo } from '../../types/chat';
+import type { LocalAiConfig } from '../../types/settings';
 import { formatUnknownBackendError } from '../../utils/backendErrors';
 import { SettingsToggle } from './SettingsToggle';
 import {
@@ -53,18 +54,41 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
 
     const [modelStatuses, setModelStatuses] = useState<LocalModelPromptStatus[]>([]);
     const [isLoadingModels, setIsLoadingModels] = useState(false);
+    const settingsRef = useRef(settings);
+    settingsRef.current = settings;
 
-    const loadModelStatuses = useCallback(async () => {
+    const buildDraftPayload = useCallback((): LocalAiConfig => {
+        const current = settingsRef.current;
+        return {
+            ollama_enabled: current.ollamaEnabled,
+            ollama_url: current.ollamaUrl,
+            ollama_cloud_enabled: current.ollamaCloudEnabled,
+            ollama_cloud_api_key: current.ollamaCloudApiKey,
+            has_ollama_cloud_api_key: current.hasOllamaCloudApiKey,
+            clear_ollama_cloud_api_key: current.clearOllamaCloudApiKey,
+            openai_compat_enabled: current.openaiCompatEnabled,
+            openai_compat_url: current.openaiCompatUrl,
+            hidden_local_models: current.hiddenModels,
+        };
+    }, []);
+
+    const loadModelStatuses = useCallback(async (options?: { useDraft?: boolean; throwOnError?: boolean }) => {
         setIsLoadingModels(true);
         try {
-            const statuses = await invoke<LocalModelPromptStatus[]>('list_local_models_with_prompt_status');
+            const statuses = await invoke<LocalModelPromptStatus[]>(
+                'list_local_models_with_prompt_status',
+                options?.useDraft ? { draftSettings: buildDraftPayload() } : {},
+            );
             setModelStatuses(statuses);
         } catch (e) {
             console.error('[Settings] Failed to load local model prompt status:', e);
+            if (options?.throwOnError) {
+                throw e;
+            }
         } finally {
             setIsLoadingModels(false);
         }
-    }, []);
+    }, [buildDraftPayload]);
 
     useEffect(() => {
         void loadModelStatuses();
@@ -104,10 +128,10 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
         setOllamaTestMessage(null);
         try {
             await invoke('refresh_local_ollama_models');
+            await loadModelStatuses({ useDraft: true, throwOnError: true });
             if (onRefreshModels) {
                 await onRefreshModels();
             }
-            await loadModelStatuses();
         } catch (e) {
             setOllamaTestResult('error');
             setOllamaTestMessage(formatUnknownBackendError(e));
@@ -137,10 +161,10 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
         setOpenaiTestMessage(null);
         try {
             await invoke('refresh_local_openai_compat_models');
+            await loadModelStatuses({ useDraft: true, throwOnError: true });
             if (onRefreshModels) {
                 await onRefreshModels();
             }
-            await loadModelStatuses();
         } catch (e) {
             setOpenaiTestResult('error');
             setOpenaiTestMessage(formatUnknownBackendError(e));
@@ -385,7 +409,7 @@ export const LocalAiSettings: React.FC<LocalAiSettingsProps> = ({ settings, onCh
                         )}
                         <button
                             type="button"
-                            onClick={loadModelStatuses}
+                            onClick={() => void loadModelStatuses({ useDraft: true })}
                             disabled={isLoadingModels}
                             className="inline-flex items-center gap-1 text-xs font-medium text-(--fg-secondary) transition-colors hover:text-(--fg-primary) disabled:opacity-50 cursor-pointer"
                         >

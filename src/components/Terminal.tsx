@@ -297,6 +297,7 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
         term.open(terminalRef.current);
 
         let disposed = false;
+        const isExternalProcess = Boolean(initialExternalProcessRef.current);
         let initialResizeTimer: ReturnType<typeof setTimeout> | undefined;
         let pasteShortcutInFlight = false;
         let suppressNativePasteUntil = 0;
@@ -316,11 +317,15 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                 ev.stopPropagation();
             }
         };
+        const handleWindowBlur = () => {
+            pasteShortcutInFlight = false;
+        };
         const terminalElement = term.element;
         const terminalTextarea = term.textarea;
 
         terminalElement?.addEventListener('paste', handleNativePaste, true);
         terminalTextarea?.addEventListener('paste', handleNativePaste, true);
+        window.addEventListener('blur', handleWindowBlur);
 
         // Fix: On Linux, Alt-Gr composed characters (e.g. ~, @, {, [) fire both
         // a keydown and a composition/input event, causing double input. xterm.js
@@ -346,17 +351,24 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                 return false;
             }
 
+            // Always release pasteShortcutInFlight when V is released even if modifiers
+            // (Ctrl/Shift/Meta) were released first, preventing permanent paste lockup.
+            if (ev.type === 'keyup' && ev.code === 'KeyV') {
+                pasteShortcutInFlight = false;
+                if (isPasteShortcut) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return false;
+                }
+                return true;
+            }
+
             // Handle paste shortcut on keydown only, and swallow corresponding keyup.
             // Some environments still route the shortcut through keyup/default path,
             // which can cause a second paste unless both phases are suppressed.
             if (isPasteShortcut) {
                 ev.preventDefault();
                 ev.stopPropagation();
-
-                if (ev.type === 'keyup') {
-                    pasteShortcutInFlight = false;
-                    return false;
-                }
 
                 if (ev.type === 'keydown') {
                     if (pasteShortcutInFlight || ev.repeat) {
@@ -371,6 +383,9 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
                         })
                         .catch((err) => {
                             console.error('Failed to paste:', err);
+                        })
+                        .finally(() => {
+                            pasteShortcutInFlight = false;
                         });
                     return false;
                 }
@@ -646,11 +661,14 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
             }
             terminalElement?.removeEventListener('paste', handleNativePaste, true);
             terminalTextarea?.removeEventListener('paste', handleNativePaste, true);
+            window.removeEventListener('blur', handleWindowBlur);
 
-            BladeDispatcher.terminal({
-                type: "Kill",
-                payload: { id }
-            }).catch(console.error);
+            if (!isExternalProcess) {
+                BladeDispatcher.terminal({
+                    type: "Kill",
+                    payload: { id }
+                }).catch(console.error);
+            }
 
             try {
                 term.dispose();

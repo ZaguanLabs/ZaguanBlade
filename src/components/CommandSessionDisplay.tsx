@@ -17,7 +17,7 @@ export const CommandSessionDisplay: React.FC<CommandSessionDisplayProps> = ({ id
     const { t } = useTranslation();
     const parsed = useMemo(() => parseCommandSessionResult(result), [result]);
     const output = useMemo(() => stripAllAnsi(parsed.output), [parsed.output]);
-    const onOutputWheel = useSmoothWheelScroll<HTMLPreElement>();
+    const outputScrollRef = useSmoothWheelScroll<HTMLPreElement>();
     const action = getCommandSessionAction(args);
     const sessionId = typeof args.session_id === 'string' ? args.session_id : parsed.sessionId;
     const failed = status === 'error' || (status === 'complete' && parsed.exitCode !== undefined && parsed.exitCode !== 0);
@@ -50,7 +50,7 @@ export const CommandSessionDisplay: React.FC<CommandSessionDisplayProps> = ({ id
                         <ChevronRight aria-hidden="true" className="h-3 w-3 transition-transform group-open/session:rotate-90" />
                         {t(failed ? 'toolCall.details.error' : 'toolCall.commandSession.output')}
                     </summary>
-                    <pre onWheel={onOutputWheel} className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-(--bg-surface)/60 p-2 font-mono text-[11px] leading-4 text-(--fg-primary) select-text">{output}</pre>
+                    <pre ref={outputScrollRef} className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-(--bg-surface)/60 p-2 font-mono text-[11px] leading-4 text-(--fg-primary) select-text">{output}</pre>
                 </details>
             ) : status === 'complete' && parsed.state !== 'unknown' ? (
                 <div className="ml-5 py-1 text-[10px] italic text-(--fg-tertiary)">{t('toolCall.commandSession.noOutput')}</div>

@@ -416,6 +416,7 @@ const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(({ content, onD
         if (input.resetHistory) {
             const targetFilename = input.path ?? filenameRef.current;
             const resetEditorState = () => {
+                const previousDiffState = view.state.field(diffStateField, false);
                 const initialSelection = input.preserveScroll
                     ? getClampedMainSelection(view, input.content.length)
                     : undefined;
@@ -424,7 +425,7 @@ const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(({ content, onD
                     effects: [
                         setBaseContent.of(input.content),
                         setDiffState.of(resolveDiffStateUpdate(
-                            view.state.field(diffStateField, false),
+                            previousDiffState,
                             input.unifiedDiff,
                         )),
                     ],
@@ -512,14 +513,18 @@ const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(({ content, onD
         });
     }, [shouldWrap]);
 
+    const enableEditingAids = !isMarkdown && content.length <= EDITING_AID_MAX_DOC_LENGTH;
+
     useEffect(() => {
         const view = viewRef.current;
         if (!view) return;
 
         view.dispatch({
-            effects: editingAidConf.current.reconfigure(getEditingAidExtensions(isMarkdown, content.length)),
+            effects: editingAidConf.current.reconfigure(
+                getEditingAidExtensions(!enableEditingAids, enableEditingAids ? 0 : EDITING_AID_MAX_DOC_LENGTH + 1),
+            ),
         });
-    }, [content.length, isMarkdown]);
+    }, [enableEditingAids]);
 
     useEffect(() => {
         void reconfigureLanguage(filename);

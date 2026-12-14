@@ -403,17 +403,74 @@ fn open_repo(state: &State<'_, AppState>) -> Result<gix::Repository, String> {
     gix::discover(&root).map_err(|e| format!("Failed to discover git repository: {}", e))
 }
 
-fn normalize_remote_url(url: &str) -> String {
-    if url.starts_with("git@") {
-        let without_prefix = url.trim_start_matches("git@");
-        let normalized = without_prefix.replacen(':', "/", 1);
-        let trimmed = normalized.trim_end_matches(".git");
-        format!("https://{}", trimmed)
-    } else if url.starts_with("https://") || url.starts_with("http://") {
-        url.trim_end_matches(".git").to_string()
-    } else {
-        url.to_string()
+fn sanitize_http_remote_url(raw: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+
+    let trimmed_path = parsed
+        .path()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/');
+    if trimmed_path.is_empty() {
+        return None;
+    }
+    let owned_path = trimmed_path.to_string();
+    parsed.set_path(&owned_path);
+    Some(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+fn normalize_remote_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        if host.is_empty()
+            || host.contains('/')
+            || host.contains('@')
+            || host.contains('?')
+            || host.contains('#')
+        {
+            return None;
+        }
+        let clean_path = path.trim_start_matches('/');
+        if clean_path.is_empty() {
+            return None;
+        }
+        return sanitize_http_remote_url(&format!("https://{}/{}", host, clean_path));
+    }
+
+    if trimmed.starts_with("ssh://") {
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        if parsed.scheme() != "ssh" || !matches!(parsed.port(), None | Some(22)) {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let clean_path = parsed.path().trim_start_matches('/');
+        if clean_path.is_empty() {
+            return None;
+        }
+        return sanitize_http_remote_url(&format!("https://{}/{}", host, clean_path));
+    }
+
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return sanitize_http_remote_url(trimmed);
+    }
+
+    None
 }
 
 pub(crate) fn collect_git_status_snapshot_cli(root: &str) -> Result<GitStatusSnapshot, String> {
@@ -1051,6 +1108,31 @@ mod tests {
             args,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn normalize_remote_url_validates_http_and_converts_ssh() {
+        assert_eq!(
+            normalize_remote_url("git@github.com:ZaguanLabs/ZaguanBlade.git"),
+            Some("https://github.com/ZaguanLabs/ZaguanBlade".to_string())
+        );
+        assert_eq!(
+            normalize_remote_url("ssh://git@github.com/ZaguanLabs/ZaguanBlade.git"),
+            Some("https://github.com/ZaguanLabs/ZaguanBlade".to_string())
+        );
+        assert_eq!(
+            normalize_remote_url("https://token:secret@github.com/ZaguanLabs/ZaguanBlade.git?foo=1#bar"),
+            Some("https://github.com/ZaguanLabs/ZaguanBlade".to_string())
+        );
+        assert_eq!(
+            normalize_remote_url("http://git.internal.local:8080/org/repo.git"),
+            Some("http://git.internal.local:8080/org/repo".to_string())
+        );
+        assert_eq!(normalize_remote_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_remote_url("file:///tmp/repo"), None);
+        assert_eq!(normalize_remote_url("ext::sh -c evil"), None);
+        assert_eq!(normalize_remote_url("ssh://git@github.com:2222/org/repo.git"), None);
+        assert_eq!(normalize_remote_url("/local/path/repo"), None);
     }
 
     #[test]
@@ -2189,7 +2271,7 @@ pub async fn git_remote_url(
             return Ok(None);
         }
 
-        Ok(Some(normalize_remote_url(&url)))
+        Ok(normalize_remote_url(&url))
     })
     .await
     .map_err(|e| format!("git remote url task failed: {}", e))?

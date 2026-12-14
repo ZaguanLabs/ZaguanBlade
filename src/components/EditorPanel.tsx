@@ -28,6 +28,7 @@ import {
 } from '../utils/editorBufferRegistry';
 import { getEditorReviewTransition } from '../utils/editorReviewTransitions';
 import type { UncommittedChangesUpdateReason } from '../utils/uncommittedChangeNotifications';
+import { pathsMatch } from '../utils/pathUtils';
 
 const CodeEditor = React.lazy(() => import('./CodeEditor'));
 const PdfViewer = React.lazy(() =>
@@ -297,6 +298,7 @@ const DeletedFileEmptyState: React.FC<{
 interface EditorPanelProps {
     activeFile: string | null;
     highlightLines?: { startLine: number; endLine: number } | null;
+    navigationTarget?: { path: string; line: number; character: number; requestId: number } | null;
     workspaceRoot?: string | null;
     hasRemoteApiKey?: boolean | null;
     savedContent?: string | null;
@@ -315,6 +317,7 @@ interface EditorPanelProps {
 export const EditorPanel: React.FC<EditorPanelProps> = ({
     activeFile,
     highlightLines,
+    navigationTarget = null,
     workspaceRoot,
     hasRemoteApiKey,
     savedContent,
@@ -359,13 +362,6 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         content: string;
         clearTimer: ReturnType<typeof setTimeout> | null;
     } | null>(null);
-
-    const pathsMatch = (a: string, b: string): boolean => {
-        if (a === b) return true;
-        const normA = a.replace(/\\/g, '/');
-        const normB = b.replace(/\\/g, '/');
-        return normA.endsWith(normB) || normB.endsWith(normA);
-    };
 
     useUncommittedChanges({
         trackChanges: false,
@@ -859,19 +855,37 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         };
     }, [activeFile, draftContent, getActiveEditorContent, isDirty, savedContent, isPdfFile, scheduleDocumentSync]);
 
+    const immediateTabContent = isDirty && draftContent != null ? draftContent : savedContent;
+    const hasActiveEditorContent = immediateTabContent != null;
+
+    // Apply external symbol/outline navigation targets immediately if ready, or queue until content loads.
+    useEffect(() => {
+        if (!navigationTarget) return;
+        pendingNavigation.current = {
+            path: navigationTarget.path,
+            line: navigationTarget.line,
+            col: navigationTarget.character,
+        };
+        if (!loading && activeFile && hasActiveEditorContent && pathsMatch(navigationTarget.path, activeFile) && editorRef.current) {
+            editorRef.current.setCursor(navigationTarget.line + 1, navigationTarget.character);
+            pendingNavigation.current = null;
+        }
+    }, [activeFile, hasActiveEditorContent, loading, navigationTarget]);
+
     // Handle pending navigation after content load
     useEffect(() => {
-        if (!loading && activeFile && pendingNavigation.current && pendingNavigation.current.path === activeFile) {
-            setTimeout(() => {
-                if (editorRef.current && pendingNavigation.current) {
+        if (!loading && activeFile && hasActiveEditorContent && pendingNavigation.current && pathsMatch(pendingNavigation.current.path, activeFile)) {
+            const timer = window.setTimeout(() => {
+                if (editorRef.current && pendingNavigation.current && pathsMatch(pendingNavigation.current.path, activeFile)) {
                     const { line, col } = pendingNavigation.current;
                     // Convert 0-based line from backend to 1-based for editor
                     editorRef.current.setCursor(line + 1, col);
                     pendingNavigation.current = null;
                 }
-            }, 150);
+            }, 50);
+            return () => window.clearTimeout(timer);
         }
-    }, [loading, activeFile]);
+    }, [loading, activeFile, hasActiveEditorContent]);
 
     // Handle save (Ctrl+S)
     const handleSave = async (text: string) => {
@@ -931,8 +945,6 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         pendingNavigation.current = { path, line, col: character };
     };
 
-    const immediateTabContent = isDirty && draftContent != null ? draftContent : savedContent;
-    const hasActiveEditorContent = immediateTabContent != null;
     const activeEditorContent = immediateTabContent ?? content;
     const saveDeletedFile = () => {
         void handleSave(getActiveEditorContent());

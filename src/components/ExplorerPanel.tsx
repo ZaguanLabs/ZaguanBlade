@@ -15,9 +15,19 @@ interface ExplorerPanelProps {
     onFileSelect: (path: string, line?: number, character?: number) => void;
     activeFile: string | null;
     onOpenPath: (path: string) => Promise<void>;
+    workspacePath?: string | null;
+    isVisible?: boolean;
+    newItemRequest?: { id: number; isDir: boolean } | null;
 }
 
-export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, activeFile, onOpenPath }) => {
+export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
+    onFileSelect,
+    activeFile,
+    onOpenPath,
+    workspacePath = null,
+    isVisible = true,
+    newItemRequest = null,
+}) => {
     const { t } = useTranslation();
     const [roots, setRoots] = useState<FileEntry[]>([]);
     const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
@@ -60,8 +70,8 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, acti
     }, []);
 
     useEffect(() => {
-        loadRoot();
-    }, [loadRoot]);
+        void loadRoot();
+    }, [loadRoot, workspacePath]);
 
     useEffect(() => {
         // Listen for refresh requests from backend
@@ -132,6 +142,8 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onFileSelect, acti
                                 roots={roots}
                                 workspaceRoot={workspaceRoot}
                                 refreshKey={refreshKey}
+                                isVisible={isVisible}
+                                newItemRequest={newItemRequest}
                             />
                         </ErrorBoundary>
                     )}

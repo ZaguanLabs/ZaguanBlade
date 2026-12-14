@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { EditorFacade, isTabsBackendAuthoritative } from '../services/editorFacade';
 import { subscribeBladeNestedEventType } from '../services/bladeEvents';
 import type { TabInfo } from '../types/blade';
+import { getBaseName, isInsideTerminalElement } from '../utils/pathUtils';
 import type { UncommittedChange } from '../types/uncommitted';
 
 export interface Tab {
@@ -152,7 +153,7 @@ export function useTabManager(
     const handleFileSelect = useCallback((path: string, highlightLines?: { startLine: number; endLine: number } | null) => {
         const existingTab = tabs.find(t => t.type === 'file' && t.path === path);
         if (!existingTab) {
-            const filename = path.split('/').pop() || path;
+            const filename = getBaseName(path) || path;
             const tabId = `file-${path}`;
 
             if (isTabsBackendAuthoritative()) {
@@ -299,7 +300,7 @@ export function useTabManager(
             }
 
             console.debug('[TabManager] Found ephemeral tab:', ephemeralTab);
-            const filename = savedPath.split('/').pop() || savedPath;
+            const filename = getBaseName(savedPath) || savedPath;
             const newTab: Tab = {
                 id: `file-${savedPath}`,
                 title: filename,
@@ -327,8 +328,11 @@ export function useTabManager(
     // Keyboard shortcuts for tab management
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
-            // Ctrl-W to close current tab
-            if (e.ctrlKey && e.key === 'w') {
+            // Ctrl-W to close current tab (never hijack shell word-delete inside xterm)
+            if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'w') {
+                if (isInsideTerminalElement(e.target)) {
+                    return;
+                }
                 e.preventDefault();
                 if (activeTabId) {
                     void handleTabClose(activeTabId);

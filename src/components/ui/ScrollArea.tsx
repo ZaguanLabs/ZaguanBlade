@@ -4,14 +4,13 @@ import { cn } from '../../lib/utils';
 
 type ScrollAreaProps = React.HTMLAttributes<HTMLDivElement>;
 
-export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(({ className, onWheel, ...props }, ref) => {
-    const handleWheel = useSmoothWheelScroll<HTMLDivElement>(onWheel);
+export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(({ className, ...props }, ref) => {
+    const smoothScrollRef = useSmoothWheelScroll<HTMLDivElement>({ externalRef: ref });
 
     return (
         <div
-            ref={ref}
+            ref={smoothScrollRef}
             className={cn('overflow-y-auto', className)}
-            onWheel={handleWheel}
             {...props}
         />
     );

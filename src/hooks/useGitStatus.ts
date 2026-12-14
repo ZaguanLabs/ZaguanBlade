@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listenSafe } from '../services/tauriEvents';
 import { formatUnknownBackendError } from '../utils/backendErrors';
 import type { UncommittedChange } from '../types/uncommitted';
 import { createUncommittedChangesUpdatedEvent } from '../utils/uncommittedChangeNotifications';
@@ -46,9 +46,10 @@ const DEFAULT_DEBOUNCE_MS = 700;
 
 interface UseGitStatusOptions {
     includeFiles?: boolean;
+    workspacePath?: string | null;
 }
 
-export const useGitStatus = ({ includeFiles = false }: UseGitStatusOptions = {}) => {
+export const useGitStatus = ({ includeFiles = false, workspacePath = null }: UseGitStatusOptions = {}) => {
     const [status, setStatus] = useState<GitStatusSummary | null>(null);
     const [files, setFiles] = useState<GitFileStatus[]>([]);
     const [error, setError] = useState<string | null>(null);
@@ -57,38 +58,49 @@ export const useGitStatus = ({ includeFiles = false }: UseGitStatusOptions = {})
     const debounceRef = useRef<number | null>(null);
     const refreshInFlightRef = useRef(false);
     const refreshFilesInFlightRef = useRef(false);
+    const workspaceEpochRef = useRef(0);
 
     const refreshSummary = useCallback(async () => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
         if (refreshInFlightRef.current) return;
+        const epoch = workspaceEpochRef.current;
         refreshInFlightRef.current = true;
 
         try {
             const summary = await invoke<GitStatusSummary>('git_status_summary');
+            if (epoch !== workspaceEpochRef.current) return;
             setStatus(summary);
             setError(null);
         } catch (err) {
+            if (epoch !== workspaceEpochRef.current) return;
             setError(formatUnknownBackendError(err));
         } finally {
             refreshInFlightRef.current = false;
-            setLastRefreshedAt(Date.now());
+            if (epoch === workspaceEpochRef.current) {
+                setLastRefreshedAt(Date.now());
+            }
         }
     }, []);
 
     const refreshFiles = useCallback(async () => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
         if (refreshFilesInFlightRef.current) return;
+        const epoch = workspaceEpochRef.current;
         refreshFilesInFlightRef.current = true;
 
         try {
             const nextFiles = await invoke<GitFileStatus[]>('git_status_files');
+            if (epoch !== workspaceEpochRef.current) return;
             setFiles(nextFiles);
             setFilesError(null);
         } catch (err) {
+            if (epoch !== workspaceEpochRef.current) return;
             setFilesError(formatUnknownBackendError(err));
         } finally {
             refreshFilesInFlightRef.current = false;
-            setLastRefreshedAt(Date.now());
+            if (epoch === workspaceEpochRef.current) {
+                setLastRefreshedAt(Date.now());
+            }
         }
     }, []);
 
@@ -140,14 +152,14 @@ export const useGitStatus = ({ includeFiles = false }: UseGitStatusOptions = {})
     }, [refresh]);
 
     const push = useCallback(async () => {
-        // Align with push intent: if user is pushing, treat pending AI edits as accepted.
+        await invoke('git_push');
+        // Align with push intent: only accept pending AI edits after git_push succeeds.
         const removed = await invoke<UncommittedChange[]>('accept_all_changes');
         window.dispatchEvent(createUncommittedChangesUpdatedEvent(
             'git-push',
             removed.map(change => change.file_path),
             'accepted',
         ));
-        await invoke('git_push');
         await refresh();
     }, [refresh]);
 
@@ -167,13 +179,23 @@ export const useGitStatus = ({ includeFiles = false }: UseGitStatusOptions = {})
     }, []);
 
     useEffect(() => {
+        workspaceEpochRef.current += 1;
+        refreshInFlightRef.current = false;
+        refreshFilesInFlightRef.current = false;
+        setStatus(null);
+        setFiles([]);
+        setError(null);
+        setFilesError(null);
+    }, [workspacePath]);
+
+    useEffect(() => {
         void refreshSummary();
 
         if (includeFiles) {
             void refreshFiles();
         }
 
-        const unlistenPromise = listen('file-changes-detected', () => {
+        const unlisten = listenSafe('file-changes-detected', () => {
             scheduleRefresh();
         });
 
@@ -191,16 +213,15 @@ export const useGitStatus = ({ includeFiles = false }: UseGitStatusOptions = {})
         window.addEventListener('focus', onFocus);
 
         return () => {
-            unlistenPromise
-                .then(unlisten => unlisten())
-                .catch(console.error);
+            unlisten();
             document.removeEventListener('visibilitychange', onVisibilityChange);
             window.removeEventListener('focus', onFocus);
             if (debounceRef.current) {
                 window.clearTimeout(debounceRef.current);
+                debounceRef.current = null;
             }
         };
-    }, [includeFiles, refreshFiles, refreshSummary, scheduleRefresh]);
+    }, [includeFiles, refreshFiles, refreshSummary, scheduleRefresh, workspacePath]);
 
     return {
         status,

@@ -33,6 +33,7 @@ interface AppBarProps {
     chatPanelWidth?: number;
     chatVisible?: boolean;
     onOpenProject?: () => void;
+    onNewFile?: () => void;
 }
 
 export const AppBar: React.FC<AppBarProps> = ({
@@ -50,6 +51,7 @@ export const AppBar: React.FC<AppBarProps> = ({
     chatPanelWidth,
     chatVisible = true,
     onOpenProject,
+    onNewFile,
 }) => {
     const [isMaximized, setIsMaximized] = useState(false);
     const [isFullscreen, setIsFullscreen] = useState(false);
@@ -313,7 +315,7 @@ export const AppBar: React.FC<AppBarProps> = ({
                                     role="menuitem"
                                     onClick={() => {
                                         setFileMenuOpen(false);
-                                        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true }));
+                                        onNewFile?.();
                                     }}
                                     className="w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-(--fg-primary) transition-colors hover:bg-(--row-hover)"
                                 >

@@ -125,25 +125,47 @@ pub struct LocalModelPromptStatus {
 pub async fn list_local_models_with_prompt_status(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
+    draft_settings: Option<LocalAiConfig>,
 ) -> Result<Vec<LocalModelPromptStatus>, String> {
     require_main_window(&window)?;
-    let config = {
+    let mut config = {
         state
             .config
             .lock()
             .map_err(|e| format!("Failed to lock local AI settings: {}", e))?
             .clone()
     };
-    let models: Vec<_> = crate::models::catalog::list_all_models(&config)
+    if let Some(draft) = draft_settings {
+        if draft.ollama_enabled {
+            config::validate_http_endpoint_url(&draft.ollama_url, "Ollama")?;
+        }
+        if draft.openai_compat_enabled {
+            let normalized = config::normalize_openai_compat_url(&draft.openai_compat_url);
+            config::validate_http_endpoint_url(&normalized, "OpenAI-compatible server")?;
+        }
+        config.apply_local_ai_config(&draft);
+    }
+
+    let ollama = async {
+        if !config.ollama_enabled {
+            return Vec::new();
+        }
+        crate::models::ollama::get_models(
+            &config.ollama_url,
+            config.ollama_cloud_enabled,
+            &config.ollama_cloud_api_key,
+        )
         .await
-        .into_iter()
-        .filter(|m| {
-            matches!(
-                m.provider.as_deref(),
-                Some("ollama") | Some("openai-compat")
-            )
-        })
-        .collect();
+    };
+    let compat = async {
+        if !config.openai_compat_enabled {
+            return Vec::new();
+        }
+        crate::models::openai_compat::get_models(&config.openai_compat_url).await
+    };
+
+    let (mut models, compat_models) = tokio::join!(ollama, compat);
+    models.extend(compat_models);
     let model_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
     let prompt_statuses =
         tokio::task::spawn_blocking(move || config::local_prompt_statuses_for_models(&model_ids))

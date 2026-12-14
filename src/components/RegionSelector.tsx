@@ -64,7 +64,7 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
 
     const getRelativePoint = useCallback((clientX: number, clientY: number): Point | null => {
         const rect = wrapperRef.current?.getBoundingClientRect();
-        if (!rect) return null;
+        if (!rect || rect.width <= 0 || rect.height <= 0) return null;
         return {
             x: clamp(clientX - rect.left, 0, rect.width),
             y: clamp(clientY - rect.top, 0, rect.height),
@@ -114,14 +114,16 @@ export const RegionSelector: React.FC<RegionSelectorProps> = ({
         : null;
 
     const handleConfirm = () => {
-        if (!selection || !imgSize) return;
+        if (!selection || !imgSize || imgSize.w <= 0 || imgSize.h <= 0 || imageWidth <= 0 || imageHeight <= 0) {
+            return;
+        }
         const scaleX = imageWidth / imgSize.w;
         const scaleY = imageHeight / imgSize.h;
         const x = Math.round(selection.left * scaleX);
         const y = Math.round(selection.top * scaleY);
         const width = Math.round(selection.width * scaleX);
         const height = Math.round(selection.height * scaleY);
-        if (width <= 0 || height <= 0) return;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || width <= 0 || height <= 0) return;
         onConfirm({ x, y, width, height });
     };
 

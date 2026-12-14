@@ -1,9 +1,11 @@
-import { useState, useEffect, useCallback, RefObject } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { useState, useEffect, useCallback, useRef, RefObject } from 'react';
+import { listenSafe } from '../services/tauriEvents';
 import type { ChatMessage } from '../types/chat';
 import type { Tab } from './useTabManager';
+import { getBaseName } from '../utils/pathUtils';
 
 interface UseLayoutEventsOptions {
+    tabs?: Tab[];
     setTabs: React.Dispatch<React.SetStateAction<Tab[]>>;
     setActiveTabId: React.Dispatch<React.SetStateAction<string | null>>;
     setAiEditedFilePaths: React.Dispatch<React.SetStateAction<Set<string>>>;
@@ -32,6 +34,7 @@ const isTerminalResearchStage = (stage: string): boolean => {
 };
 
 export function useLayoutEvents({
+    tabs = [],
     setTabs,
     setActiveTabId,
     setAiEditedFilePaths: _setAiEditedFilePaths,
@@ -40,11 +43,13 @@ export function useLayoutEvents({
     setConversation,
 }: UseLayoutEventsOptions) {
     const [researchProgress, setResearchProgress] = useState<ResearchProgress | null>(null);
+    const tabsRef = useRef<Tab[]>(tabs);
+    tabsRef.current = tabs;
 
     // Listen for open-file, open-ephemeral-document, research-progress, change-applied events
     useEffect(() => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
-        const unlistenPromises: Promise<() => void>[] = [];
+        const unlisteners: Array<() => void> = [];
 
         const handleOpenFile = (path: string, sourceEvent: string) => {
             console.debug(`Opening file from backend (${sourceEvent}):`, path);
@@ -62,7 +67,7 @@ export function useLayoutEvents({
                     processingFilesRef.current.delete(path);
                     return prev;
                 }
-                const filename = path.split('/').pop() || path;
+                const filename = getBaseName(path) || path;
                 const newTab: Tab = {
                     id: tabId,
                     title: filename,
@@ -76,11 +81,11 @@ export function useLayoutEvents({
         };
 
         // Current backend event name (Rust emits this)
-        unlistenPromises.push(listen<string>('open-file', (event) => {
+        unlisteners.push(listenSafe<string>('open-file', (event) => {
             handleOpenFile(event.payload, 'open-file');
         }));
 
-        unlistenPromises.push(listen<{ path: string; start_line: number; end_line: number }>('open-file-with-highlight', (event) => {
+        unlisteners.push(listenSafe<{ path: string; start_line: number; end_line: number }>('open-file-with-highlight', (event) => {
             console.debug('Opening file with highlight from backend:', event.payload);
             const { path, start_line, end_line } = event.payload;
             const tabId = `file-${path}`;
@@ -93,7 +98,7 @@ export function useLayoutEvents({
                             : t
                     );
                 }
-                const filename = path.split('/').pop() || path;
+                const filename = getBaseName(path) || path;
                 const newTab: Tab = {
                     id: tabId,
                     title: filename,
@@ -106,7 +111,7 @@ export function useLayoutEvents({
             setActiveTabId(prev => prev ?? tabId);
         }));
 
-        unlistenPromises.push(listen<{ id: string; title: string; content: string; suggestedName?: string; suggested_name?: string }>('open-ephemeral-document', (event) => {
+        unlisteners.push(listenSafe<{ id: string; title: string; content: string; suggestedName?: string; suggested_name?: string }>('open-ephemeral-document', (event) => {
             const suggestedName = event.payload.suggestedName ?? event.payload.suggested_name;
             console.debug('[LAYOUT] 📥 Received open-ephemeral-document event:', {
                 id: event.payload.id,
@@ -142,7 +147,7 @@ export function useLayoutEvents({
         }));
 
         // Listen for research progress events
-        unlistenPromises.push(listen<{ message: string; stage: string; percent: number }>('research-progress', (event) => {
+        unlisteners.push(listenSafe<{ message: string; stage: string; percent: number }>('research-progress', (event) => {
             console.debug('[LAYOUT] Research progress:', event.payload);
 
             setResearchProgress({
@@ -208,31 +213,34 @@ export function useLayoutEvents({
         }));
 
         // Listen for chat errors to clear progress
-        unlistenPromises.push(listen('chat-error', () => {
+        unlisteners.push(listenSafe('chat-error', () => {
             setResearchProgress(null);
         }));
 
         // Listen for change-applied events to convert ephemeral tabs to file tabs
-        unlistenPromises.push(listen<{ change_id: string; file_path: string; file_paths?: string[] }>('change-applied', (event) => {
+        unlisteners.push(listenSafe<{ change_id: string; file_path: string; file_paths?: string[] }>('change-applied', (event) => {
             console.debug('[LAYOUT] Change applied:', event.payload);
             const { change_id, file_path } = event.payload;
             const affectedPaths = event.payload.file_paths?.length
                 ? event.payload.file_paths
                 : [file_path];
 
-            const filename = file_path.split('/').pop() || file_path;
+            const filename = getBaseName(file_path) || file_path;
+            const findMatchingEphemeral = (list: Tab[]) => list.find(t =>
+                t.id === `new-file-${change_id}` ||
+                (t.type === 'ephemeral' && (
+                    t.suggestedName === filename ||
+                    t.title === filename ||
+                    t.suggestedName?.includes(filename)
+                ))
+            );
+            const matchedEphemeralTab = findMatchingEphemeral(tabsRef.current);
+            const nextFileTabId = `file-${file_path}`;
 
             processingFilesRef.current.add(file_path);
 
             setTabs(prev => {
-                const ephemeralTab = prev.find(t =>
-                    t.id === `new-file-${change_id}` ||
-                    (t.type === 'ephemeral' && (
-                        t.suggestedName === filename ||
-                        t.title === filename ||
-                        t.suggestedName?.includes(filename)
-                    ))
-                );
+                const ephemeralTab = findMatchingEphemeral(prev);
 
                 if (!ephemeralTab) {
                     processingFilesRef.current.delete(file_path);
@@ -241,7 +249,7 @@ export function useLayoutEvents({
 
                 console.debug('[LAYOUT] Found matching ephemeral tab, converting to file tab:', ephemeralTab.id, '→', file_path);
                 const fileTab: Tab = {
-                    id: `file-${file_path}`,
+                    id: nextFileTabId,
                     title: filename,
                     type: 'file',
                     path: file_path,
@@ -251,7 +259,12 @@ export function useLayoutEvents({
                 return [...newTabs, fileTab];
             });
 
-            setActiveTabId(prev => prev ?? `file-${file_path}`);
+            setActiveTabId(prev => {
+                if (prev === null || (matchedEphemeralTab && prev === matchedEphemeralTab.id)) {
+                    return nextFileTabId;
+                }
+                return prev;
+            });
 
             for (const additionalPath of affectedPaths.slice(1)) {
                 handleOpenFile(additionalPath, 'change-applied');
@@ -263,10 +276,8 @@ export function useLayoutEvents({
         }));
 
         return () => {
-            for (const unlistenPromise of unlistenPromises) {
-                unlistenPromise
-                    .then(unlisten => unlisten())
-                    .catch(console.error);
+            for (const unlisten of unlisteners) {
+                unlisten();
             }
         };
     }, [setTabs, setActiveTabId, processingFilesRef, setConversation]);

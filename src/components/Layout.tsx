@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { EditorPanel, type EditorContentState } from './EditorPanel';
+import { ErrorBoundary } from './ErrorBoundary';
 import { TerminalPane, type TerminalPaneHandle, type TerminalPaneState } from './TerminalPane';
 import { AppBar } from './AppBar';
 import { Clock, GitBranch, Settings } from 'lucide-react';
@@ -439,6 +440,13 @@ const AppLayoutInner: React.FC = () => {
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [hasOpenedSidebar, setHasOpenedSidebar] = useState(false);
     const [activeSidebar, setActiveSidebar] = useState<'explorer' | 'git' | 'history'>('explorer');
+    const [newFileRequest, setNewFileRequest] = useState<{ id: number; isDir: boolean } | null>(null);
+    const [editorNavigationTarget, setEditorNavigationTarget] = useState<{
+        path: string;
+        line: number;
+        character: number;
+        requestId: number;
+    } | null>(null);
     const sidebarRef = useRef<HTMLDivElement>(null);
     const activityBarRef = useRef<HTMLDivElement>(null);
     const [shutdownPrompt, setShutdownPrompt] = useState<ShutdownPromptState | null>(null);
@@ -542,7 +550,7 @@ const AppLayoutInner: React.FC = () => {
         diff: diffGit,
         generateCommitMessage: generateGitCommitMessage,
         commitPreflight: commitPreflightGit,
-    } = useGitStatusForLayout({ includeFiles: isGitSidebarVisible });
+    } = useGitStatusForLayout({ includeFiles: isGitSidebarVisible, workspacePath });
     const gitChangedCount = gitStatus?.changedCount ?? 0;
     const {
         setSelectedModelId,
@@ -760,9 +768,27 @@ const AppLayoutInner: React.FC = () => {
         handleFileSelect(path, highlightLines);
     }, [handleFileSelect, uncommittedChanges]);
 
-    const handleExplorerFileSelect = useCallback((path: string, _line?: number, _character?: number) => {
+    const handleExplorerFileSelect = useCallback((path: string, line?: number, character?: number) => {
         handleFileSelect(path);
+        if (typeof line === 'number') {
+            setEditorNavigationTarget((prev) => ({
+                path,
+                line,
+                character: typeof character === 'number' ? character : 0,
+                requestId: (prev?.requestId ?? 0) + 1,
+            }));
+        }
     }, [handleFileSelect]);
+
+    const handleRequestNewFile = useCallback(() => {
+        setActiveSidebar('explorer');
+        setHasOpenedSidebar(true);
+        setIsSidebarOpen(true);
+        setNewFileRequest((prev) => ({
+            id: (prev?.id ?? 0) + 1,
+            isDir: false,
+        }));
+    }, []);
 
     const handlePrependConversation = useCallback((messages: ChatMessage[]) => {
         chat.setConversation((current: ChatMessage[]) => [...messages, ...current]);
@@ -883,6 +909,7 @@ const AppLayoutInner: React.FC = () => {
 
     // Tauri event listeners (file open, research progress, change-applied, etc.)
     const { researchProgress, finalizeResearchActivities } = useLayoutEventsForLayout({
+            tabs,
             setTabs,
             setActiveTabId,
             setAiEditedFilePaths,
@@ -1103,10 +1130,10 @@ const AppLayoutInner: React.FC = () => {
             setSelectedModelId(state.selected_model_id);
         }
 
-        // Restore terminals via ref
-        if (state.terminals && state.terminals.length > 0 && terminalPaneRef.current) {
+        // Restore terminals unconditionally so projects with no saved terminals clear previous ones.
+        if (terminalPaneRef.current) {
             terminalPaneRef.current.restoreTerminals(
-                state.terminals,
+                state.terminals ?? [],
                 state.active_terminal_id || undefined
             );
         }
@@ -1259,6 +1286,9 @@ const AppLayoutInner: React.FC = () => {
         }
         // Save before changing the backend workspace and its pending AI edits.
         await saveState();
+        // Reset previous workspace terminals before switching so they cannot leak into the next project.
+        terminalPaneRef.current?.restoreTerminals([]);
+        setTerminalState({ terminals: [], activeId: '' });
         await invoke('open_workspace', { path: selected });
         setWorkspacePath(selected);
         setShowStorageSetup(false);
@@ -1536,6 +1566,7 @@ const AppLayoutInner: React.FC = () => {
                 chatPanelWidth={chatPanelWidth}
                 chatVisible={!disableChatSurface}
                 onOpenProject={handleOpenProject}
+                onNewFile={handleRequestNewFile}
             />
 
             <div
@@ -1656,38 +1687,44 @@ const AppLayoutInner: React.FC = () => {
                                 onFileSelect={handleExplorerFileSelect}
                                 onOpenPath={openProjectPath}
                                 activeFile={tabs.find(t => t.id === activeTabId)?.path || null}
+                                workspacePath={workspacePath}
+                                isVisible={isSidebarOpen && activeSidebar === 'explorer'}
+                                newItemRequest={newFileRequest}
                             />
                         </Suspense>
                     )}
                     {hasOpenedSidebar && activeSidebar === 'git' && (
-                        <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingGit')}</div>}>
-                            <GitPanel
-                                status={gitStatus}
-                                files={gitFiles}
-                                error={gitError}
-                                filesError={gitFilesError}
-                                lastRefreshedAt={gitLastRefreshedAt}
-                                onRefresh={refreshGitStatus}
-                                onStageFile={stageGitFile}
-                                onUnstageFile={unstageGitFile}
-                                onStageAll={stageAllGit}
-                                onUnstageAll={unstageAllGit}
-                                onCommit={commitGit}
-                                onPush={pushGit}
-                                onDiff={diffGit}
-                                onGenerateCommitMessage={async () => {
-                                    const { models, selectedModelId: currentModelId } = chatStore.getState();
-                                    const hasValidModel = models.some(
-                                        (m) => m.id === currentModelId || m.api_id === currentModelId
-                                    );
-                                    if (!hasValidModel) {
-                                        throw new Error(t('errors.noModelSelected'));
-                                    }
-                                    return generateGitCommitMessage(currentModelId);
-                                }}
-                                onCommitPreflight={commitPreflightGit}
-                            />
-                        </Suspense>
+                        <ErrorBoundary>
+                            <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingGit')}</div>}>
+                                <GitPanel
+                                    status={gitStatus}
+                                    files={gitFiles}
+                                    error={gitError}
+                                    filesError={gitFilesError}
+                                    lastRefreshedAt={gitLastRefreshedAt}
+                                    workspacePath={workspacePath}
+                                    onRefresh={refreshGitStatus}
+                                    onStageFile={stageGitFile}
+                                    onUnstageFile={unstageGitFile}
+                                    onStageAll={stageAllGit}
+                                    onUnstageAll={unstageAllGit}
+                                    onCommit={commitGit}
+                                    onPush={pushGit}
+                                    onDiff={diffGit}
+                                    onGenerateCommitMessage={async () => {
+                                        const { models, selectedModelId: currentModelId } = chatStore.getState();
+                                        const hasValidModel = models.some(
+                                            (m) => m.id === currentModelId || m.api_id === currentModelId
+                                        );
+                                        if (!hasValidModel) {
+                                            throw new Error(t('errors.noModelSelected'));
+                                        }
+                                        return generateGitCommitMessage(currentModelId);
+                                    }}
+                                    onCommitPreflight={commitPreflightGit}
+                                />
+                            </Suspense>
+                        </ErrorBoundary>
                     )}
                     {hasOpenedSidebar && activeSidebar === 'history' && (
                         <Suspense fallback={<div className="h-full flex items-center justify-center text-(--fg-tertiary)">{t('sidebar.loadingHistory')}</div>}>
@@ -1718,6 +1755,7 @@ const AppLayoutInner: React.FC = () => {
                                     <EditorPanel
                                         activeFile={activeTab.path || null}
                                         highlightLines={activeTab.highlightLines || null}
+                                        navigationTarget={editorNavigationTarget}
                                         workspaceRoot={workspacePath}
                                         hasRemoteApiKey={bootstrapHasApiKey}
                                         savedContent={activeEditorContentState?.savedContent ?? null}

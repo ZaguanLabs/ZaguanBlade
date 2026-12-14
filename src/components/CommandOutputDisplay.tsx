@@ -93,7 +93,7 @@ const CommandOutputDisplayComponent: React.FC<CommandOutputDisplayProps> = ({
     const { t } = useTranslation();
     const [isExpanded, setIsExpanded] = useState(true);
     const isSuccess = exitCode === 0;
-    const handleOutputWheel = useSmoothWheelScroll<HTMLPreElement>();
+    const outputScrollRef = useSmoothWheelScroll<HTMLPreElement>();
     const cleanOutput = useMemo(() => (output ? stripAllAnsi(output) : ''), [output]);
 
     return (
@@ -162,9 +162,9 @@ const CommandOutputDisplayComponent: React.FC<CommandOutputDisplayProps> = ({
                     style={{ borderTopColor: 'color-mix(in srgb, var(--border-default) 88%, transparent)' }}
                 >
                     <pre
+                        ref={outputScrollRef}
                         className="p-4 text-xs font-mono text-(--fg-primary) overflow-x-auto max-h-[400px] overflow-y-auto select-text whitespace-pre-wrap wrap-break-word"
                         style={{ backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, var(--bg-app))' }}
-                        onWheel={handleOutputWheel}
                     >
                         {cleanOutput}
                     </pre>

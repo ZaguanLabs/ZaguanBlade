@@ -163,21 +163,39 @@ function buildGraphRows(entries: GitLogEntry[]): GraphRenderRow[] {
     return rows;
 }
 
-function getLocalAvatar(name: string, email: string, size = 32): string {
+function getAvatarStyle(name: string, email: string): { initials: string; backgroundColor: string; color: string } {
     const initials = name
-        .split(' ')
-        .map(p => p[0] ?? '')
+        .trim()
+        .split(/\s+/)
+        .map((part) => Array.from(part)[0] ?? '')
         .join('')
         .slice(0, 2)
-        .toUpperCase();
+        .toUpperCase() || '?';
     // Deterministic hue from email
     let hash = 0;
     for (let i = 0; i < email.length; i++) hash = (hash * 31 + email.charCodeAt(i)) >>> 0;
     const hue = hash % 360;
-    const bg = `hsl(${hue},40%,28%)`;
-    const fg = `hsl(${hue},60%,80%)`;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><rect width="${size}" height="${size}" rx="${size / 2}" fill="${bg}"/><text x="50%" y="50%" dy="0.35em" text-anchor="middle" font-family="Inter,sans-serif" font-size="${Math.round(size * 0.42)}" fill="${fg}">${initials}</text></svg>`;
-    return `data:image/svg+xml;base64,${btoa(svg)}`;
+    return {
+        initials,
+        backgroundColor: `hsl(${hue}, 40%, 28%)`,
+        color: `hsl(${hue}, 60%, 80%)`,
+    };
+}
+
+function getSafeCommitUrl(remoteUrl: string | null, hash: string): string | null {
+    if (!remoteUrl || !/^[0-9a-f]{4,64}$/i.test(hash)) {
+        return null;
+    }
+    try {
+        const parsed = new URL(remoteUrl);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return null;
+        }
+        const base = parsed.toString().replace(/\/+$/, '');
+        return `${base}/commit/${encodeURIComponent(hash)}`;
+    } catch {
+        return null;
+    }
 }
 
 interface CommitTooltipProps {
@@ -205,17 +223,20 @@ const CommitTooltip: React.FC<CommitTooltipProps> = ({ entry, remoteUrl, onCopy,
         }
     })();
 
-    const commitUrl = remoteUrl ? `${remoteUrl}/commit/${entry.hash}` : null;
+    const commitUrl = getSafeCommitUrl(remoteUrl, entry.hash);
+    const avatar = getAvatarStyle(entry.authorName, entry.authorEmail);
 
     return (
         <div className="min-w-[300px] max-w-[420px] p-3 text-[11px]">
             {/* Author line */}
             <div className="flex items-center gap-2 mb-2">
-                <img
-                    src={getLocalAvatar(entry.authorName, entry.authorEmail)}
-                    alt=""
-                    className="w-6 h-6 rounded-full bg-(--bg-surface)"
-                />
+                <div
+                    aria-hidden="true"
+                    className="w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[10px] font-semibold select-none"
+                    style={{ backgroundColor: avatar.backgroundColor, color: avatar.color }}
+                >
+                    {avatar.initials}
+                </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="font-semibold text-(--fg-primary)">{entry.authorName}</span>
                     <span className="text-(--fg-tertiary)" aria-hidden="true">⏱</span>
@@ -278,9 +299,16 @@ const CommitTooltip: React.FC<CommitTooltipProps> = ({ entry, remoteUrl, onCopy,
 interface GitGraphProps {
     expanded: boolean;
     onToggle: () => void;
+    lastRefreshedAt?: number | null;
+    workspacePath?: string | null;
 }
 
-export const GitGraph: React.FC<GitGraphProps> = ({ expanded, onToggle }) => {
+export const GitGraph: React.FC<GitGraphProps> = ({
+    expanded,
+    onToggle,
+    lastRefreshedAt = null,
+    workspacePath = null,
+}) => {
     const { t } = useTranslation();
     const [entries, setEntries] = useState<GitLogEntry[]>([]);
     const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
@@ -292,9 +320,14 @@ export const GitGraph: React.FC<GitGraphProps> = ({ expanded, onToggle }) => {
     const [tooltipPos, setTooltipPos] = useState<{ top: number; left: number } | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+    const fetchEpochRef = useRef(0);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const tRef = useRef(t);
+    tRef.current = t;
 
     const fetchLog = useCallback(async () => {
         if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+        const epoch = ++fetchEpochRef.current;
         setLoading(true);
         setError(null);
         try {
@@ -302,26 +335,54 @@ export const GitGraph: React.FC<GitGraphProps> = ({ expanded, onToggle }) => {
                 invoke<GitLogEntry[]>('git_log', { count: 50 }),
                 invoke<string | null>('git_remote_url'),
             ]);
+            if (epoch !== fetchEpochRef.current) return;
             setEntries(log);
             setRemoteUrl(url);
         } catch (e) {
-            setError(`${t('gitGraph.loadFailed')}: ${formatUnknownBackendError(e)}`);
+            if (epoch !== fetchEpochRef.current) return;
+            setError(`${tRef.current('gitGraph.loadFailed')}: ${formatUnknownBackendError(e)}`);
         } finally {
-            setLoading(false);
+            if (epoch === fetchEpochRef.current) {
+                setLoading(false);
+            }
         }
-    }, [t]);
+    }, []);
 
     useEffect(() => {
-        if (expanded && entries.length === 0) {
-            fetchLog();
+        fetchEpochRef.current += 1;
+        setEntries([]);
+        setRemoteUrl(null);
+        setStatsCache({});
+        setHoveredIndex(null);
+        setTooltipPos(null);
+        setError(null);
+    }, [workspacePath]);
+
+    useEffect(() => {
+        if (expanded) {
+            void fetchLog();
         }
-    }, [expanded, entries.length, fetchLog]);
+    }, [expanded, lastRefreshedAt, workspacePath, fetchLog]);
+
+    useEffect(() => () => {
+        fetchEpochRef.current += 1;
+        if (copyTimerRef.current) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+        }
+    }, []);
 
     const handleCopy = useCallback(async (hash: string) => {
         try {
             await navigator.clipboard.writeText(hash);
             setCopiedHash(hash);
-            setTimeout(() => setCopiedHash(null), 2000);
+            if (copyTimerRef.current) {
+                clearTimeout(copyTimerRef.current);
+            }
+            copyTimerRef.current = setTimeout(() => {
+                setCopiedHash(null);
+                copyTimerRef.current = null;
+            }, 2000);
         } catch {
             // Fallback
         }

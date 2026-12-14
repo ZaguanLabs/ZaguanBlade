@@ -34,6 +34,7 @@ interface AccountSettingsProps {
     settings: SettingsState['account'];
     onChange: (updates: Partial<SettingsState['account']>) => void;
     onConnected: (remoteSettings: RemoteAiConfig) => void;
+    onBusyChange?: (busy: boolean) => void;
 }
 
 type SsoLoginProgress = {
@@ -75,7 +76,7 @@ function getSsoStatusText(t: ReturnType<typeof useTranslation>['t'], progress: S
     }
 }
 
-export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onChange, onConnected }) => {
+export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onChange, onConnected, onBusyChange }) => {
     const { t } = useTranslation();
     const [showKey, setShowKey] = useState(false);
     const [isSsoLoading, setIsSsoLoading] = useState(false);
@@ -88,6 +89,13 @@ export const AccountSettings: React.FC<AccountSettingsProps> = ({ settings, onCh
     const isConnected = hasStoredKey || settings.apiKey.trim().length > 0;
     const accountLabel = settings.email || settings.userId;
     const statusText = getSsoStatusText(t, ssoProgress);
+    const isAccountMutating = isSsoLoading || isSigningOut;
+
+    useEffect(() => {
+        if (!isAccountMutating) return;
+        onBusyChange?.(true);
+        return () => onBusyChange?.(false);
+    }, [isAccountMutating, onBusyChange]);
 
     useEffect(() => {
         return listenSafe<SsoLoginProgress>('sso-login-progress', (event) => {

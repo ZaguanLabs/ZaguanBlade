@@ -13,6 +13,9 @@ export interface SettingsSaveServices {
     emit(event: string): Promise<void>;
     changeLanguage(language: string): Promise<unknown>;
     integrationSaved(revision: string): void;
+    remoteSaved?: () => void;
+    localSaved?: () => void;
+    projectSaved?: () => void;
     refreshModels?: () => Promise<unknown>;
 }
 
@@ -31,8 +34,14 @@ export async function saveSettingsChanges(
     const projectChanged = Boolean(workspacePath) && changed(next.project, previous.project);
     const integrationsChanged = changed(next.integrations, previous.integrations);
 
-    if (remoteChanged) await services.invoke('save_remote_ai_settings', { settings: next.remote });
-    if (localChanged) await services.invoke('save_local_ai_settings', { settings: next.local });
+    if (remoteChanged) {
+        await services.invoke('save_remote_ai_settings', { settings: next.remote });
+        services.remoteSaved?.();
+    }
+    if (localChanged) {
+        await services.invoke('save_local_ai_settings', { settings: next.local });
+        services.localSaved?.();
+    }
     const saveIntegrations = async () => {
         if (integrationsChanged) {
             const saved = await services.invoke<IntegrationConfigSnapshot>('save_integration_settings', {
@@ -48,7 +57,10 @@ export async function saveSettingsChanges(
     const disableFirst = next.integrations.symbols_index_enabled === false
         || next.integrations.mcp_enabled === false || next.integrations.acp_enabled === false;
     if (disableFirst) await saveIntegrations();
-    if (projectChanged) await services.invoke('save_project_settings', { projectPath: workspacePath, settings: next.project });
+    if (projectChanged) {
+        await services.invoke('save_project_settings', { projectPath: workspacePath, settings: next.project });
+        services.projectSaved?.();
+    }
     if (!disableFirst) await saveIntegrations();
 
     if (next.remote.theme !== previous.remote.theme) await services.emit('theme-changed');

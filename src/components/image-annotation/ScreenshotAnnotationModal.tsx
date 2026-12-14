@@ -252,10 +252,13 @@ export const ScreenshotAnnotationModal: React.FC<{
 
     const getCanvasPoint = useCallback((clientX: number, clientY: number): Point | null => {
         const canvas = canvasRef.current;
-        if (!canvas) {
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
             return null;
         }
         const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+            return null;
+        }
         return {
             x: Math.max(0, Math.min(canvas.width, (clientX - rect.left) * (canvas.width / rect.width))),
             y: Math.max(0, Math.min(canvas.height, (clientY - rect.top) * (canvas.height / rect.height))),
@@ -267,10 +270,13 @@ export const ScreenshotAnnotationModal: React.FC<{
     const getTextDraftPosition = useCallback((point: Point): Pick<TextDraft, 'left' | 'top' | 'scale'> | null => {
         const canvas = canvasRef.current;
         const wrap = canvasWrapRef.current;
-        if (!canvas || !wrap) {
+        if (!canvas || !wrap || canvas.width <= 0 || canvas.height <= 0) {
             return null;
         }
         const canvasRect = canvas.getBoundingClientRect();
+        if (canvasRect.width <= 0 || canvasRect.height <= 0) {
+            return null;
+        }
         const wrapRect = wrap.getBoundingClientRect();
         const scale = canvasRect.width / canvas.width;
         return {
@@ -683,12 +689,22 @@ export const ScreenshotAnnotationModal: React.FC<{
         render(nextDraft, annotations, null);
     }, [annotations, draft, drawing, getPoint, imageReady, moveDraft, render, resizeDraft]);
 
+    const safeReleasePointerCapture = (target: HTMLCanvasElement, pointerId: number) => {
+        try {
+            if (typeof target.hasPointerCapture === 'function' && target.hasPointerCapture(pointerId)) {
+                target.releasePointerCapture(pointerId);
+            }
+        } catch {
+            // Pointer capture may already have been released on pointercancel
+        }
+    };
+
     const handlePointerUp = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
         if (!imageReady) {
             return;
         }
         if (resizeDraft) {
-            event.currentTarget.releasePointerCapture(event.pointerId);
+            safeReleasePointerCapture(event.currentTarget, event.pointerId);
             if (resizeDraft.moved) {
                 dispatchAnnotations({ type: 'recordHistory', previousAnnotations: resizeDraft.previous });
             }
@@ -696,7 +712,7 @@ export const ScreenshotAnnotationModal: React.FC<{
             return;
         }
         if (moveDraft) {
-            event.currentTarget.releasePointerCapture(event.pointerId);
+            safeReleasePointerCapture(event.currentTarget, event.pointerId);
             if (moveDraft.moved) {
                 dispatchAnnotations({ type: 'recordHistory', previousAnnotations: moveDraft.previous });
             }
@@ -707,7 +723,7 @@ export const ScreenshotAnnotationModal: React.FC<{
         if (!drawing || !currentDraft) {
             return;
         }
-        event.currentTarget.releasePointerCapture(event.pointerId);
+        safeReleasePointerCapture(event.currentTarget, event.pointerId);
         setDrawing(false);
         setDraft(null);
         let finalDraft = currentDraft;

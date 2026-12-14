@@ -18,6 +18,14 @@ import { ConfirmModal } from './ui/Modal';
 import { emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { ScrollArea } from './ui/ScrollArea';
+import {
+    getAncestorPaths,
+    getBaseName,
+    getParentPath,
+    isEditableOrTerminalElement,
+    isSameOrDescendantPath,
+    joinPath,
+} from '../utils/pathUtils';
 
 // Define the Node type for our tree
 interface NodeData {
@@ -33,6 +41,8 @@ interface FileExplorerProps {
     roots: FileEntry[];
     workspaceRoot: string | null;
     refreshKey: number;
+    isVisible?: boolean;
+    newItemRequest?: { id: number; isDir: boolean } | null;
 }
 
 const TREE_ROOT_ID = '__workspace_tree_root__';
@@ -53,27 +63,23 @@ const getIcon = (name: string | undefined, isDir: boolean, expanded: boolean) =>
     return <FileBox className="w-3.5 h-3.5 text-(--fg-tertiary)" aria-hidden="true" />;
 };
 
-const getParentPath = (path: string) => {
-    const normalized = path.replace(/\/+$/, '');
-    const separatorIndex = normalized.lastIndexOf('/');
-    if (separatorIndex <= 0) {
-        return normalized.startsWith('/') ? '/' : normalized;
-    }
-    return normalized.slice(0, separatorIndex);
-};
-
-const getBaseName = (path: string) => {
-    const normalized = path.replace(/\/+$/, '');
-    return normalized.slice(normalized.lastIndexOf('/') + 1);
-};
-
-export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, activeFile, roots, workspaceRoot, refreshKey }) => {
+export const FileExplorer: React.FC<FileExplorerProps> = ({
+    onFileSelect,
+    activeFile,
+    roots,
+    workspaceRoot,
+    refreshKey,
+    isVisible = true,
+    newItemRequest = null,
+}) => {
     const { t } = useTranslation();
 
     // Use Ref for cache to persist data across renders.
     const itemCache = React.useRef(new Map<string, NodeData>());
     // Track pending requests to deduplicate File(List) calls for the same path
     const pendingRequests = React.useRef(new Map<string | null, Promise<LoadedTreeChild[]>>());
+    const prevWorkspaceRootRef = React.useRef<string | null>(workspaceRoot);
+    const lastHandledNewItemRequestIdRef = React.useRef<number>(0);
     const { showMenu } = useContextMenu();
 
     // State for inline new item creation
@@ -172,13 +178,13 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
     const moveItemToFolder = useCallback(async (sourcePath: string, targetFolder: string) => {
         const sourceName = getBaseName(sourcePath);
         const sourceParent = getParentPath(sourcePath);
-        const newPath = `${targetFolder}/${sourceName}`;
+        const newPath = joinPath(targetFolder, sourceName);
 
         if (!sourceName || sourcePath === newPath || sourceParent === targetFolder) {
             return;
         }
 
-        if (targetFolder === sourcePath || targetFolder.startsWith(sourcePath + '/')) {
+        if (isSameOrDescendantPath(targetFolder, sourcePath)) {
             console.warn('[Explorer] Cannot move folder into itself');
             return;
         }
@@ -190,8 +196,20 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
         console.debug('[Explorer] Moved via drag:', sourcePath, '->', newPath);
     }, []);
 
-    // Sync roots to cache
+    // Track the last expanded activeFile to prevent repeated expansions for the same file
+    // Declared before effects so workspace resets can clear it cleanly.
+    const lastExpandedFileRef = React.useRef<string | null>(null);
+
+    // Clear stale cache/clipboard when workspace changes, then sync roots to cache.
     React.useEffect(() => {
+        if (prevWorkspaceRootRef.current !== workspaceRoot) {
+            prevWorkspaceRootRef.current = workspaceRoot;
+            itemCache.current.clear();
+            pendingRequests.current.clear();
+            lastExpandedFileRef.current = null;
+            setClipboard(null);
+            setNewItem(null);
+        }
         if (workspaceRoot) {
             itemCache.current.set(workspaceRoot, getWorkspaceRootData(workspaceRoot));
         }
@@ -199,10 +217,6 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
             cacheEntry(r);
         });
     }, [cacheEntry, getWorkspaceRootData, roots, workspaceRoot]);
-
-    // Track the last expanded activeFile to prevent repeated expansions for the same file
-    // Declared here (before useTree) so it can be reset when refreshKey changes
-    const lastExpandedFileRef = React.useRef<string | null>(null);
 
     // Helper function to invalidate a folder's children in the tree
     const invalidateFolderChildren = useCallback((tree: any, folderPath: string) => {
@@ -238,7 +252,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
 
     // File operation handlers
     const handleCreateFile = async (name: string, parentPath: string, isDir: boolean) => {
-        const fullPath = `${parentPath}/${name}`;
+        const fullPath = joinPath(parentPath, name);
         try {
             await BladeDispatcher.file({
                 type: 'Create',
@@ -269,7 +283,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
     const handlePaste = useCallback(async (targetFolder: string) => {
         if (!clipboard) return;
 
-        const newPath = `${targetFolder}/${clipboard.name}`;
+        const newPath = joinPath(targetFolder, clipboard.name);
         try {
             if (clipboard.operation === 'cut') {
                 // Move (rename)
@@ -305,7 +319,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
     // Context menu builder for files/folders
     const getFileContextMenu = useCallback((itemId: string, isFolder: boolean, itemName: string): ContextMenuItem[] => {
         const isWorkspaceRoot = itemId === workspaceRoot;
-        const parentPath = isFolder ? itemId : itemId.substring(0, itemId.lastIndexOf('/'));
+        const parentPath = isFolder ? itemId : (getParentPath(itemId) || workspaceRoot || '');
         const targetFolder = isFolder ? itemId : parentPath;
 
         const items: ContextMenuItem[] = [
@@ -511,17 +525,27 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
         showMenu({ x: e.clientX, y: e.clientY }, items);
     }, [showMenu, clipboard, getWorkspaceRoot, handlePaste, startNewItem, t]);
 
-    // Keyboard shortcuts: Ctrl+N (new file), Ctrl+Shift+N (new folder)
+    // Respond to explicit menu-driven new file/folder requests (e.g. AppBar File -> New File)
     useEffect(() => {
-        const handleKeyDown = (e: KeyboardEvent) => {
-            // Skip if an input/textarea is focused
-            if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+        if (!newItemRequest || !workspaceRoot) return;
+        if (newItemRequest.id === lastHandledNewItemRequestIdRef.current) return;
+        lastHandledNewItemRequestIdRef.current = newItemRequest.id;
+        startNewItem(workspaceRoot, newItemRequest.isDir);
+    }, [newItemRequest, startNewItem, workspaceRoot]);
 
-            if (e.ctrlKey && e.key === 'n' && !e.shiftKey) {
+    // Keyboard shortcuts: Ctrl+N (new file), Ctrl+Shift+N (new folder)
+    // Only active while the Explorer sidebar is visible and focus is not inside terminal/editor/inputs.
+    useEffect(() => {
+        if (!isVisible) return;
+
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (isEditableOrTerminalElement(e.target)) return;
+
+            if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'n') {
                 e.preventDefault();
                 const root = getWorkspaceRoot();
                 if (root) startNewItem(root, false);
-            } else if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+            } else if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'n') {
                 e.preventDefault();
                 const root = getWorkspaceRoot();
                 if (root) startNewItem(root, true);
@@ -530,7 +554,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [getWorkspaceRoot, startNewItem]);
+    }, [getWorkspaceRoot, isVisible, startNewItem]);
 
     const tree = useTree<NodeData>({
         rootItemId: TREE_ROOT_ID,
@@ -572,12 +596,15 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
             }
             const trimmedName = newName.trim();
             const oldPath = item.getId();
-            const oldName = oldPath.substring(oldPath.lastIndexOf('/') + 1);
+            const oldName = getBaseName(oldPath);
             if (oldName === trimmedName) {
                 return;
             }
-            const parentPath = oldPath.substring(0, oldPath.lastIndexOf('/'));
-            const newPath = `${parentPath}/${trimmedName}`;
+            const parentPath = getParentPath(oldPath);
+            if (!parentPath) {
+                return;
+            }
+            const newPath = joinPath(parentPath, trimmedName);
             try {
                 await BladeDispatcher.file({
                     type: 'Rename',
@@ -720,7 +747,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
             const currentTree = treeRef.current;
             const workspaceRoot = getWorkspaceRoot();
             pathsToInvalidate.forEach(path => {
-                const parentPath = path.substring(0, path.lastIndexOf('/'));
+                const parentPath = getParentPath(path);
                 pendingRequests.current.delete(parentPath);
 
                 if (parentPath && parentPath !== workspaceRoot) {
@@ -779,14 +806,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
     }, [cacheEntry, getWorkspaceRoot, invalidateFolderChildren, invalidateItemData]);
 
     // Auto-expand and select active file in the tree
-    // NOTE: We intentionally exclude 'tree' from dependencies to prevent infinite loops.
-    // The tree reference changes frequently as state updates, which would cause this effect
-    // to re-run endlessly. Instead, we access tree directly since it's stable within the
-    // component's render cycle.
     React.useEffect(() => {
         if (!activeFile) {
             // Clear selection when no file is active
-            const selectedItems = tree.getItems().filter(item => item.isSelected());
+            const currentTree = treeRef.current;
+            const selectedItems = currentTree.getItems().filter(item => item.isSelected());
             selectedItems.forEach(item => {
                 if (item.isSelected()) {
                     item.deselect();
@@ -801,34 +825,37 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
             return;
         }
 
+        let cancelled = false;
+        const sleep = (ms: number) => new Promise<void>(resolve => {
+            window.setTimeout(resolve, ms);
+        });
+
         const expandAndSelect = async () => {
             try {
-                // Get all parent folders of the active file
-                const pathParts = activeFile.split('/');
-                const parentPaths: string[] = [];
+                const parentPaths = getAncestorPaths(activeFile);
 
-                // Build parent paths (e.g., /a, /a/b, /a/b/c for file /a/b/c/file.txt)
-                for (let i = 1; i < pathParts.length - 1; i++) {
-                    const parentPath = pathParts.slice(0, i + 1).join('/');
-                    parentPaths.push(parentPath);
-                }
-
-                // Expand all parent folders
+                // Expand all parent folders using the latest treeRef on each step
                 for (const parentPath of parentPaths) {
-                    const item = tree.getItems().find(item => item.getId() === parentPath);
+                    if (cancelled) return;
+                    const currentTree = treeRef.current;
+                    const item = currentTree.getItems().find(entry => entry.getId() === parentPath);
                     if (item && item.isFolder() && !item.isExpanded()) {
                         await item.expand();
-                        // Wait a bit for children to load
-                        await new Promise(resolve => setTimeout(resolve, 50));
+                        if (cancelled) return;
+                        // Wait briefly for async children to load
+                        await sleep(50);
                     }
                 }
 
+                if (cancelled) return;
+
                 // Select the active file
-                const fileItem = tree.getItems().find(item => item.getId() === activeFile);
+                const currentTree = treeRef.current;
+                const fileItem = currentTree.getItems().find(entry => entry.getId() === activeFile);
                 if (fileItem) {
-                    tree.getItems().forEach(item => {
-                        if (item.getId() !== activeFile && item.isSelected()) {
-                            item.deselect();
+                    currentTree.getItems().forEach(entry => {
+                        if (entry.getId() !== activeFile && entry.isSelected()) {
+                            entry.deselect();
                         }
                     });
 
@@ -840,13 +867,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onFileSelect, active
                 // Mark this file as expanded to prevent re-running
                 lastExpandedFileRef.current = activeFile;
             } catch (err) {
-                console.error('[FileExplorer] Failed to expand/select active file:', err);
+                if (!cancelled) {
+                    console.error('[FileExplorer] Failed to expand/select active file:', err);
+                }
             }
         };
 
         // Small delay to ensure tree is ready
-        setTimeout(expandAndSelect, 150);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        const timer = window.setTimeout(() => {
+            if (!cancelled) {
+                void expandAndSelect();
+            }
+        }, 150);
+
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
     }, [activeFile]);
 
     return (

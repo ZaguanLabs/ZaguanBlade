@@ -6,6 +6,7 @@ import { Eye, Edit3 } from 'lucide-react';
 import { FileChangeBar } from './editor/FileChangeBar';
 import { ScrollArea } from './ui/ScrollArea';
 import type { UncommittedChange } from '../types/uncommitted';
+import { getBaseName, isInsideTerminalElement } from '../utils/pathUtils';
 
 interface MarkdownEditorProps {
     content: string;
@@ -78,8 +79,14 @@ export const MarkdownEditor = forwardRef<CodeEditorHandle, MarkdownEditorProps>(
     // Keyboard shortcut for mode toggle
     React.useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
-            // Ctrl+E to toggle between Edit and View mode
-            if (e.ctrlKey && e.key === 'e' && !e.shiftKey) {
+            // Ctrl+E to toggle between Edit and View mode (never hijack terminal Ctrl+E)
+            if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'e') {
+                if (isInsideTerminalElement(e.target)) {
+                    return;
+                }
+                if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+                    return;
+                }
                 e.preventDefault();
                 switchMode();
             }
@@ -95,7 +102,7 @@ export const MarkdownEditor = forwardRef<CodeEditorHandle, MarkdownEditorProps>(
             <div className="h-10 border-b border-(--markdown-border) flex items-center justify-between px-4" style={{ backgroundColor: 'var(--markdown-block-header-bg)' }}>
                 <div className="flex items-center gap-2">
                     <span className="text-xs text-(--markdown-marker) font-mono">
-                        {filename?.split('/').pop() || t('editor.untitled')}
+                        {(filename && getBaseName(filename)) || t('editor.untitled')}
                     </span>
                 </div>
 
@@ -131,28 +138,27 @@ export const MarkdownEditor = forwardRef<CodeEditorHandle, MarkdownEditorProps>(
                 </div>
             </div>
 
-            {/* Content Area */}
+            {/* Content Area — keep CodeEditor mounted so Edit/View toggle preserves undo history and latest edits */}
             <div className="flex-1 overflow-hidden relative">
-                {mode === 'edit' ? (
-                    <>
-                        <CodeEditor
-                            ref={editorRef}
-                            content={content}
-                            onDocumentChange={onDocumentChange}
-                            onSave={onSave}
-                            filename={filename}
-                            externalContentVersion={externalContentVersion}
-                            unifiedDiff={uncommittedChange?.unified_diff}
+                <div className={mode === 'edit' ? 'h-full w-full' : 'hidden'} aria-hidden={mode !== 'edit'}>
+                    <CodeEditor
+                        ref={editorRef}
+                        content={content}
+                        onDocumentChange={onDocumentChange}
+                        onSave={onSave}
+                        filename={filename}
+                        externalContentVersion={externalContentVersion}
+                        unifiedDiff={uncommittedChange?.unified_diff}
+                    />
+                    {uncommittedChange && (
+                        <FileChangeBar
+                            change={uncommittedChange}
+                            onAccept={handleAccept}
+                            onReject={handleReject}
                         />
-                        {uncommittedChange && (
-                            <FileChangeBar
-                                change={uncommittedChange}
-                                onAccept={handleAccept}
-                                onReject={handleReject}
-                            />
-                        )}
-                    </>
-                ) : (
+                    )}
+                </div>
+                {mode === 'view' && (
                     <ScrollArea
                         className="h-full px-8 py-6 pb-[35vh] bg-(--editor-bg)"
                         data-font-zoom-scope="editor"

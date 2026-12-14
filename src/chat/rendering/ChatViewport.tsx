@@ -509,7 +509,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         syncBottomState(event.currentTarget);
     }, [scheduleVisibleVirtualRangeUpdate, syncBottomState]);
 
-    const handleWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    const handleWheel = useCallback((event: WheelEvent) => {
         const element = scrollRef.current;
         if (!element) {
             return;
@@ -521,9 +521,11 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
         }
     }, [setStableScrollMode]);
 
-    const handleSmoothWheel = useSmoothWheelScroll<HTMLDivElement>(handleWheel, {
+    const smoothScrollRef = useSmoothWheelScroll<HTMLDivElement>({
+        onWheel: handleWheel,
         disabled: scrollMode === 'following',
         resetKey: smoothScrollResetKey,
+        externalRef: scrollRef,
     });
 
     useLayoutEffect(() => {
@@ -974,7 +976,7 @@ const ChatViewportComponent: React.FC<ChatViewportProps> = ({
                     </button>
                 </div>
             )}
-            <div ref={scrollRef} onScroll={handleScroll} onWheel={handleSmoothWheel} className="h-full overflow-y-auto overscroll-contain [overflow-anchor:none] scrollbar-thin scrollbar-thumb-(--bg-surface-hover) scrollbar-track-transparent">
+            <div ref={smoothScrollRef} onScroll={handleScroll} className="h-full overflow-y-auto overscroll-contain [overflow-anchor:none] scrollbar-thin scrollbar-thumb-(--bg-surface-hover) scrollbar-track-transparent">
                 <div ref={contentRef} className="mx-auto flex w-full max-w-none flex-col gap-1 px-0.5 py-4 md:px-1">
                     {messageCount === 0 && (
                         compactEmptyStatesV1 ? (

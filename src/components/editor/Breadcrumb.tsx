@@ -1,5 +1,6 @@
 import React from 'react';
 import { ChevronRight } from 'lucide-react';
+import { getRelativePathSegments } from '../../utils/pathUtils';
 
 interface BreadcrumbProps {
     filePath: string;
@@ -7,21 +8,7 @@ interface BreadcrumbProps {
 }
 
 export const Breadcrumb: React.FC<BreadcrumbProps> = ({ filePath, workspaceRoot }) => {
-    // Get relative path from workspace root
-    const getRelativePath = () => {
-        if (!workspaceRoot) return filePath;
-        
-        // Remove workspace root from file path
-        const relativePath = filePath.startsWith(workspaceRoot)
-            ? filePath.slice(workspaceRoot.length)
-            : filePath;
-        
-        // Remove leading slash
-        return relativePath.startsWith('/') ? relativePath.slice(1) : relativePath;
-    };
-
-    const relativePath = getRelativePath();
-    const segments = relativePath.split('/').filter(Boolean);
+    const segments = getRelativePathSegments(filePath, workspaceRoot);
 
     if (segments.length === 0) return null;
 

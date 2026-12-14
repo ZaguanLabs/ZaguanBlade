@@ -36,9 +36,10 @@ interface RemoteControlStatusData {
 
 interface RemoteSettingsProps {
     onTokenChanged?: () => void | Promise<void>;
+    onBusyChange?: (busy: boolean) => void;
 }
 
-export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }) => {
+export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged, onBusyChange }) => {
     const { t } = useTranslation();
     const [status, setStatus] = useState<RemoteControlStatusData | null>(null);
     const [isLoading, setIsLoading] = useState(false);
@@ -46,6 +47,12 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
     const [tokenInput, setTokenInput] = useState('');
     const [showToken, setShowToken] = useState(false);
     const botTokenInputId = useId();
+
+    useEffect(() => {
+        if (!isLoading) return;
+        onBusyChange?.(true);
+        return () => onBusyChange?.(false);
+    }, [isLoading, onBusyChange]);
 
     useEffect(() => {
         let mounted = true;

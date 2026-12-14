@@ -11,6 +11,7 @@ interface GitPanelProps {
     error: string | null;
     filesError: string | null;
     lastRefreshedAt: number | null;
+    workspacePath?: string | null;
     onRefresh: () => Promise<void> | void;
     onStageFile: (path: string) => Promise<void>;
     onUnstageFile: (path: string) => Promise<void>;
@@ -39,6 +40,8 @@ export const GitPanel: React.FC<GitPanelProps> = ({
     files,
     error,
     filesError,
+    lastRefreshedAt,
+    workspacePath = null,
     onRefresh,
     onStageFile,
     onUnstageFile,
@@ -54,6 +57,8 @@ export const GitPanel: React.FC<GitPanelProps> = ({
     const [commitMessage, setCommitMessage] = useState('');
     const commitTextareaRef = useRef<HTMLTextAreaElement>(null);
     const activeActionRef = useRef<string | null>(null);
+    const pushInFlightRef = useRef(false);
+    const pushSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
     const [preflightWarning, setPreflightWarning] = useState<string | null>(null);
     const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -110,8 +115,27 @@ export const GitPanel: React.FC<GitPanelProps> = ({
         }
     };
 
-    const handlePushOnButtonUp = useCallback(async () => {
-        if (busyAction === 'push' || pushSuccess) return;
+    useEffect(() => {
+        setDiffs({});
+        setActionError(null);
+        setPreflightWarning(null);
+        setPushSuccess(false);
+        if (pushSuccessTimerRef.current) {
+            clearTimeout(pushSuccessTimerRef.current);
+            pushSuccessTimerRef.current = null;
+        }
+    }, [workspacePath]);
+
+    useEffect(() => () => {
+        if (pushSuccessTimerRef.current) {
+            clearTimeout(pushSuccessTimerRef.current);
+            pushSuccessTimerRef.current = null;
+        }
+    }, []);
+
+    const handlePush = useCallback(async () => {
+        if (pushInFlightRef.current || pushSuccess) return;
+        pushInFlightRef.current = true;
 
         setActionError(null);
         setBusyAction('push');
@@ -122,13 +146,20 @@ export const GitPanel: React.FC<GitPanelProps> = ({
         try {
             await onPush();
             setPushSuccess(true);
-            setTimeout(() => setPushSuccess(false), 2500);
+            if (pushSuccessTimerRef.current) {
+                clearTimeout(pushSuccessTimerRef.current);
+            }
+            pushSuccessTimerRef.current = setTimeout(() => {
+                setPushSuccess(false);
+                pushSuccessTimerRef.current = null;
+            }, 2500);
         } catch (e) {
             setActionError(formatUnknownBackendError(e));
         } finally {
+            pushInFlightRef.current = false;
             setBusyAction(null);
         }
-    }, [busyAction, onPush, pushSuccess]);
+    }, [onPush, pushSuccess]);
 
     const toggleDiff = async (file: GitFileStatus) => {
         const key = file.path;
@@ -312,7 +343,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                             />
 
                             {/* Action buttons row */}
-                            <div className="flex items-center gap-2 mt-2">
+                            <div className="flex flex-wrap items-center gap-2 mt-2">
                                 {/* Generate button - always visible */}
                                 <button
                                     type="button"
@@ -338,8 +369,47 @@ export const GitPanel: React.FC<GitPanelProps> = ({
 
                                 <div className="flex-1" />
 
-                                {/* Dynamic Commit/Push button */}
-                                {showPushButton ? (
+                                {/* Independent Commit & Push controls: Commit stays available whenever there are changes */}
+                                {(changedCount > 0 || !showPushButton) && (
+                                    <button
+                                        type="button"
+                                        className={`flex items-center gap-1.5 text-[10px] px-3 py-1.5 rounded-[calc(var(--panel-radius)*0.55)] transition-all font-medium ${
+                                            busyAction === 'commit' || !canCommit
+                                                ? 'bg-(--bg-surface) text-(--fg-tertiary) cursor-not-allowed'
+                                                : 'bg-(--accent-ai) text-(--fg-on-accent) hover:brightness-110'
+                                        }`}
+                                        disabled={busyAction === 'commit' || !canCommit}
+                                        onClick={() =>
+                                            runAction('commit', async () => {
+                                                setPreflightWarning(null);
+                                                if (stagedCount === 0 && changedCount > 0) {
+                                                    await onStageAll();
+                                                }
+                                                const preflight = await onCommitPreflight();
+                                                if (!preflight.isRepo) {
+                                                    throw new Error(preflight.errorMessage || t(preflight.errorKey || 'git.notRepository'));
+                                                }
+                                                if (preflight.hasConflicts) {
+                                                    throw new Error(t('git.resolveConflictsBeforeCommit'));
+                                                }
+                                                if (preflight.isDetached) {
+                                                    setPreflightWarning(t('git.detachedHeadWarning'));
+                                                }
+                                                if (!preflight.canCommit && preflight.errorMessage) {
+                                                    throw new Error(formatUnknownBackendError(preflight.errorMessage));
+                                                }
+                                                await onCommit(commitMessage);
+                                                setCommitMessage('');
+                                                setPreflightWarning(null);
+                                            })
+                                        }
+                                    >
+                                        <GitCommit aria-hidden="true" className={`w-3 h-3 ${busyAction === 'commit' ? 'animate-spin' : ''}`} />
+                                        {t('git.commit')}
+                                    </button>
+                                )}
+
+                                {showPushButton && (
                                     <button
                                         type="button"
                                         className={`relative flex items-center gap-1.5 text-[10px] px-3 py-1.5 rounded-[calc(var(--panel-radius)*0.55)] transition-all duration-300 font-medium overflow-hidden ${
@@ -353,11 +423,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                                                 : isPushing
                                                     ? 'color-mix(in srgb, var(--accent-ai) 18%, var(--bg-surface))'
                                                     : 'var(--accent-ai)',
-                                            color: pushSuccess
-                                                ? 'var(--fg-on-accent)'
-                                                : isPushing
-                                                    ? 'var(--fg-on-accent)'
-                                                    : 'var(--fg-on-accent)',
+                                            color: 'var(--fg-on-accent)',
                                             border: isPushing
                                                 ? '1px solid color-mix(in srgb, var(--accent-ai) 40%, var(--border-default))'
                                                 : '1px solid transparent',
@@ -368,15 +434,8 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                                                     : 'var(--shadow-sm)',
                                         }}
                                         disabled={isPushing || pushSuccess}
-                                        onClick={(e) => {
-                                            e.preventDefault();
-                                            void handlePushOnButtonUp();
-                                        }}
-                                        onKeyUp={(e) => {
-                                            if (e.key === 'Enter' || e.key === ' ') {
-                                                e.preventDefault();
-                                                void handlePushOnButtonUp();
-                                            }
+                                        onClick={() => {
+                                            void handlePush();
                                         }}
                                     >
                                         {/* Push indicator badge */}
@@ -425,43 +484,6 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                                                 </>
                                             )}
                                         </span>
-                                    </button>
-                                ) : (
-                                    <button
-                                        type="button"
-                                        className={`flex items-center gap-1.5 text-[10px] px-3 py-1.5 rounded-[calc(var(--panel-radius)*0.55)] transition-all font-medium ${
-                                            busyAction === 'commit' || !canCommit
-                                                ? 'bg-(--bg-surface) text-(--fg-tertiary) cursor-not-allowed'
-                                                : 'bg-(--accent-ai) text-(--fg-on-accent) hover:brightness-110'
-                                        }`}
-                                        disabled={busyAction === 'commit' || !canCommit}
-                                        onClick={() =>
-                                            runAction('commit', async () => {
-                                                setPreflightWarning(null);
-                                                if (stagedCount === 0 && changedCount > 0) {
-                                                    await onStageAll();
-                                                }
-                                                const preflight = await onCommitPreflight();
-                                                if (!preflight.isRepo) {
-                                                    throw new Error(preflight.errorMessage || t(preflight.errorKey || 'git.notRepository'));
-                                                }
-                                                if (preflight.hasConflicts) {
-                                                    throw new Error(t('git.resolveConflictsBeforeCommit'));
-                                                }
-                                                if (preflight.isDetached) {
-                                                    setPreflightWarning(t('git.detachedHeadWarning'));
-                                                }
-                                                if (!preflight.canCommit && preflight.errorMessage) {
-                                                    throw new Error(formatUnknownBackendError(preflight.errorMessage));
-                                                }
-                                                await onCommit(commitMessage);
-                                                setCommitMessage('');
-                                                setPreflightWarning(null);
-                                            })
-                                        }
-                                    >
-                                        <GitCommit aria-hidden="true" className={`w-3 h-3 ${busyAction === 'commit' ? 'animate-spin' : ''}`} />
-                                        {t('git.commit')}
                                     </button>
                                 )}
                             </div>
@@ -591,7 +613,12 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                         </div>
 
                         {/* Graph section - pinned to bottom */}
-                        <GitGraph expanded={graphExpanded} onToggle={() => setGraphExpanded(!graphExpanded)} />
+                        <GitGraph
+                            expanded={graphExpanded}
+                            onToggle={() => setGraphExpanded(!graphExpanded)}
+                            lastRefreshedAt={lastRefreshedAt}
+                            workspacePath={workspacePath}
+                        />
                     </>
                 )}
 

@@ -29,7 +29,8 @@ export function McpOAuth({
     canSave?: boolean;
 }) {
     const { t } = useTranslation();
-    const [scopes, setScopes] = useState((oauth?.scopes ?? []).join(' '));
+    const externalScopes = (oauth?.scopes ?? []).join(' ');
+    const [scopes, setScopes] = useState(externalScopes);
     const [signedIn, setSignedIn] = useState<boolean | null>(null);
     const [busy, setBusy] = useState<'sign_in' | 'sign_out' | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -37,6 +38,10 @@ export function McpOAuth({
     const signingIn = useRef(false);
     const enabled = oauth !== undefined;
     const ready = enabled && !!canSave && !!revision;
+
+    useEffect(() => {
+        setScopes(current => (parseScopes(current).join(' ') === externalScopes ? current : externalScopes));
+    }, [externalScopes]);
 
     useEffect(() => {
         setSignedIn(null);

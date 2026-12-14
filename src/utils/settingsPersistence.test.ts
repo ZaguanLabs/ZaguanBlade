@@ -145,3 +145,30 @@ test('remote settings round-trip masks secrets and preserves has_api_key without
     assert.equal('telegram_bot_token' in roundTripped, false);
     assert.equal(roundTripped.theme, 'blade-cream');
 });
+
+test('reports each persisted store even when a subsequent store fails', async () => {
+    const previous = payload();
+    const next = payload();
+    next.remote.theme = 'blade-cream';
+    next.integrations.entries.push({
+        id: 'bad',
+        name: 'Bad',
+        enabled: true,
+        connection: { protocol: 'mcp', transport: { type: 'streamable_http', url: 'https://example.test/mcp', headers: {} } },
+    });
+    const persistedStores: string[] = [];
+    const { services } = recorder();
+    await assert.rejects(saveSettingsChanges(next, previous, '/workspace', 'rev-1', {
+        ...services,
+        remoteSaved: () => persistedStores.push('remote'),
+        localSaved: () => persistedStores.push('local'),
+        projectSaved: () => persistedStores.push('project'),
+        async invoke<T>(command: string) {
+            if (command === 'save_integration_settings') {
+                throw new Error('invalid integration');
+            }
+            return { revision: 'rev-2' } as T;
+        },
+    }), /invalid integration/);
+    assert.deepEqual(persistedStores, ['remote']);
+});
