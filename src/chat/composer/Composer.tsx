@@ -36,6 +36,8 @@ interface ComposerProps {
     setChatMode: (mode: ChatMode) => void;
     prefillRequest?: QueuedRequest | null;
     onPrefillConsumed?: () => void;
+    terminalSnippet?: { id: number; text: string } | null;
+    onTerminalSnippetConsumed?: () => void;
 }
 
 function collectMentions(text: string, selected: Record<string, WorkspacePathMatch>): ComposerMention[] {
@@ -56,6 +58,8 @@ const ComposerComponent: React.FC<ComposerProps> = ({
     setChatMode,
     prefillRequest,
     onPrefillConsumed,
+    terminalSnippet,
+    onTerminalSnippetConsumed,
 }) => {
     const { t } = useTranslation();
     const [text, setText] = useState('');
@@ -317,6 +321,22 @@ const ComposerComponent: React.FC<ComposerProps> = ({
         onPrefillConsumed?.();
         requestAnimationFrame(() => textareaRef.current?.focus());
     }, [onPrefillConsumed, prefillRequest, setChatMode]);
+
+    React.useEffect(() => {
+        if (!terminalSnippet) {
+            return;
+        }
+        const fenced = `\`\`\`\n${terminalSnippet.text}\n\`\`\``;
+        const current = textRef.current;
+        const next = current.trim() ? `${current.replace(/\s+$/, '')}\n\n${fenced}` : fenced;
+        textRef.current = next;
+        setText(next);
+        onTerminalSnippetConsumed?.();
+        requestAnimationFrame(() => {
+            textareaRef.current?.focus();
+            textareaRef.current?.resize();
+        });
+    }, [onTerminalSnippetConsumed, terminalSnippet]);
 
     const activeMentionChips = useMemo(() => collectMentions(text, selectedMentions), [selectedMentions, text]);
 

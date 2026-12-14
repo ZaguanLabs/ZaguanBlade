@@ -577,6 +577,9 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         baseContentRef.current = config.baselineContent;
         liveContentRef.current = config.content;
         awaitingInitialSyncRef.current = config.awaitingInitialSync;
+        if (isFileSwitch || !pendingContentStateRef.current) {
+            lastPropagatedDirtyRef.current = isDirty;
+        }
 
         if (config.shouldLoad && config.reason) {
             applyContentToEditor(config.content, config.reason, config.resetHistory);
@@ -593,7 +596,9 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
                 syncTimerRef.current = null;
             }
 
-            if (contentStateTimerRef.current) {
+            if (pendingContentStateRef.current) {
+                flushPendingContentState();
+            } else if (contentStateTimerRef.current) {
                 clearTimeout(contentStateTimerRef.current);
                 contentStateTimerRef.current = null;
             }
@@ -612,7 +617,7 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
                 pendingLocalSaveRef.current = null;
             }
         };
-    }, [activeFile]);
+    }, [activeFile, flushPendingContentState]);
 
     useEffect(() => {
         if (!activeFile || isPdfFile) {

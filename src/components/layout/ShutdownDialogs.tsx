@@ -2,13 +2,17 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle } from 'lucide-react';
 
+export type UnsavedPromptContext = 'quit' | 'closeTabs' | 'switchProject';
+
 export interface ShutdownPromptState {
     files: string[];
     overflowCount: number;
+    context?: UnsavedPromptContext;
 }
 
 export interface ShutdownSaveErrorState {
     message: string;
+    context?: UnsavedPromptContext;
 }
 
 interface ShutdownDialogsProps {
@@ -77,7 +81,13 @@ export const ShutdownDialogs: React.FC<ShutdownDialogsProps> = React.memo(({
                                 </ul>
                             </div>
                             <p className="mt-4 text-sm text-(--fg-secondary)">
-                                {t('editor.shutdownUnsaved.question')}
+                                {t(
+                                    shutdownPrompt.context === 'closeTabs'
+                                        ? 'editor.shutdownUnsaved.questionCloseTabs'
+                                        : shutdownPrompt.context === 'switchProject'
+                                        ? 'editor.shutdownUnsaved.questionSwitchProject'
+                                        : 'editor.shutdownUnsaved.question'
+                                )}
                             </p>
                         </div>
                         <div className="flex flex-col-reverse gap-2 border-t border-(--border-subtle) bg-(--bg-surface)/40 px-5 py-4 sm:flex-row sm:justify-end">
@@ -130,7 +140,13 @@ export const ShutdownDialogs: React.FC<ShutdownDialogsProps> = React.memo(({
                                     {t('editor.saveFailed')}
                                 </h2>
                                 <p className="mt-1 text-sm leading-5 text-(--fg-secondary)">
-                                    {t('editor.shutdownUnsaved.saveFailedSummary')}
+                                    {t(
+                                        shutdownSaveError.context === 'closeTabs'
+                                            ? 'editor.shutdownUnsaved.saveFailedCloseTabs'
+                                            : shutdownSaveError.context === 'switchProject'
+                                            ? 'editor.shutdownUnsaved.saveFailedSwitchProject'
+                                            : 'editor.shutdownUnsaved.saveFailedSummary'
+                                    )}
                                 </p>
                             </div>
                         </div>

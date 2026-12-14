@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
+import { listenSafe } from '../../services/tauriEvents';
 import {
     Check,
     CheckCircle2,
@@ -54,8 +55,14 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
                 console.error('[Remote] Failed to load status:', e);
             }
         })();
+        const unlisten = listenSafe<RemoteControlStatusData>('remote_control_status', (event) => {
+            if (mounted && event.payload) {
+                setStatus(event.payload);
+            }
+        });
         return () => {
             mounted = false;
+            unlisten();
         };
     }, []);
 
@@ -169,7 +176,7 @@ export const RemoteSettings: React.FC<RemoteSettingsProps> = ({ onTokenChanged }
                                 />
                                 <button
                                     type="button"
-                                    aria-label={showToken ? t('settings.account.hideApiKey') : t('settings.account.showApiKey')}
+                                    aria-label={showToken ? t('settings.remote.hideBotToken') : t('settings.remote.showBotToken')}
                                     aria-pressed={showToken}
                                     onClick={() => setShowToken((v) => !v)}
                                     className="absolute right-2 top-1/2 -translate-y-1/2 rounded-(--radius-control) p-1 text-(--fg-tertiary) transition-colors hover:text-(--fg-primary) cursor-pointer"

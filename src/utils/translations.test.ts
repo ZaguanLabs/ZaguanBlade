@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import en from '../../public/locales/en/translation.json';
 import es from '../../public/locales/es/translation.json';
@@ -37,4 +39,41 @@ test('every translation is filled in and keeps its placeholders', () => {
             assert.ok(!/(^|[^{])\{\w+\}(?!\})/.test(value), `${language} ${key} uses {name} instead of {{name}}`);
         }
     }
+});
+
+function walkSourceFiles(dir: string): string[] {
+    const files: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+            files.push(...walkSourceFiles(full));
+        } else if ((entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) && !entry.name.endsWith('.test.ts')) {
+            files.push(full);
+        }
+    }
+    return files;
+}
+
+test('every static t(...) key in src exists in both English and Spanish locales', () => {
+    const srcDir = join(process.cwd(), 'src');
+    const missingEn: string[] = [];
+    const missingEs: string[] = [];
+    const keyPattern = /\bt\(\s*['"]([A-Za-z0-9_.-]+)['"]/g;
+    const seen = new Set<string>();
+
+    for (const file of walkSourceFiles(srcDir)) {
+        const content = readFileSync(file, 'utf8');
+        for (const match of content.matchAll(keyPattern)) {
+            const key = match[1];
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const hasEn = english.has(key) || english.has(`${key}_one`) || english.has(`${key}_other`);
+            const hasEs = spanish.has(key) || spanish.has(`${key}_one`) || spanish.has(`${key}_other`);
+            if (!hasEn) missingEn.push(key);
+            if (!hasEs) missingEs.push(key);
+        }
+    }
+
+    assert.deepEqual(missingEn.sort(), [], 'static t() keys missing from en/translation.json');
+    assert.deepEqual(missingEs.sort(), [], 'static t() keys missing from es/translation.json');
 });

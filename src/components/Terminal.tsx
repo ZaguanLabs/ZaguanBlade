@@ -17,45 +17,7 @@ import { Copy, ClipboardPaste, Trash2, MessageSquare } from "lucide-react";
 import { BLADE_TERMINAL_ID } from "../constants/terminal";
 import { recordDebugPerf } from "../utils/debugPerf";
 import { TerminalFindWidget, type TerminalSearchOptions } from "./terminal/TerminalFindWidget";
-
-function stripAnsiEscapes(data: string): string {
-    return data.replace(/\u001b\[[0-?]*[ -\/]*[@-~]/g, '').replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '');
-}
-
-/**
- * Strip any remaining BLADE sentinel artifacts from terminal output.
- * The Rust terminal reader thread handles the primary sentinel stripping,
- * but the v1.1 blade-event path bypasses that, so we catch stragglers here.
- */
-function sanitizeTerminalOutput(data: string): string {
-    return data
-        .split(/(\r?\n)/)
-        .reduce<string[]>((parts, segment, index, source) => {
-            if (segment === '\n' || segment === '\r\n') {
-                const previous = source[index - 1];
-                if (previous && previous.length > 0) {
-                    parts.push(segment);
-                }
-                return parts;
-            }
-
-            const line = segment;
-            const plainLine = stripAnsiEscapes(line);
-            const trimmed = plainLine.trim();
-            const isBladeWrapperLine = trimmed.includes('##BLADE_CMD_')
-                || trimmed.includes('__blade_ec')
-                || trimmed.includes('__blade_pid')
-                || trimmed.includes('unset __blade_ec __blade_pid')
-                || trimmed.includes('[run_command] detached pid=');
-
-            if (!isBladeWrapperLine) {
-                parts.push(line);
-            }
-
-            return parts;
-        }, [])
-        .join('');
-}
+import { sanitizeTerminalOutput } from "../utils/terminalOutput";
 
 interface TerminalTheme {
     background: string;
@@ -544,7 +506,11 @@ export const Terminal: React.FC<TerminalProps> = ({ id = "main-terminal", cwd, c
         const unsubscribeSpawned = subscribeBladeNestedEventType('Terminal', 'Spawned', (payload) => {
             const { id: termId, owner } = payload;
             console.debug(`[v1.1 Terminal] Spawned: id=${termId}, owner=${owner.type}`);
-            if (termId !== id || initialExternalProcessRef.current) {
+            if (termId !== id) {
+                return;
+            }
+            outputBuffer.clear();
+            if (initialExternalProcessRef.current) {
                 return;
             }
 

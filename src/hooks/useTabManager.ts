@@ -47,6 +47,7 @@ export interface AppBarTab {
 export interface UseTabManagerOptions {
     initialTabs?: Tab[];
     initialActiveTabId?: string | null;
+    beforeCloseTabs?: (tabsToClose: Tab[]) => Promise<boolean>;
 }
 
 export function useTabManager(
@@ -184,17 +185,28 @@ export function useTabManager(
         }
     }, [tabs]);
 
-    const handleTabClose = useCallback((tabId: string) => {
+    const beforeCloseTabsRef = useRef(options?.beforeCloseTabs);
+    beforeCloseTabsRef.current = options?.beforeCloseTabs;
+    const tabsRef = useRef(tabs);
+    tabsRef.current = tabs;
+
+    const handleTabClose = useCallback(async (tabId: string) => {
+        const closingTab = tabsRef.current.find(t => t.id === tabId);
+        if (closingTab && beforeCloseTabsRef.current) {
+            const allowed = await beforeCloseTabsRef.current([closingTab]);
+            if (!allowed) return;
+        }
         if (isTabsBackendAuthoritative()) {
             EditorFacade.closeTab(tabId).catch(console.error);
         } else {
+            const currentTabs = tabsRef.current;
             setActiveTabId(prev => {
-                if (prev === tabId) return popTabHistory(tabId, tabs);
+                if (prev === tabId) return popTabHistory(tabId, currentTabs);
                 return prev;
             });
             setTabs(prev => prev.filter(t => t.id !== tabId));
         }
-    }, [tabs, popTabHistory]);
+    }, [popTabHistory]);
 
     const handleTabReorder = useCallback((fromIndex: number, toIndex: number) => {
         setTabs(prev => {
@@ -243,20 +255,30 @@ export function useTabManager(
         });
     }, []);
 
-    const handleTabCloseAll = useCallback(() => {
+    const handleTabCloseAll = useCallback(async () => {
+        const closingTabs = tabsRef.current;
+        if (closingTabs.length > 0 && beforeCloseTabsRef.current) {
+            const allowed = await beforeCloseTabsRef.current(closingTabs);
+            if (!allowed) return;
+        }
         if (isTabsBackendAuthoritative()) {
-            tabs.forEach(tab => {
+            closingTabs.forEach(tab => {
                 EditorFacade.closeTab(tab.id).catch(console.error);
             });
             return;
         }
         setTabs([]);
         setActiveTabId(null);
-    }, [tabs]);
+    }, []);
 
-    const handleTabCloseOthers = useCallback((tabId: string) => {
+    const handleTabCloseOthers = useCallback(async (tabId: string) => {
+        const closingTabs = tabsRef.current.filter(tab => tab.id !== tabId);
+        if (closingTabs.length > 0 && beforeCloseTabsRef.current) {
+            const allowed = await beforeCloseTabsRef.current(closingTabs);
+            if (!allowed) return;
+        }
         if (isTabsBackendAuthoritative()) {
-            tabs.filter(tab => tab.id !== tabId).forEach(tab => {
+            closingTabs.forEach(tab => {
                 EditorFacade.closeTab(tab.id).catch(console.error);
             });
             EditorFacade.setActiveTab(tabId).catch(console.error);
@@ -264,7 +286,7 @@ export function useTabManager(
         }
         setTabs(prev => prev.filter(tab => tab.id === tabId));
         setActiveTabId(tabId);
-    }, [tabs]);
+    }, []);
 
     const handleEphemeralSave = useCallback(async (ephemeralTabId: string, savedPath: string) => {
         console.debug('[TabManager] handleEphemeralSave called:', { ephemeralTabId, savedPath });
@@ -309,7 +331,7 @@ export function useTabManager(
             if (e.ctrlKey && e.key === 'w') {
                 e.preventDefault();
                 if (activeTabId) {
-                    handleTabClose(activeTabId);
+                    void handleTabClose(activeTabId);
                 }
             }
 

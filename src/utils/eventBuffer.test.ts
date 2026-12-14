@@ -51,3 +51,30 @@ test('terminal output ignores other sessions before buffering and preserves its 
     assert.deepEqual(written, ['first', 'second']);
     assert.equal(buffer.getPendingCount(), 0);
 });
+
+test('terminal buffer recovers automatically when attached mid-sequence (seq > 0)', async () => {
+    const written: string[] = [];
+    const buffer = new TerminalBuffer('reused', (chunk) => written.push(chunk), 15);
+    buffer.addOutput('reused', 42, 'prompt$ ');
+    buffer.addOutput('reused', 43, 'ls\r\n');
+    assert.deepEqual(written, []);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(written, ['prompt$ ', 'ls\r\n']);
+    assert.equal(buffer.getPendingCount(), 0);
+    buffer.clear();
+});
+
+test('EventBuffer bounds pending out-of-order chunks to prevent unbounded memory growth', () => {
+    const applied: number[] = [];
+    const buffer = new EventBuffer<string>((_value, _isFinal, seq) => {
+        applied.push(seq ?? -1);
+    });
+    // Skip seq 0 and push 260 consecutive chunks starting at seq 1.
+    for (let i = 1; i <= 260; i++) {
+        buffer.add(i, `chunk-${i}`);
+    }
+    assert.equal(applied.length, 260);
+    assert.equal(applied[0], 1);
+    assert.equal(applied[applied.length - 1], 260);
+    assert.equal(buffer.getPendingCount(), 0);
+});

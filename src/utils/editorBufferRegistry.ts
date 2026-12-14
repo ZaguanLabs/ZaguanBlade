@@ -407,7 +407,7 @@ export function getEditorInitialContentConfig({
         if (savedContent != null) {
             if (isDirty) {
                 return {
-                    content: savedContent,
+                    content: draftContent ?? savedContent,
                     baselineContent: savedContent,
                     shouldLoad: false,
                     resetHistory: false,

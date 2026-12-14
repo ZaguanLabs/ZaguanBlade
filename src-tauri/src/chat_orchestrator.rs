@@ -1009,18 +1009,10 @@ pub async fn handle_send_message<R: Runtime>(
                     .create(content.clone(), suggested_name.clone());
 
                 // Emit event to open the document tab
-                #[derive(Clone, serde::Serialize)]
-                struct EphemeralDocPayload {
-                    id: String,
-                    title: String,
-                    content: String,
-                    suggested_name: String,
-                }
-
                 window
                     .emit(
                         crate::events::event_names::OPEN_EPHEMERAL_DOCUMENT,
-                        EphemeralDocPayload {
+                        crate::events::EphemeralDocPayload {
                             id: document_id,
                             title: "Research Results".to_string(),
                             content,

@@ -264,6 +264,9 @@ enum SchedulerCommand {
         queued_at: Instant,
     },
     ResetChatStream,
+    ResetTerminalStream {
+        terminal_id: String,
+    },
     Flush {
         reply: mpsc::SyncSender<()>,
     },
@@ -658,13 +661,28 @@ fn handle_command(state: &mut SchedulerState, command: SchedulerCommand) {
             // stream data already accepted by this FIFO worker. In
             // particular, MessageCompleted must never reach the frontend
             // before the final queued text/reasoning delta.
+            let reset_terminal_id = match &envelope.event {
+                BladeEvent::Terminal(TerminalEvent::Exit { id, .. })
+                | BladeEvent::Terminal(TerminalEvent::Spawned { id, .. }) => Some(id.clone()),
+                _ => None,
+            };
             flush(state, FlushReason::Manual);
+            if let Some(id) = reset_terminal_id {
+                state.terminal_seq.remove(&id);
+            }
             emit_tracked(state, &emit, EmitClass::Immediate, envelope, queued_at);
         }
         SchedulerCommand::ResetChatStream => {
             flush(state, FlushReason::Manual);
             state.chat_seq_by_message.clear();
             state.pending_chat_events.clear();
+        }
+        SchedulerCommand::ResetTerminalStream { terminal_id } => {
+            flush(state, FlushReason::Manual);
+            state.terminal_seq.remove(&terminal_id);
+            state
+                .pending_terminal
+                .retain(|pending| pending.terminal_id != terminal_id);
         }
         SchedulerCommand::Flush { reply } => {
             flush(state, FlushReason::Manual);
@@ -1083,6 +1101,12 @@ pub fn queue_terminal_output<R: Runtime>(
         terminal_id: terminal_id.to_string(),
         data,
         queued_at: Instant::now(),
+    });
+}
+
+pub fn reset_terminal_stream(terminal_id: &str) {
+    let _ = sender().send(SchedulerCommand::ResetTerminalStream {
+        terminal_id: terminal_id.to_string(),
     });
 }
 

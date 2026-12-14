@@ -223,6 +223,16 @@ pub struct ChangeAppliedPayload {
     pub file_paths: Vec<String>,
 }
 
+/// Payload for open-ephemeral-document event
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralDocPayload {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    #[serde(rename = "suggestedName")]
+    pub suggested_name: String,
+}
+
 /// Payload for command-execution-started event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandExecutionStartedPayload {

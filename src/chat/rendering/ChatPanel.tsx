@@ -6,7 +6,8 @@ import { AcpStoredTranscript } from '../../components/AcpConversation';
 import { storedTurns } from '../../utils/acpConversation';
 import { AcpConversationView } from '../../components/AcpConversation';
 import { useAcpConversation } from '../../hooks/useAcpConversation';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { listenSafe } from '../../services/tauriEvents';
 import { useTranslation } from 'react-i18next';
 import type { ChatMessage as ChatMessageType, ChatMode, ComposerMention, ImageAttachment, QueuedRequest, ResourceAttachment } from '../../types/chat';
 import type { UncommittedChange } from '../../types/uncommitted';
@@ -334,7 +335,9 @@ const ChatComposerIsland = React.memo<{
     setChatMode: (mode: ChatMode) => void;
     prefillRequest: QueuedRequest | null;
     onPrefillConsumed: () => void;
-}>(({ onSend, onStop, setSelectedModelId, setChatMode, prefillRequest, onPrefillConsumed }) => {
+    terminalSnippet: { id: number; text: string } | null;
+    onTerminalSnippetConsumed: () => void;
+}>(({ onSend, onStop, setSelectedModelId, setChatMode, prefillRequest, onPrefillConsumed, terminalSnippet, onTerminalSnippetConsumed }) => {
     const loading = useChatLoading();
     const models = useChatModels();
     const selectedModelId = useChatSelectedModelId();
@@ -354,6 +357,8 @@ const ChatComposerIsland = React.memo<{
             disabled={!canUseAi}
             prefillRequest={prefillRequest}
             onPrefillConsumed={onPrefillConsumed}
+            terminalSnippet={terminalSnippet}
+            onTerminalSnippetConsumed={onTerminalSnippetConsumed}
         />
     );
 });
@@ -385,6 +390,16 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
 }) => {
     const [activeTab, setActiveTab] = useState<'chat' | 'history'>('chat');
     const [composerPrefill, setComposerPrefill] = useState<QueuedRequest | null>(null);
+    const [terminalSnippet, setTerminalSnippet] = useState<{ id: number; text: string } | null>(null);
+
+    useEffect(() => {
+        return listenSafe<{ text?: string }>('terminal-to-chat', (event) => {
+            const raw = event.payload?.text?.trim();
+            if (!raw) return;
+            setActiveTab('chat');
+            setTerminalSnippet({ id: Date.now() + Math.random(), text: raw });
+        });
+    }, []);
     const {
         loadConversation,
         loadOlderMessages,
@@ -445,6 +460,7 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
     const handleApproveApprovalRequest = useCallback(() => respondToApprovalRequest(true), [respondToApprovalRequest]);
     const handleDenyApprovalRequest = useCallback(() => respondToApprovalRequest(false), [respondToApprovalRequest]);
     const handlePrefillConsumed = useCallback(() => setComposerPrefill(null), []);
+    const handleTerminalSnippetConsumed = useCallback(() => setTerminalSnippet(null), []);
 
     const headerActions = useMemo(
         () => <AcpAgentMenu workspaceRoot={workspaceRoot} onStarted={handleAgentStarted} />,
@@ -554,6 +570,8 @@ const ChatPanelComponent: React.FC<ChatPanelProps> = ({
                             setChatMode={setChatMode}
                             prefillRequest={composerPrefill}
                             onPrefillConsumed={handlePrefillConsumed}
+                            terminalSnippet={terminalSnippet}
+                            onTerminalSnippetConsumed={handleTerminalSnippetConsumed}
                         />
                     )}
                 </>

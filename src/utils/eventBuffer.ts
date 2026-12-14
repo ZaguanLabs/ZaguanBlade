@@ -17,6 +17,8 @@ export interface MessageChunk {
     type?: 'content' | 'reasoning';
 }
 
+const MAX_PENDING_CHUNKS = 256;
+
 export class EventBuffer<T> {
     private chunks: Map<number, BufferedChunk<T>>;
     private nextSeq: number;
@@ -59,17 +61,51 @@ export class EventBuffer<T> {
         }
 
         // Apply all sequential chunks starting from nextSeq
+        const drainSequential = () => {
+            while (this.chunks.has(this.nextSeq)) {
+                const chunk = this.chunks.get(this.nextSeq)!;
+                this.onApply(chunk.data, chunk.is_final, chunk.seq);
+                this.chunks.delete(this.nextSeq);
+                this.nextSeq++;
+
+                // If this was the final chunk, call completion callback
+                if (chunk.is_final && this.onComplete) {
+                    this.onComplete();
+                    this.clear();
+                    return;
+                }
+            }
+        };
+
+        drainSequential();
+
+        // Bound pending out-of-order buffer so a permanently lost sequence can
+        // never wedge a stream or grow memory unboundedly.
+        if (this.chunks.size > MAX_PENDING_CHUNKS) {
+            this.flushFromLowestPending();
+        }
+    }
+
+    /**
+     * Advance past an unrecoverable sequence gap to the lowest buffered chunk.
+     */
+    flushFromLowestPending(): void {
+        if (this.chunks.size === 0) return;
+        let lowestSeq = Infinity;
+        for (const key of this.chunks.keys()) {
+            if (key < lowestSeq) lowestSeq = key;
+        }
+        if (!Number.isFinite(lowestSeq)) return;
+        this.nextSeq = lowestSeq;
         while (this.chunks.has(this.nextSeq)) {
             const chunk = this.chunks.get(this.nextSeq)!;
             this.onApply(chunk.data, chunk.is_final, chunk.seq);
             this.chunks.delete(this.nextSeq);
             this.nextSeq++;
-
-            // If this was the final chunk, call completion callback
             if (chunk.is_final && this.onComplete) {
                 this.onComplete();
                 this.clear();
-                break;
+                return;
             }
         }
     }
@@ -207,13 +243,39 @@ export class MessageBuffer extends BufferManager<MessageChunk> {
 /** One sequence per mounted terminal. Ignore other PTYs before buffering:
  * their sequence zero may have been emitted before this terminal opened. */
 export class TerminalBuffer extends EventBuffer<string> {
-    constructor(private readonly terminalId: string, onOutput: (data: string) => void) {
+    private gapTimer: ReturnType<typeof setTimeout> | null = null;
+
+    constructor(
+        private readonly terminalId: string,
+        onOutput: (data: string) => void,
+        private readonly gapRecoveryMs = 50,
+    ) {
         super(onOutput);
     }
 
     addOutput(id: string, seq: number, data: string): boolean {
         if (id !== this.terminalId) return false;
         this.add(seq, data);
+        if (this.getPendingCount() === 0) {
+            this.cancelGapTimer();
+        } else if (this.gapRecoveryMs > 0 && this.gapTimer === null) {
+            this.gapTimer = setTimeout(() => {
+                this.gapTimer = null;
+                this.flushFromLowestPending();
+            }, this.gapRecoveryMs);
+        }
         return true;
+    }
+
+    override clear(): void {
+        this.cancelGapTimer();
+        super.clear();
+    }
+
+    private cancelGapTimer(): void {
+        if (this.gapTimer !== null) {
+            clearTimeout(this.gapTimer);
+            this.gapTimer = null;
+        }
     }
 }

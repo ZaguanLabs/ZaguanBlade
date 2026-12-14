@@ -32,7 +32,8 @@
     "exit": "Exit",
     "unknown": "Unknown",
     "pathPlaceholder": "/path/to/folder",
-    "outline": "Outline"
+    "outline": "Outline",
+    "stop": "Stop"
   },
   "editor": {
     "title": "Editor",
@@ -65,7 +66,11 @@
       "summary": "You have unsaved changes in {{count}} {{fileWord}}.",
       "question": "Save changes before quitting?",
       "overflowPlain": "...and {{count}} more",
-      "saveFailedSummary": "Your changes could not be saved before quitting."
+      "saveFailedSummary": "Your changes could not be saved before quitting.",
+      "questionCloseTabs": "Save changes before closing?",
+      "questionSwitchProject": "Save changes before switching projects?",
+      "saveFailedCloseTabs": "Your changes could not be saved before closing.",
+      "saveFailedSwitchProject": "Your changes could not be saved before switching projects."
     },
     "unsavedBadge": "Unsaved",
     "lineLocation": "Line {{line}}"
@@ -740,7 +745,9 @@
         "telegramParseFailed": "Failed to parse Telegram response: {{error}}",
         "invalidToken": "Invalid bot token",
         "missingBotDetails": "Telegram accepted the token but returned no bot details. Try again, or generate a new token with BotFather."
-      }
+      },
+      "showBotToken": "Show bot token",
+      "hideBotToken": "Hide bot token"
     },
     "integrations": {
       "title": "MCP / ACP",
@@ -1002,7 +1009,8 @@
   },
   "sidebar": {
     "loadingGit": "Loading Git...",
-    "loadingHistory": "Loading History..."
+    "loadingHistory": "Loading History...",
+    "loadingExplorer": "Loading explorer..."
   },
   "statusBar": {
     "noBranch": "no branch",
@@ -1353,7 +1361,11 @@
     "noCapturableWindows": "No capturable windows found.",
     "dragToSelectArea": "Drag to select an area",
     "screenshotAlt": "Screenshot",
-    "windowUnknown": "Unknown"
+    "windowUnknown": "Unknown",
+    "featureMenu": {
+      "captureSection": "Capture",
+      "attachSection": "Attach"
+    }
   },
   "pdf": {
     "loading": "Loading PDF...",
@@ -1461,7 +1473,7 @@
     "snapshotId": "ID: {{id}}..."
   },
   "storageSetup": {
-    "title": "Welcome to ZaguanBlade",
+    "title": "Welcome to Zaguán Blade",
     "description": "Choose how you want to store your conversation history for this project.",
     "changeLater": "You can change this later in Settings",
     "settingUp": "Setting up...",
@@ -1572,5 +1584,11 @@
     "catalog_other": "MCP: {{count}} tools in this turn (limit {{limit}})",
     "nonText_one": "The response includes one non-text content block. Open the full result to inspect it.",
     "nonText_other": "The response includes {{count}} non-text content blocks. Open the full result to inspect them."
+  },
+  "taskPanel": {
+    "statusCompleted": "Completed",
+    "statusInProgress": "In progress",
+    "statusPending": "Pending",
+    "taskRowLabel": "{{index}}. {{status}}: {{text}}"
   }
 }

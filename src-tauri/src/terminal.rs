@@ -1400,6 +1400,7 @@ pub fn resize_terminal(
 }
 
 pub fn kill_terminal(id: String, state: tauri::State<'_, TerminalManager>) -> Result<(), String> {
+    blade_event_scheduler::reset_terminal_stream(&id);
     state
         .pending_writes
         .lock()

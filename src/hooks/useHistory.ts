@@ -117,9 +117,12 @@ export function useHistory() {
                 if (isLocalActive) {
                     useLocal = true;
                 } else {
-                    const settings = await invoke<any>('load_project_settings', { projectPath: projectId });
-                    if (settings?.storage?.mode === 'local') {
-                        useLocal = true;
+                    const workspacePath = await invoke<string | null>('get_current_workspace').catch(() => null);
+                    if (workspacePath) {
+                        const settings = await invoke<any>('load_project_settings', { projectPath: workspacePath });
+                        if (settings?.storage?.mode === 'local') {
+                            useLocal = true;
+                        }
                     }
                 }
             } catch (e) {

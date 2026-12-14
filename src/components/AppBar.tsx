@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useId, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AlertTriangle, Minus, Square, X, Maximize2, ChevronDown, FileText, FolderOpen } from 'lucide-react';
@@ -63,7 +63,7 @@ export const AppBar: React.FC<AppBarProps> = ({
     const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
     const { t } = useTranslation();
     const { showMenu } = useContextMenu();
-    const appWindow = getCurrentWindow();
+    const appWindow = useMemo(() => getCurrentWindow(), []);
 
     useEffect(() => {
         const handleClickOutside = (e: MouseEvent) => {
@@ -92,19 +92,32 @@ export const AppBar: React.FC<AppBarProps> = ({
     }, []);
 
     useEffect(() => {
+        let disposed = false;
         let unlisten: (() => void) | undefined;
         const setupListener = async () => {
             const maximized = await appWindow.isMaximized();
+            if (disposed) return;
             setIsMaximized(maximized);
             const fullscreen = await appWindow.isFullscreen();
+            if (disposed) return;
             setIsFullscreen(fullscreen);
-            unlisten = await appWindow.onResized(async () => {
+            const dispose = await appWindow.onResized(async () => {
+                if (disposed) return;
                 setIsMaximized(await appWindow.isMaximized());
+                if (disposed) return;
                 setIsFullscreen(await appWindow.isFullscreen());
             });
+            if (disposed) {
+                dispose();
+                return;
+            }
+            unlisten = dispose;
         };
-        setupListener();
-        return () => { if (unlisten) unlisten(); };
+        void setupListener();
+        return () => {
+            disposed = true;
+            if (unlisten) unlisten();
+        };
     }, [appWindow]);
 
     useEffect(() => {

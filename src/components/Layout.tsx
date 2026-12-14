@@ -11,7 +11,7 @@ import { AppBar } from './AppBar';
 import { Clock, GitBranch, Settings } from 'lucide-react';
 import { SettingsModalLazy } from './SettingsModalLazy';
 import { StatusBar } from './layout/StatusBar';
-import { ShutdownDialogs } from './layout/ShutdownDialogs';
+import { ShutdownDialogs, type UnsavedPromptContext } from './layout/ShutdownDialogs';
 import { useStartupBootstrap } from '../contexts/StartupBootstrapContext';
 import { EditorProvider, useEditorActions } from '../contexts/EditorContext';
 import { useUncommittedChanges } from '../hooks/useUncommittedChanges';
@@ -27,7 +27,6 @@ import { readDebugFlag, readDebugSurfaceFlag } from '../utils/debugFlags';
 import { useSymbolsIndexStatus } from '../hooks/useSymbolsIndexStatus';
 import type { ChatMessage, ModelInfo } from '../types/chat';
 import type { BackendSettings } from '../types/settings';
-import type { IndexHealthSnapshot } from '../types/blade';
 import type { UncommittedChange } from '../types/uncommitted';
 import { recordDebugPerf } from '../utils/debugPerf';
 import {
@@ -65,11 +64,13 @@ type FileChangesDetectedPayload = {
 interface ShutdownPromptState {
     files: string[];
     overflowCount: number;
+    context?: UnsavedPromptContext;
     resolve: (decision: ShutdownDecision) => void;
 }
 
 interface ShutdownSaveErrorState {
     message: string;
+    context?: UnsavedPromptContext;
     resolve: () => void;
 }
 
@@ -424,7 +425,7 @@ function useWarmupForLayout(...args: Parameters<typeof useWarmup>) {
 const AppLayoutInner: React.FC = () => {
     recordDebugPerf('Layout.render');
     const { t } = useTranslation();
-    const appWindow = getCurrentWindow();
+    const appWindow = useMemo(() => getCurrentWindow(), []);
     const { bootstrap } = useStartupBootstrap();
     const disableTerminalSurface = useMemo(() => readDebugSurfaceFlag('disableTerminal'), []);
     const disableEditorSurface = useMemo(() => readDebugSurfaceFlag('disableEditor'), []);
@@ -446,7 +447,6 @@ const AppLayoutInner: React.FC = () => {
     const [autoApproveRunCommands, setAutoApproveRunCommands] = useState<boolean>(
         () => bootstrap?.auto_approve_run_commands ?? false,
     );
-    const [indexHealth, setIndexHealth] = useState<IndexHealthSnapshot | null>(null);
     const isGitSidebarVisible = isSidebarOpen && activeSidebar === 'git';
 
     useEffect(() => {
@@ -460,17 +460,30 @@ const AppLayoutInner: React.FC = () => {
     const [isFullscreen, setIsFullscreen] = useState(false);
 
     useEffect(() => {
+        let disposed = false;
         let unlisten: (() => void) | undefined;
         const setupListener = async () => {
-            setIsMaximized(await appWindow.isMaximized());
-            setIsFullscreen(await appWindow.isFullscreen());
-            unlisten = await appWindow.onResized(async () => {
+            const maximized = await appWindow.isMaximized();
+            if (disposed) return;
+            setIsMaximized(maximized);
+            const fullscreen = await appWindow.isFullscreen();
+            if (disposed) return;
+            setIsFullscreen(fullscreen);
+            const dispose = await appWindow.onResized(async () => {
+                if (disposed) return;
                 setIsMaximized(await appWindow.isMaximized());
+                if (disposed) return;
                 setIsFullscreen(await appWindow.isFullscreen());
             });
+            if (disposed) {
+                dispose();
+                return;
+            }
+            unlisten = dispose;
         };
-        setupListener();
+        void setupListener();
         return () => {
+            disposed = true;
             if (unlisten) unlisten();
         };
     }, [appWindow]);
@@ -562,8 +575,18 @@ const AppLayoutInner: React.FC = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    const beforeCloseTabsRef = useRef<((tabsToClose: Tab[]) => Promise<boolean>) | null>(null);
+    const tabManagerOptions = useMemo(() => ({
+        ...initialTabState,
+        beforeCloseTabs: (tabsToClose: Tab[]) => (
+            beforeCloseTabsRef.current
+                ? beforeCloseTabsRef.current(tabsToClose)
+                : Promise.resolve(true)
+        ),
+    }), [initialTabState]);
+
     // Tab management (CRUD, history, keyboard shortcuts, backend sync)
-    const tabManager = useTabManagerForLayout(uncommittedChanges, initialTabState);
+    const tabManager = useTabManagerForLayout(uncommittedChanges, tabManagerOptions);
     const {
         tabs, setTabs, activeTabId, setActiveTabId, activeTab, activeFilename,
         aiEditedFilePaths, setAiEditedFilePaths,
@@ -604,9 +627,9 @@ const AppLayoutInner: React.FC = () => {
         hasUnreadAiEdit: Boolean(tab.path && unseenAiEditedFilePaths.has(tab.path)),
     })), [tabs, tabDirtyStates, uncommittedChanges, aiEditedFilePaths, unseenAiEditedFilePaths]);
 
-    const requestShutdownDecision = useCallback((files: string[], overflowCount: number) => (
+    const requestShutdownDecision = useCallback((files: string[], overflowCount: number, context: UnsavedPromptContext = 'quit') => (
         new Promise<ShutdownDecision>((resolve) => {
-            setShutdownPrompt({ files, overflowCount, resolve });
+            setShutdownPrompt({ files, overflowCount, context, resolve });
         })
     ), []);
 
@@ -676,9 +699,9 @@ const AppLayoutInner: React.FC = () => {
         };
     }, [setTabs, tabs]);
 
-    const requestShutdownSaveErrorAck = useCallback((message: string) => (
+    const requestShutdownSaveErrorAck = useCallback((message: string, context: UnsavedPromptContext = 'quit') => (
         new Promise<void>((resolve) => {
-            setShutdownSaveError({ message, resolve });
+            setShutdownSaveError({ message, context, resolve });
         })
     ), []);
 
@@ -905,7 +928,7 @@ const AppLayoutInner: React.FC = () => {
         () => bootstrap?.core_state.workspace.path ?? null,
     );
     const { status: symbolsIndexStatus } = useSymbolsIndexStatus(workspacePath, true);
-    useEffect(() => { setIndexHealth(symbolsIndexStatus?.health ?? null); }, [symbolsIndexStatus]);
+    const indexHealth = symbolsIndexStatus?.health ?? null;
     const [projectId, setProjectId] = useState<string | null>(
         () => bootstrap?.core_state.workspace.project_id ?? null,
     );
@@ -1102,23 +1125,29 @@ const AppLayoutInner: React.FC = () => {
         ? findMatchingChange(activeTab.path, uncommittedChanges)
         : undefined;
 
-    const handleBeforeShutdown = useCallback(async () => {
-        const activeSnapshot = activeContentSnapshotRef.current?.();
-        let registryForShutdown = editorBufferRegistryRef.current;
+    const confirmUnsavedChangesForTabs = useCallback(async (
+        targetTabs: Tab[],
+        context: UnsavedPromptContext,
+    ): Promise<boolean> => {
+        let registryForCheck = editorBufferRegistryRef.current;
 
-        if (activeSnapshot) {
-            registryForShutdown = applyEditorContentSnapshot(registryForShutdown, activeSnapshot);
-        }
-
+        // Apply debounced pending tab state first so the live active editor
+        // snapshot always wins for the active file.
         const pending = pendingTabContentStateRef.current;
         if (pending) {
-            registryForShutdown = applyEditorContentSnapshot(registryForShutdown, pending.state);
+            registryForCheck = applyEditorContentSnapshot(registryForCheck, pending.state);
         }
-        editorBufferRegistryRef.current = registryForShutdown;
 
+        const activeSnapshot = activeContentSnapshotRef.current?.();
+        if (activeSnapshot) {
+            registryForCheck = applyEditorContentSnapshot(registryForCheck, activeSnapshot);
+        }
+        editorBufferRegistryRef.current = registryForCheck;
+
+        const targetFileTabs = targetTabs.filter(tab => tab.type === 'file');
         const dirtySaveCandidates = getOpenDirtyEditorSaveCandidatesFromMirrors(
-            registryForShutdown,
-            tabs.filter(tab => tab.type === 'file'),
+            registryForCheck,
+            targetFileTabs,
         );
 
         if (dirtySaveCandidates.length === 0) {
@@ -1127,10 +1156,14 @@ const AppLayoutInner: React.FC = () => {
 
         const filesForPrompt = getDirtyEditorSaveCandidateDisplayNames(
             dirtySaveCandidates.slice(0, 5),
-            tabs.filter(tab => tab.type === 'file'),
+            targetFileTabs,
             t('editor.untitled'),
         );
-        const decision = await requestShutdownDecision(filesForPrompt, Math.max(0, dirtySaveCandidates.length - filesForPrompt.length));
+        const decision = await requestShutdownDecision(
+            filesForPrompt,
+            Math.max(0, dirtySaveCandidates.length - filesForPrompt.length),
+            context,
+        );
 
         if (decision === 'cancel') {
             return false;
@@ -1149,19 +1182,46 @@ const AppLayoutInner: React.FC = () => {
                 editorBufferRegistryRef.current,
                 dirtySaveCandidates,
             );
-            pendingTabContentStateRef.current = null;
-            if (pendingTabContentTimerRef.current) {
-                clearTimeout(pendingTabContentTimerRef.current);
-                pendingTabContentTimerRef.current = null;
+            const savedPaths = new Set(dirtySaveCandidates.map(c => normalizeEditorPath(c.path)));
+            const savedDraftByPath = new Map(dirtySaveCandidates.map(c => [normalizeEditorPath(c.path), c.draft]));
+            setTabs(prev => prev.map(tab => {
+                if (tab.type !== 'file' || !tab.path) return tab;
+                const norm = normalizeEditorPath(tab.path);
+                if (!savedPaths.has(norm)) return tab;
+                return {
+                    ...tab,
+                    savedContent: savedDraftByPath.get(norm) ?? tab.savedContent,
+                    draftContent: undefined,
+                    isDirty: false,
+                    isDeletedOnDisk: false,
+                };
+            }));
+            if (pendingTabContentStateRef.current?.state.filePath
+                && savedPaths.has(normalizeEditorPath(pendingTabContentStateRef.current.state.filePath))) {
+                pendingTabContentStateRef.current = null;
+                if (pendingTabContentTimerRef.current) {
+                    clearTimeout(pendingTabContentTimerRef.current);
+                    pendingTabContentTimerRef.current = null;
+                }
             }
             return true;
         } catch (error) {
-            console.error('[Layout] Failed to save dirty files before shutdown:', error);
+            console.error('[Layout] Failed to save dirty files:', error);
             const errorMessage = error instanceof Error ? error.message : String(error);
-            await requestShutdownSaveErrorAck(errorMessage);
+            await requestShutdownSaveErrorAck(errorMessage, context);
             return false;
         }
-    }, [requestShutdownDecision, requestShutdownSaveErrorAck, t, tabs]);
+    }, [requestShutdownDecision, requestShutdownSaveErrorAck, setTabs, t]);
+
+    beforeCloseTabsRef.current = useCallback(
+        (tabsToClose: Tab[]) => confirmUnsavedChangesForTabs(tabsToClose, 'closeTabs'),
+        [confirmUnsavedChangesForTabs],
+    );
+
+    const handleBeforeShutdown = useCallback(
+        () => confirmUnsavedChangesForTabs(tabs, 'quit'),
+        [confirmUnsavedChangesForTabs, tabs],
+    );
 
     // Project state persistence
     const { loaded: stateLoaded, isClosing, saveState } = useProjectStateForLayout({
@@ -1187,6 +1247,10 @@ const AppLayoutInner: React.FC = () => {
             setIsSidebarOpen(true);
             return;
         }
+        const canSwitch = await confirmUnsavedChangesForTabs(tabs, 'switchProject');
+        if (!canSwitch) {
+            return;
+        }
         // Save before changing the backend workspace and its pending AI edits.
         await saveState();
         await invoke('open_workspace', { path: selected });
@@ -1203,7 +1267,7 @@ const AppLayoutInner: React.FC = () => {
         setActiveSidebar('explorer');
         setIsSidebarOpen(true);
         setProjectId(await invoke<string | null>('get_project_id', { workspacePath: selected }));
-    }, [saveState, setActiveTabId, setTabs, workspacePath]);
+    }, [confirmUnsavedChangesForTabs, saveState, setActiveTabId, setTabs, tabs, workspacePath]);
 
     const handleOpenProject = useCallback(async () => {
         try {

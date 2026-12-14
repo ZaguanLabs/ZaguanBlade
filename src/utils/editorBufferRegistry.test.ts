@@ -797,6 +797,24 @@ test('getEditorInitialContentConfig does not load dirty non-markdown file', () =
     });
 });
 
+test('getEditorInitialContentConfig preserves draftContent for dirty non-markdown file', () => {
+    assert.deepEqual(getEditorInitialContentConfig({
+        activeFile: 'src/file.ts',
+        savedContent: 'saved',
+        draftContent: 'unsaved draft',
+        isDirty: true,
+        isMarkdownFile: false,
+        isFileSwitch: true,
+    }), {
+        content: 'unsaved draft',
+        baselineContent: 'saved',
+        shouldLoad: false,
+        resetHistory: false,
+        reason: null,
+        awaitingInitialSync: false,
+    });
+});
+
 test('getEditorInitialContentConfig awaits initial sync when no saved content for non-markdown', () => {
     assert.deepEqual(getEditorInitialContentConfig({
         activeFile: 'src/file.ts',

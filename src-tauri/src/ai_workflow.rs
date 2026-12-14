@@ -1057,10 +1057,6 @@ impl AiWorkflow {
                     _ => format!("Execute tool: {}", call.function.name),
                 };
 
-                file_results.push((
-                    call.clone(),
-                    tools::ToolResult::ok(format!("Action proposed: {}", description)),
-                ));
                 confirms.push(PendingConfirm {
                     call: call.clone(),
                     tool_name: call.function.name.clone(),

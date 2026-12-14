@@ -825,37 +825,57 @@ fn approve_tool<R: Runtime>(approved: bool, app_handle: tauri::AppHandle<R>) {
                 // Results will be submitted via submit_command_result command
                 // Don't add to file_results here - wait for terminal completion
 
-                // 2. Execute confirmed generic tools
-                for conf in batch.confirms.clone() {
-                    if !batch.file_results.iter().any(|(c, _)| c.id == conf.call.id) {
-                        let active_file = state.active_file.lock().unwrap().clone();
-                        let open_files = state.open_files.lock().unwrap().clone();
-                        let cursor_line = *state.cursor_line.lock().unwrap();
-                        let cursor_column = *state.cursor_column.lock().unwrap();
-                        let selection_start_line = *state.selection_start_line.lock().unwrap();
-                        let selection_end_line = *state.selection_end_line.lock().unwrap();
+                // 2. Collect confirmed generic tools to execute outside the pending_batch lock
+                // so concurrent stop_generation / inspection calls are never blocked.
+                let pending_confirms_to_run: Vec<_> = batch
+                    .confirms
+                    .iter()
+                    .filter(|conf| !batch.file_results.iter().any(|(c, _)| c.id == conf.call.id))
+                    .cloned()
+                    .collect();
 
-                        let context = crate::tool_execution::ToolExecutionContext::new(
-                            ws_root.clone(),
-                            active_file,
-                            open_files,
-                            0,
-                            cursor_line,
-                            cursor_column,
-                            selection_start_line,
-                            selection_end_line,
-                            Some(app_handle.clone()),
-                        );
+                drop(batch_guard);
 
-                        let res = crate::tool_execution::execute_tool_with_context(
-                            &context,
-                            &conf.call.function.name,
-                            &conf.call.function.arguments,
-                        );
-                        if res.success {
-                            crate::blade_event_scheduler::queue_refresh_explorer(&app_handle);
+                let mut confirm_results = Vec::with_capacity(pending_confirms_to_run.len());
+                for conf in pending_confirms_to_run {
+                    let active_file = state.active_file.lock().unwrap().clone();
+                    let open_files = state.open_files.lock().unwrap().clone();
+                    let cursor_line = *state.cursor_line.lock().unwrap();
+                    let cursor_column = *state.cursor_column.lock().unwrap();
+                    let selection_start_line = *state.selection_start_line.lock().unwrap();
+                    let selection_end_line = *state.selection_end_line.lock().unwrap();
+
+                    let context = crate::tool_execution::ToolExecutionContext::new(
+                        ws_root.clone(),
+                        active_file,
+                        open_files,
+                        0,
+                        cursor_line,
+                        cursor_column,
+                        selection_start_line,
+                        selection_end_line,
+                        Some(app_handle.clone()),
+                    );
+
+                    let res = crate::tool_execution::execute_tool_with_context(
+                        &context,
+                        &conf.call.function.name,
+                        &conf.call.function.arguments,
+                    );
+                    if res.success {
+                        crate::blade_event_scheduler::queue_refresh_explorer(&app_handle);
+                    }
+                    confirm_results.push((conf.call, res));
+                }
+
+                if !confirm_results.is_empty() {
+                    let mut batch_guard = state.pending_batch.lock().unwrap();
+                    if let Some(batch) = batch_guard.as_mut() {
+                        for (call, res) in confirm_results {
+                            if !batch.file_results.iter().any(|(c, _)| c.id == call.id) {
+                                batch.file_results.push((call, res));
+                            }
                         }
-                        batch.file_results.push((conf.call.clone(), res));
                     }
                 }
             } else {

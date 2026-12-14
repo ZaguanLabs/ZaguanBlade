@@ -106,18 +106,19 @@ export function useLayoutEvents({
             setActiveTabId(prev => prev ?? tabId);
         }));
 
-        unlistenPromises.push(listen<{ id: string; title: string; content: string; suggestedName: string }>('open-ephemeral-document', (event) => {
+        unlistenPromises.push(listen<{ id: string; title: string; content: string; suggestedName?: string; suggested_name?: string }>('open-ephemeral-document', (event) => {
+            const suggestedName = event.payload.suggestedName ?? event.payload.suggested_name;
             console.debug('[LAYOUT] 📥 Received open-ephemeral-document event:', {
                 id: event.payload.id,
                 title: event.payload.title,
                 contentLength: event.payload.content.length,
-                suggestedName: event.payload.suggestedName
+                suggestedName,
             });
 
             // Clear research progress when result arrives
             setResearchProgress(null);
 
-            const { id, title, content, suggestedName } = event.payload;
+            const { id, title, content } = event.payload;
 
             setTabs(prev => {
                 const existingTab = prev.find(t => t.id === id);
