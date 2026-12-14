@@ -70,18 +70,28 @@ fn resolve_change_for_file_path(state: &AppState, file_path: &str) -> Option<Unc
         .find(|change| !change.unified_diff.trim().is_empty())
 }
 
-fn refresh_tracked_change(
-    state: &AppState,
-    change: UncommittedChange,
-) -> Option<UncommittedChange> {
-    let history_service = state.history_service().ok()?;
-    let base_content = history_service
-        .get_snapshot_content(&change.snapshot_id)
-        .ok()?;
-    let new_content = fs::read_to_string(&change.file_path).ok()?;
+enum RefreshOutcome {
+    Updated(UncommittedChange),
+    RevertedToBase,
+    Unavailable,
+}
+
+fn refresh_tracked_change(state: &AppState, change: UncommittedChange) -> RefreshOutcome {
+    let Ok(history_service) = state.history_service() else {
+        return RefreshOutcome::Unavailable;
+    };
+    let Ok(base_content) = history_service.get_snapshot_content(&change.snapshot_id) else {
+        return RefreshOutcome::Unavailable;
+    };
+    let Ok(new_content) = fs::read_to_string(&change.file_path) else {
+        return RefreshOutcome::Unavailable;
+    };
     let current_modified_ms = crate::uncommitted_changes::file_modified_ms(&change.file_path);
 
-    refresh_change_from_contents(change, &base_content, &new_content, current_modified_ms)
+    match refresh_change_from_contents(change, &base_content, &new_content, current_modified_ms) {
+        Some(updated) => RefreshOutcome::Updated(updated),
+        None => RefreshOutcome::RevertedToBase,
+    }
 }
 
 fn workspace_relative_supported_index_path(
@@ -136,9 +146,16 @@ fn schedule_symbol_index_refresh_for_paths(
                 continue;
             }
 
-            if let Err(error) = service.index_file(&index_path) {
+            if path.exists() {
+                if let Err(error) = service.index_file(&index_path) {
+                    eprintln!(
+                        "[UNCOMMITTED] Failed to refresh symbol index for {} after {}: {}",
+                        index_path, reason, error
+                    );
+                }
+            } else if let Err(error) = service.remove_file(&index_path) {
                 eprintln!(
-                    "[UNCOMMITTED] Failed to refresh symbol index for {} after {}: {}",
+                    "[UNCOMMITTED] Failed to remove deleted {} from symbol index after {}: {}",
                     index_path, reason, error
                 );
             }
@@ -174,70 +191,99 @@ pub async fn get_uncommitted_changes(
             return Ok(existing);
         }
 
-        let mut refreshed = Vec::with_capacity(existing.len());
-        let mut changed_any = false;
-
-        for mut change in existing {
+        for change in existing {
+            let expected_id = change.id.clone();
+            let expected_snapshot_id = change.snapshot_id.clone();
+            let expected_timestamp = change.timestamp;
             let current_modified_ms =
                 crate::uncommitted_changes::file_modified_ms(&change.file_path);
             let snapshot = history_service.get_snapshot_content(&change.snapshot_id);
             let current = fs::read_to_string(&change.file_path);
 
             if let (Ok(base_content), Ok(new_content)) = (snapshot, current) {
-                let refreshed_change = refresh_change_from_contents(
+                match refresh_change_from_contents(
                     change.clone(),
                     &base_content,
                     &new_content,
                     current_modified_ms,
-                );
-
-                let Some(next_change) = refreshed_change else {
-                    changed_any = true;
-                    continue;
-                };
-
-                if change.unified_diff != next_change.unified_diff
-                    || change.added_lines != next_change.added_lines
-                    || change.removed_lines != next_change.removed_lines
-                    || change.file_modified_ms != next_change.file_modified_ms
-                {
-                    changed_any = true;
+                ) {
+                    None => {
+                        state.uncommitted_changes.remove_if_unchanged(
+                            &expected_id,
+                            &expected_snapshot_id,
+                            expected_timestamp,
+                        );
+                    }
+                    Some(next_change) => {
+                        let changed = change.unified_diff != next_change.unified_diff
+                            || change.added_lines != next_change.added_lines
+                            || change.removed_lines != next_change.removed_lines
+                            || change.file_modified_ms != next_change.file_modified_ms;
+                        if changed {
+                            state.uncommitted_changes.update_if_unchanged(
+                                &expected_id,
+                                &expected_snapshot_id,
+                                expected_timestamp,
+                                next_change,
+                            );
+                        }
+                    }
                 }
-
-                change = next_change;
             }
-
-            refreshed.push(change);
         }
 
-        if changed_any {
-            state.uncommitted_changes.replace_all(refreshed.clone());
-        }
-
-        Ok(refreshed)
+        Ok(state.uncommitted_changes.get_all())
     })
     .await
     .map_err(|e| format!("get uncommitted changes task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_uncommitted_change_for_file(
-    state: State<'_, AppState>,
+pub async fn get_uncommitted_change_for_file(
+    _state: State<'_, AppState>,
+    app: AppHandle,
     file_path: String,
-) -> Option<UncommittedChange> {
-    let app_state = state.inner();
-    let resolved = resolve_change_for_file_path(app_state, &file_path)?;
-    let refreshed = refresh_tracked_change(app_state, resolved.clone());
-    match refreshed {
-        Some(change) => {
-            state.uncommitted_changes.track(change.clone());
-            Some(change)
+) -> Result<Option<UncommittedChange>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let app_state = state.inner();
+        let Some(resolved) = resolve_change_for_file_path(app_state, &file_path) else {
+            return Ok(None);
+        };
+        let expected_id = resolved.id.clone();
+        let expected_snapshot_id = resolved.snapshot_id.clone();
+        let expected_timestamp = resolved.timestamp;
+        match refresh_tracked_change(app_state, resolved.clone()) {
+            RefreshOutcome::Updated(change) => {
+                if state.uncommitted_changes.update_if_unchanged(
+                    &expected_id,
+                    &expected_snapshot_id,
+                    expected_timestamp,
+                    change.clone(),
+                ) {
+                    Ok(Some(change))
+                } else {
+                    Ok(resolve_change_for_file_path(app_state, &file_path))
+                }
+            }
+            RefreshOutcome::RevertedToBase => {
+                state.uncommitted_changes.remove_if_unchanged(
+                    &expected_id,
+                    &expected_snapshot_id,
+                    expected_timestamp,
+                );
+                Ok(None)
+            }
+            RefreshOutcome::Unavailable => {
+                // Keep the tracked change intact when the file or snapshot
+                // temporarily cannot be read (deleted/non-UTF-8/IO error) so it
+                // is never silently accepted and lost.
+                Ok(Some(resolved))
+            }
         }
-        None => {
-            state.uncommitted_changes.accept(&resolved.id);
-            None
-        }
-    }
+    })
+    .await
+    .map_err(|e| format!("get uncommitted change task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -331,14 +377,20 @@ pub async fn reject_all_changes(
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let history_service = state.history_service()?;
-        let changes = state
+        let (reverted, errors) = state
             .uncommitted_changes
-            .reject_all(history_service.as_ref())?;
-        for change in &changes {
+            .reject_all_partial(history_service.as_ref());
+        // Always sync and refresh every successfully reverted file, even if a
+        // subset failed, so disk, DocumentService, and LanguageService stay aligned.
+        for change in &reverted {
             crate::file_state_sync::sync_from_disk_after_write(&app, &change.file_path);
         }
-        schedule_symbol_index_refresh_for_changes(&app, &changes, "reject all");
-        Ok(changes)
+        schedule_symbol_index_refresh_for_changes(&app, &reverted, "reject all");
+        if errors.is_empty() {
+            Ok(reverted)
+        } else {
+            Err(format!("Some reverts failed: {}", errors.join(", ")))
+        }
     })
     .await
     .map_err(|e| format!("reject all changes task failed: {}", e))?

@@ -63,6 +63,7 @@ pub async fn graceful_shutdown_with_state(
     }
 
     crate::commands::chat::graceful_close_active_chat_session(state.inner()).await;
+    crate::commands::acp::end_agent_session_unless(&app_handle, None).await;
     if let Err(err) = crate::commands::chat::save_active_conversation_delta(&app_handle).await {
         eprintln!(
             "[Backend] Failed to save active conversation during shutdown: {}",
@@ -72,12 +73,13 @@ pub async fn graceful_shutdown_with_state(
     state.drain_artifact_tasks().await;
     state.ws_connection.disconnect().await;
 
-    // Kill any lingering background AI commands so they don't outlive the app.
+    // Kill any lingering interactive terminals, blocking commands, and background
+    // AI commands so they don't outlive the app.
     {
         use tauri::Manager;
         app_handle
             .state::<crate::terminal::TerminalManager>()
-            .terminate_all_bg_jobs();
+            .terminate_all();
     }
 
     app_handle.exit(0);

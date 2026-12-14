@@ -507,10 +507,14 @@ pub fn stop_generation(state: State<'_, AppState>, app_handle: tauri::AppHandle)
     // and chat-done so late chunks cannot resurrect the stopped stream.
     crate::blade_event_scheduler::flush_now();
 
-    // Cancel all executing commands and emit events immediately
-    let mut executing = state.executing_commands.lock().unwrap();
-    for (call_id, cancel_flag) in executing.drain() {
-        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Cancel all executing commands (actively killing child processes so silent
+    // commands unblock immediately) and emit events.
+    let cancelled_handles: Vec<(String, std::sync::Arc<crate::terminal::ExecutingCommandHandle>)> = {
+        let mut executing = state.executing_commands.lock().unwrap();
+        executing.drain().collect()
+    };
+    for (call_id, handle) in cancelled_handles {
+        handle.cancel();
         eprintln!("[STOP] Cancelled executing command: {}", call_id);
 
         // Emit tool-execution-completed event immediately so UI updates

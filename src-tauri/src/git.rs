@@ -169,6 +169,113 @@ fn build_openai_compat_commit_message_body(model_name: &str, prompt: &str) -> se
     })
 }
 
+enum PorcelainRecord<'a> {
+    Header(&'a str),
+    Ordinary {
+        xy: &'a str,
+        path: &'a str,
+    },
+    Renamed {
+        xy: &'a str,
+        new_path: &'a str,
+        old_path: &'a str,
+    },
+    Unmerged {
+        xy: &'a str,
+        path: &'a str,
+    },
+    Untracked(&'a str),
+}
+
+/// Parses `git status --porcelain=v2 -uall --branch -z` (NUL-terminated,
+/// unquoted) as well as newline-terminated porcelain v2 output (for legacy
+/// test fixtures). Fixed field counts ensure filenames containing spaces,
+/// tabs, or non-ASCII UTF-8 bytes are never truncated or mangled.
+fn parse_porcelain_v2_records(output: &str) -> Vec<PorcelainRecord<'_>> {
+    let nul_delimited = output.contains('\0');
+    let mut records = Vec::new();
+    let mut iter: Box<dyn Iterator<Item = &str> + '_> = if nul_delimited {
+        Box::new(output.split('\0').filter(|entry| !entry.is_empty()))
+    } else {
+        Box::new(
+            output
+                .lines()
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .filter(|line| !line.is_empty()),
+        )
+    };
+
+    while let Some(entry) = iter.next() {
+        if let Some(rest) = entry.strip_prefix("# ") {
+            records.push(PorcelainRecord::Header(rest));
+            continue;
+        }
+
+        if let Some(rest) = entry.strip_prefix("1 ") {
+            // Format: 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let mut parts = rest.splitn(8, ' ');
+            let Some(xy) = parts.next() else {
+                continue;
+            };
+            let Some(path) = parts.nth(6) else {
+                continue;
+            };
+            records.push(PorcelainRecord::Ordinary { xy, path });
+            continue;
+        }
+
+        if let Some(rest) = entry.strip_prefix("2 ") {
+            // Format (-z):      2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0
+            // Format (newline): 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>
+            let mut parts = rest.splitn(9, ' ');
+            let Some(xy) = parts.next() else {
+                continue;
+            };
+            let Some(path_field) = parts.nth(7) else {
+                continue;
+            };
+            let (new_path, old_path) = if nul_delimited {
+                let Some(orig_path) = iter.next() else {
+                    continue;
+                };
+                (path_field, orig_path)
+            } else if let Some((new_p, old_p)) = path_field.split_once('\t') {
+                (new_p, old_p)
+            } else {
+                let mut ws = path_field.rsplitn(2, ' ');
+                let old_p = ws.next().unwrap_or("");
+                let new_p = ws.next().unwrap_or(path_field);
+                (new_p, old_p)
+            };
+            records.push(PorcelainRecord::Renamed {
+                xy,
+                new_path,
+                old_path,
+            });
+            continue;
+        }
+
+        if let Some(rest) = entry.strip_prefix("u ") {
+            // Format: u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let mut parts = rest.splitn(10, ' ');
+            let Some(xy) = parts.next() else {
+                continue;
+            };
+            let Some(path) = parts.nth(8) else {
+                continue;
+            };
+            records.push(PorcelainRecord::Unmerged { xy, path });
+            continue;
+        }
+
+        if let Some(rest) = entry.strip_prefix("? ") {
+            records.push(PorcelainRecord::Untracked(rest));
+        }
+    }
+
+    records
+}
+
 fn parse_git_status(output: &str) -> GitStatusSummary {
     let mut summary = GitStatusSummary {
         is_repo: true,
@@ -185,104 +292,54 @@ fn parse_git_status(output: &str) -> GitStatusSummary {
         dirty: false,
     };
 
-    for line in output.lines() {
-        if let Some(rest) = line.strip_prefix("# ") {
-            if let Some(head) = rest.strip_prefix("branch.head ") {
-                let head = head.trim();
-                if head != "(detached)" && head != "(unknown)" {
-                    summary.branch = Some(head.to_string());
+    for record in parse_porcelain_v2_records(output) {
+        match record {
+            PorcelainRecord::Header(rest) => {
+                if let Some(head) = rest.strip_prefix("branch.head ") {
+                    let head = head.trim();
+                    if head != "(detached)" && head != "(unknown)" {
+                        summary.branch = Some(head.to_string());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if rest.strip_prefix("branch.upstream ").is_some() {
-                summary.has_upstream = true;
-                continue;
-            }
-            if let Some(ab) = rest.strip_prefix("branch.ab ") {
-                let parts: Vec<&str> = ab.split_whitespace().collect();
-                for part in parts {
-                    if let Some(ahead) = part.strip_prefix('+') {
-                        summary.ahead = ahead.parse::<u32>().unwrap_or(0);
-                    } else if let Some(behind) = part.strip_prefix('-') {
-                        summary.behind = behind.parse::<u32>().unwrap_or(0);
+                if rest.strip_prefix("branch.upstream ").is_some() {
+                    summary.has_upstream = true;
+                    continue;
+                }
+                if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                    for part in ab.split_whitespace() {
+                        if let Some(ahead) = part.strip_prefix('+') {
+                            summary.ahead = ahead.parse::<u32>().unwrap_or(0);
+                        } else if let Some(behind) = part.strip_prefix('-') {
+                            summary.behind = behind.parse::<u32>().unwrap_or(0);
+                        }
                     }
                 }
-                continue;
             }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("1 ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
+            PorcelainRecord::Ordinary { xy, path }
+            | PorcelainRecord::Renamed {
+                xy, new_path: path, ..
             }
-            let xy = parts[0];
-            let path = parts.last().unwrap_or(&"");
-            if is_local_git_status_excluded_path(path) {
-                continue;
+            | PorcelainRecord::Unmerged { xy, path } => {
+                if is_local_git_status_excluded_path(path) {
+                    continue;
+                }
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                if x != '.' {
+                    summary.staged_count += 1;
+                }
+                if y != '.' {
+                    summary.unstaged_count += 1;
+                }
             }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            if x != '.' {
-                summary.staged_count += 1;
+            PorcelainRecord::Untracked(path) => {
+                if is_local_git_status_excluded_path(path) {
+                    continue;
+                }
+                summary.untracked_count += 1;
             }
-            if y != '.' {
-                summary.unstaged_count += 1;
-            }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("2 ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let xy = parts[0];
-            let new_path = parts.get(parts.len().saturating_sub(2)).unwrap_or(&"");
-            if is_local_git_status_excluded_path(new_path) {
-                continue;
-            }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            if x != '.' {
-                summary.staged_count += 1;
-            }
-            if y != '.' {
-                summary.unstaged_count += 1;
-            }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("u ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let xy = parts[0];
-            let path = parts.last().unwrap_or(&"");
-            if is_local_git_status_excluded_path(path) {
-                continue;
-            }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            if x != '.' {
-                summary.staged_count += 1;
-            }
-            if y != '.' {
-                summary.unstaged_count += 1;
-            }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("? ") {
-            if is_local_git_status_excluded_path(rest.trim()) {
-                continue;
-            }
-            summary.untracked_count += 1;
         }
     }
 
@@ -293,12 +350,11 @@ fn parse_git_status(output: &str) -> GitStatusSummary {
 }
 
 fn status_has_conflicts(output: &str) -> bool {
-    output.lines().any(|line| {
-        let Some(rest) = line.strip_prefix("u ") else {
-            return false;
-        };
-        let path = rest.split_whitespace().last().unwrap_or("");
-        !is_local_git_status_excluded_path(path)
+    parse_porcelain_v2_records(output).into_iter().any(|record| {
+        matches!(
+            record,
+            PorcelainRecord::Unmerged { path, .. } if !is_local_git_status_excluded_path(path)
+        )
     })
 }
 
@@ -424,6 +480,7 @@ fn git_status_output(root: &str) -> Result<Option<String>, String> {
         .arg("--porcelain=v2")
         .arg("-uall")
         .arg("--branch")
+        .arg("-z")
         .output()
         .map_err(|e| format!("failed to run git status: {}", e))?;
 
@@ -863,7 +920,7 @@ fn collect_changes_for_message(root: &str) -> Result<CommitContext, String> {
 
     const DIFF_LIMIT: usize = 8000;
     if diff.len() > DIFF_LIMIT {
-        diff.truncate(DIFF_LIMIT);
+        truncate_utf8_in_place(&mut diff, DIFF_LIMIT);
         diff.push_str("\n...diff truncated...");
     }
 
@@ -880,104 +937,92 @@ fn collect_changes_for_message(root: &str) -> Result<CommitContext, String> {
     })
 }
 
+fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
 fn parse_git_status_files(output: &str) -> Vec<GitFileStatus> {
     let mut files = Vec::new();
 
-    for line in output.lines() {
-        if line.starts_with("# ") {
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("1 ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
+    for record in parse_porcelain_v2_records(output) {
+        match record {
+            PorcelainRecord::Header(_) => {}
+            PorcelainRecord::Ordinary { xy, path } => {
+                if is_local_git_status_excluded_path(path) {
+                    continue;
+                }
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                files.push(GitFileStatus {
+                    path: path.to_string(),
+                    display_path: None,
+                    staged: x != '.',
+                    unstaged: y != '.',
+                    untracked: false,
+                    conflicted: false,
+                    status_code: format!("{}{}", x, y),
+                });
             }
-            let xy = parts[0];
-            let path = parts.last().unwrap_or(&"").to_string();
-            if is_local_git_status_excluded_path(&path) {
-                continue;
+            PorcelainRecord::Renamed {
+                xy,
+                new_path,
+                old_path,
+            } => {
+                if is_local_git_status_excluded_path(new_path) {
+                    continue;
+                }
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                files.push(GitFileStatus {
+                    path: new_path.to_string(),
+                    display_path: Some(format!("{} → {}", old_path, new_path)),
+                    staged: x != '.',
+                    unstaged: y != '.',
+                    untracked: false,
+                    conflicted: false,
+                    status_code: format!("{}{}", x, y),
+                });
             }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            files.push(GitFileStatus {
-                path,
-                display_path: None,
-                staged: x != '.',
-                unstaged: y != '.',
-                untracked: false,
-                conflicted: false,
-                status_code: format!("{}{}", x, y),
-            });
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("2 ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 3 {
-                continue;
+            PorcelainRecord::Unmerged { xy, path } => {
+                if is_local_git_status_excluded_path(path) {
+                    continue;
+                }
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                files.push(GitFileStatus {
+                    path: path.to_string(),
+                    display_path: None,
+                    staged: x != '.',
+                    unstaged: y != '.',
+                    untracked: false,
+                    conflicted: true,
+                    status_code: format!("{}{}", x, y),
+                });
             }
-            let xy = parts[0];
-            let new_path = parts.get(parts.len().saturating_sub(2)).unwrap_or(&"");
-            let old_path = parts.get(parts.len().saturating_sub(1)).unwrap_or(&"");
-            if is_local_git_status_excluded_path(new_path) {
-                continue;
+            PorcelainRecord::Untracked(path) => {
+                if is_local_git_status_excluded_path(path) {
+                    continue;
+                }
+                files.push(GitFileStatus {
+                    path: path.to_string(),
+                    display_path: None,
+                    staged: false,
+                    unstaged: true,
+                    untracked: true,
+                    conflicted: false,
+                    status_code: "??".to_string(),
+                });
             }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            files.push(GitFileStatus {
-                path: new_path.to_string(),
-                display_path: Some(format!("{} → {}", old_path, new_path)),
-                staged: x != '.',
-                unstaged: y != '.',
-                untracked: false,
-                conflicted: false,
-                status_code: format!("{}{}", x, y),
-            });
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("u ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let xy = parts[0];
-            let path = parts.last().unwrap_or(&"").to_string();
-            if is_local_git_status_excluded_path(&path) {
-                continue;
-            }
-            let mut chars = xy.chars();
-            let x = chars.next().unwrap_or('.');
-            let y = chars.next().unwrap_or('.');
-            files.push(GitFileStatus {
-                path,
-                display_path: None,
-                staged: x != '.',
-                unstaged: y != '.',
-                untracked: false,
-                conflicted: true,
-                status_code: format!("{}{}", x, y),
-            });
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("? ") {
-            let path = rest.trim().to_string();
-            if is_local_git_status_excluded_path(&path) {
-                continue;
-            }
-            files.push(GitFileStatus {
-                path,
-                display_path: None,
-                staged: false,
-                unstaged: true,
-                untracked: true,
-                conflicted: false,
-                status_code: "??".to_string(),
-            });
         }
     }
 
@@ -1120,6 +1165,67 @@ mod tests {
         assert!(!snapshot.summary.has_upstream);
         assert_eq!(snapshot.summary.ahead, 0);
         assert!(snapshot.summary.can_push);
+    }
+
+    #[test]
+    fn porcelain_v2_z_preserves_spaces_renames_and_non_ascii_paths() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let worktree = temp.path();
+        run_git_for_test(worktree, &["init"]);
+        std::fs::create_dir_all(worktree.join("old dir")).unwrap();
+        std::fs::write(worktree.join("old dir/a b.txt"), "hello\n").unwrap();
+        std::fs::write(worktree.join("docs file.md"), "initial\n").unwrap();
+        run_git_for_test(worktree, &["add", "-A"]);
+        run_git_for_test(
+            worktree,
+            &[
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        // Modify file with space, rename file with spaces, and create non-ASCII untracked file.
+        std::fs::write(worktree.join("docs file.md"), "updated\n").unwrap();
+        std::fs::create_dir_all(worktree.join("new dir")).unwrap();
+        run_git_for_test(worktree, &["mv", "old dir/a b.txt", "new dir/c d.txt"]);
+        std::fs::write(worktree.join("café.txt"), "hola\n").unwrap();
+
+        let snapshot =
+            collect_git_status_snapshot_cli(worktree.to_str().unwrap()).expect("collect status");
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"docs file.md"), "{paths:?}");
+        assert!(paths.contains(&"new dir/c d.txt"), "{paths:?}");
+        assert!(paths.contains(&"café.txt"), "{paths:?}");
+
+        let renamed = snapshot
+            .files
+            .iter()
+            .find(|f| f.path == "new dir/c d.txt")
+            .unwrap();
+        assert_eq!(
+            renamed.display_path.as_deref(),
+            Some("old dir/a b.txt → new dir/c d.txt")
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_and_parse_git_tz_offset_never_panic_on_multibyte_boundaries() {
+        let mut diff = "a".repeat(7999);
+        diff.push('é'); // 2-byte char spanning bytes 7999..8001
+        diff.push_str("tail");
+        truncate_utf8_in_place(&mut diff, 8000);
+        assert_eq!(diff.len(), 7999);
+        assert!(diff.is_ascii());
+
+        assert_eq!(parse_git_tz_offset("+0200"), Some(7200));
+        assert_eq!(parse_git_tz_offset("-0530"), Some(-19800));
+        assert_eq!(parse_git_tz_offset("+é00"), None);
+        assert_eq!(parse_git_tz_offset("ééa"), None);
     }
 
     #[test]
@@ -1288,19 +1394,29 @@ pub async fn git_push(state: State<'_, AppState>) -> Result<String, String> {
         return Err("No workspace open".to_string());
     };
 
-    let snapshot = collect_git_status_snapshot_cli(&root)?;
-    if snapshot.summary.has_upstream {
-        return run_git_async(&root, &["push"][..], "push").await;
+    let blocking_root = root.clone();
+    let push_target = tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>, String> {
+        let snapshot = collect_git_status_snapshot_cli(&blocking_root)?;
+        if snapshot.summary.has_upstream {
+            return Ok(None);
+        }
+        let branch = snapshot
+            .summary
+            .branch
+            .ok_or_else(|| "Cannot push without an active branch".to_string())?;
+        let remote = default_push_remote(&blocking_root, &branch)
+            .ok_or_else(|| "Cannot push because no Git remote is configured".to_string())?;
+        Ok(Some((remote, branch)))
+    })
+    .await
+    .map_err(|e| format!("git push preparation failed: {}", e))??;
+
+    match push_target {
+        None => run_git_async(&root, &["push"][..], "push").await,
+        Some((remote, branch)) => {
+            run_git_async(&root, &["push", "-u", &remote, &branch][..], "push -u").await
+        }
     }
-
-    let branch = snapshot
-        .summary
-        .branch
-        .ok_or_else(|| "Cannot push without an active branch".to_string())?;
-    let remote = default_push_remote(&root, &branch)
-        .ok_or_else(|| "Cannot push because no Git remote is configured".to_string())?;
-
-    run_git_async(&root, &["push", "-u", &remote, &branch][..], "push -u").await
 }
 
 #[tauri::command]
@@ -1466,13 +1582,20 @@ Do NOT include analysis, reasoning, explanations, or multiple options."#,
         diff = ctx.diff
     );
 
+    let skills_root = root.clone();
+    let host_skills = tokio::task::spawn_blocking(move || {
+        crate::agent_skills::build_host_skills_snapshot(Some(Path::new(&skills_root)))
+    })
+    .await
+    .map_err(|e| format!("failed to load host skills snapshot: {}", e))?;
+
     let workspace_info = crate::blade_ws_client::WorkspaceInfo {
         root: root.clone(),
         project_id: None,
         active_file: None,
         cursor_position: None,
         open_files: Vec::new(),
-        host_skills: crate::agent_skills::build_host_skills_snapshot(Some(Path::new(&root))),
+        host_skills,
     };
 
     let available_models = load_models(&state).await;
@@ -1607,11 +1730,29 @@ Do NOT include analysis, reasoning, explanations, or multiple options."#,
                     reasoning.push_str(&chunk);
                 }
                 crate::blade_ws_client::BladeWsEvent::GetConversationContext {
-                    request_id,
+                    request_id: context_request_id,
                     session_id,
                 } => {
+                    // Never hijack GetConversationContext belonging to an active chat session.
+                    let is_active_chat_session = {
+                        let chat_session = state
+                            .chat_manager
+                            .lock()
+                            .ok()
+                            .and_then(|mgr| mgr.session_id.clone());
+                        let conv_session = state
+                            .conversation
+                            .lock()
+                            .ok()
+                            .and_then(|conv| conv.metadata.session_id.clone());
+                        chat_session.as_deref() == Some(session_id.as_str())
+                            || conv_session.as_deref() == Some(session_id.as_str())
+                    };
+                    if is_active_chat_session {
+                        continue;
+                    }
                     ws_manager
-                        .send_conversation_context(request_id, session_id, Vec::new())
+                        .send_conversation_context(context_request_id, session_id, Vec::new())
                         .await
                         .map_err(|e| {
                             format!("Failed to send empty commit-message context: {}", e)
@@ -1945,7 +2086,7 @@ fn parse_signature_time(raw: &str) -> (i64, i32) {
 }
 
 fn parse_git_tz_offset(value: &str) -> Option<i32> {
-    if value.len() != 5 {
+    if value.len() != 5 || !value.is_ascii() {
         return None;
     }
 

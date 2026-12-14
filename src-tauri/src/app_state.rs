@@ -89,7 +89,7 @@ pub struct AppState {
     pub selection_end_line: Mutex<Option<usize>>,
     pub approved_command_roots: Mutex<std::collections::HashSet<String>>,
     pub executing_commands: std::sync::Arc<
-        Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+        Mutex<std::collections::HashMap<String, std::sync::Arc<crate::terminal::ExecutingCommandHandle>>>,
     >,
     pub warmup_client: warmup::WarmupClient, // v2.1: Cache warmup
     pub user_id: Mutex<Option<String>>, // Authenticated user ID from WebSocket

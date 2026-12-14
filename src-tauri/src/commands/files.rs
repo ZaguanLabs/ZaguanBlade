@@ -180,9 +180,15 @@ pub async fn write_file_content(
     let requested_path = std::path::PathBuf::from(&path);
     let resolved_path = resolve_path_under_workspace_async(&state, requested_path).await?;
 
-    fs::write(&resolved_path, content)
+    fs::write(&resolved_path, &content)
         .await
         .map_err(|e| e.to_string())?;
+    let sync_app = app_handle.clone();
+    let sync_path = resolved_path.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::file_state_sync::sync_after_write(&sync_app, &sync_path, &content);
+    })
+    .await;
     crate::blade_event_scheduler::queue_refresh_explorer(&app_handle);
     Ok(())
 }

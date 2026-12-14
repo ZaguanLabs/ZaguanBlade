@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -43,6 +43,79 @@ fn strip_python_runtime_env(cmd: &mut CommandBuilder) {
     cmd.env_remove("__PYVENV_LAUNCHER__");
 }
 
+/// Handle stored in `AppState::executing_commands` so cancelling or stopping
+/// generation both sets the cancel flag AND actively kills the child process
+/// (unblocking silent commands like `sleep 60` immediately).
+pub struct ExecutingCommandHandle {
+    cancel: Arc<AtomicBool>,
+    killer: Mutex<Option<(Box<dyn ChildKiller + Send + Sync>, Option<u32>)>>,
+}
+
+impl ExecutingCommandHandle {
+    pub fn new(
+        cancel: Arc<AtomicBool>,
+        killer: Box<dyn ChildKiller + Send + Sync>,
+        pid: Option<u32>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cancel,
+            killer: Mutex::new(Some((killer, pid))),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let taken = self.killer.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((mut killer, pid)) = taken {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+            let _ = killer.kill();
+        }
+    }
+
+    /// Disarms the process killer before reaping so a late cancel can never
+    /// signal a reused PID.
+    pub fn disarm(&self) {
+        if let Ok(mut slot) = self.killer.lock() {
+            slot.take();
+        }
+    }
+}
+
+/// Decodes arbitrary byte chunks from a PTY reader into UTF-8 text while
+/// carrying over any 1..3-byte incomplete trailing UTF-8 sequence across reads.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Option<String> {
+        self.pending.extend_from_slice(bytes);
+        let complete = utf8_complete_prefix_len(&self.pending);
+        if complete == 0 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&self.pending[..complete]).into_owned();
+        self.pending.drain(..complete);
+        Some(text)
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.pending);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 // Helper struct to hold the PTY state
 pub struct PtyState {
     pub writer: Box<dyn Write + Send>,
@@ -54,6 +127,7 @@ pub struct PtyState {
     pub seq: Arc<Mutex<u64>>, // v1.1: sequence number for TerminalOutput events
     pub owner: crate::blade_protocol::TerminalOwner, // v1.1: ownership tracking
     pub hidden_input_echoes: Arc<Mutex<Vec<String>>>,
+    pub expecting_sentinel_wrapper: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +139,11 @@ pub struct PendingTerminalWrite {
 /// Upper bound on retained background-command output (Codex parity: 1 MiB).
 /// Keeps a live long-runner from growing an unbounded buffer and OOMing the app.
 const BG_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+/// Upper bound on retained blocking-command output so runaway commands cannot OOM Blade.
+const BLOCKING_OUTPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum time to wait for trailing PTY output after the direct child exits
+/// (prevents a detached grandchild holding the slave fd from hanging completion).
+const POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Clamp for how long a `command_session` poll may block (must stay under the
 /// 45s inline-tool execution ceiling — see tool_execution/executor.rs).
 pub const BG_POLL_MAX_WAIT_MS: u64 = 30_000;
@@ -317,6 +396,59 @@ impl TerminalManager {
                 }
             }
         }
+    }
+
+    /// Kill every active interactive terminal, login PTY, blocking command, and
+    /// background job so no child processes outlive application exit.
+    pub fn terminate_all(&self) {
+        self.terminate_all_bg_jobs();
+        if let Ok(mut pending) = self.pending_writes.lock() {
+            pending.clear();
+        }
+        if let Ok(mut writers) = self.external_writers.lock() {
+            writers.clear();
+        }
+        let external_killers: Vec<Box<dyn ChildKiller + Send + Sync>> = self
+            .external_killers
+            .lock()
+            .map(|mut map| map.drain().map(|(_, killer)| killer).collect())
+            .unwrap_or_default();
+        for mut killer in external_killers {
+            let _ = killer.kill();
+        }
+        let active_ptys: Vec<PtyState> = self
+            .ptys
+            .lock()
+            .map(|mut map| map.drain().map(|(_, pty)| pty).collect())
+            .unwrap_or_default();
+        for pty in active_ptys {
+            terminate_pty_state(pty);
+        }
+    }
+
+    pub(crate) fn write_input(&self, id: String, data: String, hidden: bool) -> Result<(), String> {
+        write_to_terminal_maps(
+            &self.ptys,
+            &self.external_writers,
+            &self.pending_writes,
+            id,
+            data,
+            hidden,
+        )
+    }
+
+    pub(crate) fn resize_pty(&self, id: String, rows: u16, cols: u16) -> Result<(), String> {
+        resize_terminal_map(&self.ptys, &id, rows, cols)
+    }
+
+    pub(crate) fn kill_pty(&self, id: String) -> Result<(), String> {
+        kill_terminal_maps(
+            &self.ptys,
+            &self.external_killers,
+            &self.external_writers,
+            &self.pending_writes,
+            &id,
+        )
     }
 }
 
@@ -591,7 +723,11 @@ fn collect_sentinel_tokens(input: &str, marker: &str) -> Vec<String> {
     tokens
 }
 
-fn process_terminal_segment(segment: &str, result: &mut SentinelStripResult) {
+fn process_terminal_segment(
+    segment: &str,
+    strip_wrapper_fragments: bool,
+    result: &mut SentinelStripResult,
+) {
     let plain = strip_ansi_escapes(segment);
 
     result
@@ -606,27 +742,36 @@ fn process_terminal_segment(segment: &str, result: &mut SentinelStripResult) {
     }
 
     let should_strip = plain.contains("##BLADE_CMD_")
-        || has_recent_sentinel_echo_prefix(plain.trim_start())
-        || has_recent_sentinel_echo_prefix_fragment(&plain);
+        || (strip_wrapper_fragments
+            && (has_recent_sentinel_echo_prefix(plain.trim_start())
+                || has_recent_sentinel_echo_prefix_fragment(&plain)));
     if !should_strip {
         result.cleaned.push_str(segment);
     }
 }
 
-fn strip_blade_sentinels(input: &str) -> SentinelStripResult {
+fn strip_blade_sentinels_with_mode(
+    input: &str,
+    strip_wrapper_fragments: bool,
+) -> SentinelStripResult {
     let mut result = SentinelStripResult::default();
 
     for segment in input.split_inclusive('\n') {
-        process_terminal_segment(segment, &mut result);
+        process_terminal_segment(segment, strip_wrapper_fragments, &mut result);
     }
 
     if !input.ends_with('\n') {
         let consumed = input.split_inclusive('\n').map(str::len).sum::<usize>();
         if consumed < input.len() {
-            process_terminal_segment(&input[consumed..], &mut result);
+            process_terminal_segment(&input[consumed..], strip_wrapper_fragments, &mut result);
         }
     }
     result
+}
+
+#[cfg(test)]
+fn strip_blade_sentinels(input: &str) -> SentinelStripResult {
+    strip_blade_sentinels_with_mode(input, false)
 }
 
 fn take_active_command_exit(
@@ -717,12 +862,17 @@ pub fn create_terminal<R: Runtime>(
     }
 
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let hidden_input_echoes = Arc::new(Mutex::new(Vec::new()));
+    let expecting_sentinel_wrapper = Arc::new(AtomicBool::new(false));
 
     for pending_data in take_pending_writes(&id, &state.pending_writes) {
+        if pending_data.data.contains("##BLADE_CMD_") {
+            expecting_sentinel_wrapper.store(true, Ordering::Release);
+        }
         if pending_data.hidden {
             remember_hidden_input_echo(&hidden_input_echoes, &pending_data.data);
         }
@@ -746,6 +896,7 @@ pub fn create_terminal<R: Runtime>(
                 seq: seq_counter.clone(),
                 owner: owner.clone(),
                 hidden_input_echoes: hidden_input_echoes.clone(),
+                expecting_sentinel_wrapper: expecting_sentinel_wrapper.clone(),
             },
         );
     }
@@ -769,6 +920,7 @@ pub fn create_terminal<R: Runtime>(
 
     thread::spawn(move || {
         let mut buffer = [0u8; 4096];
+        let mut utf8 = Utf8StreamDecoder::default();
         let mut pending_osc = String::new();
         let mut line_buffer = String::new();
         // Track active command: accumulate output between start/exit sentinels
@@ -786,7 +938,9 @@ pub fn create_terminal<R: Runtime>(
                 return;
             }
 
-            let sentinel_result = strip_blade_sentinels(&processable);
+            let strip_wrapper_fragments = expecting_sentinel_wrapper.load(Ordering::Acquire);
+            let sentinel_result =
+                strip_blade_sentinels_with_mode(&processable, strip_wrapper_fragments);
 
             // Order matters! Within a single chunk the start sentinel appears
             // before the command output which appears before the exit sentinel.
@@ -794,6 +948,7 @@ pub fn create_terminal<R: Runtime>(
             // 1. Process STARTED sentinels first → sets active_cmd so output
             //    accumulation works for output in this same chunk.
             for call_id in &sentinel_result.started {
+                expecting_sentinel_wrapper.store(false, Ordering::Release);
                 *active_cmd = Some(call_id.clone());
                 cmd_output_buffer.clear();
                 let _ = app.emit(
@@ -817,6 +972,7 @@ pub fn create_terminal<R: Runtime>(
 
             // 3. Process EXITED sentinels last → takes the accumulated output.
             for (call_id, exit_code) in &sentinel_result.exited {
+                expecting_sentinel_wrapper.store(false, Ordering::Release);
                 // Flush queued PTY output so the frontend sees trailing output
                 // before receiving the direct blade-cmd-exited event.
                 crate::blade_event_scheduler::flush_now();
@@ -839,7 +995,9 @@ pub fn create_terminal<R: Runtime>(
         loop {
             match reader.read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    let raw_output = String::from_utf8_lossy(&buffer[..n]).to_string();
+                    let Some(raw_output) = utf8.push(&buffer[..n]) else {
+                        continue;
+                    };
 
                     // Extract OSC 7 cwd updates
                     let combined = if pending_osc.is_empty() {
@@ -878,31 +1036,20 @@ pub fn create_terminal<R: Runtime>(
                     }
 
                     // Flush partial line buffer if it cannot contain a sentinel.
-                    // Sentinel markers always start with "##BLADE_CMD_", so if the
-                    // buffer doesn't contain that prefix (or a partial start of it),
-                    // it's safe to emit immediately. This ensures interactive typed
-                    // characters are visible without waiting for a newline.
+                    // Wrapper-prefix buffering (e.g. `( echo '`) is ONLY enabled
+                    // when a `##BLADE_CMD_` wrapper was explicitly sent to this
+                    // terminal, so ordinary `echo`/`printf` typing, pastes, and
+                    // command output never stall or get dropped.
                     if !line_buffer.is_empty() {
-                        // Check if the buffer might contain (or be building towards)
-                        // a sentinel marker. We strip ANSI codes first because shells
-                        // with syntax highlighting (e.g. zsh) insert escape sequences
-                        // into the echoed command line, breaking plain-text detection.
                         let plain = strip_ansi_escapes(&line_buffer);
                         let trimmed = plain.trim_start();
-                        // The shell echo of our wrapper begins with patterns like
-                        // "( echo '##BLADE_CMD_START:...". On chunk boundaries, a short
-                        // prefix such as "( echo '" may arrive before the sentinel text.
-                        // Keep these short prefixes buffered so they can be stripped once
-                        // the full sentinel token arrives, instead of leaking into xterm.
-                        // NOTE: don't use plain.trim() here for sentinel-prefix checks.
-                        // Whitespace-only chunks (e.g. user typing spaces) would become
-                        // "" and incorrectly match starts_with(""), causing delayed echo.
                         let trimmed_non_ws = plain.trim();
                         let looks_like_sentinel_echo_prefix =
-                            has_recent_sentinel_echo_prefix(trimmed)
-                                || has_recent_sentinel_echo_prefix(&plain)
-                                || has_recent_sentinel_echo_prefix_fragment(trimmed)
-                                || has_recent_sentinel_echo_prefix_fragment(&plain);
+                            expecting_sentinel_wrapper.load(Ordering::Acquire)
+                                && (has_recent_sentinel_echo_prefix(trimmed)
+                                    || has_recent_sentinel_echo_prefix(&plain)
+                                    || has_recent_sentinel_echo_prefix_fragment(trimmed)
+                                    || has_recent_sentinel_echo_prefix_fragment(&plain));
 
                         let could_be_sentinel_prefix = !trimmed_non_ws.is_empty()
                             && "##BLADE_CMD_".starts_with(trimmed_non_ws);
@@ -925,10 +1072,6 @@ pub fn create_terminal<R: Runtime>(
                             || could_be_sentinel_tail
                             || looks_like_sentinel_echo_prefix;
 
-                        // For potential sentinel echo lines, allow a much larger buffer before
-                        // force-flushing. Some models emit very long run_command payloads, and
-                        // the echoed wrapper can exceed 8KB before a newline arrives. Flushing
-                        // too early leaks tail fragments of the wrapper command into the UI.
                         let force_flush_limit = if could_be_sentinel { 256 * 1024 } else { 8192 };
 
                         if !could_be_sentinel || line_buffer.len() > force_flush_limit {
@@ -944,23 +1087,10 @@ pub fn create_terminal<R: Runtime>(
                         }
                     }
                 }
-                Ok(_) => {
-                    // EOF — flush remaining
-                    if !line_buffer.is_empty() {
-                        let flushed = std::mem::take(&mut line_buffer);
-                        process_chunk(
-                            &flushed,
-                            &app_handle_clone,
-                            &id_clone,
-                            &seq_counter,
-                            &mut active_cmd,
-                            &mut cmd_output_buffer,
-                        );
+                Ok(_) | Err(_) => {
+                    if let Some(tail) = utf8.finish() {
+                        line_buffer.push_str(&tail);
                     }
-                    break;
-                }
-                Err(_) => {
-                    // Error — flush remaining
                     if !line_buffer.is_empty() {
                         let flushed = std::mem::take(&mut line_buffer);
                         process_chunk(
@@ -977,22 +1107,22 @@ pub fn create_terminal<R: Runtime>(
             }
         }
 
-        // Emit exit event and cleanup PTY
-        let exit_code = {
-            let mut ptys = ptys_arc.lock().unwrap();
-            if let Some(mut pty) = ptys.remove(&id_clone) {
-                match pty.child.wait() {
-                    Ok(status) => status.exit_code() as i32,
-                    Err(_) => 1,
-                }
-            } else {
-                0
+        // Remove PTY entry and drop the ptys lock BEFORE blocking on child.wait()
+        // so other terminals' writes/resizes/kills can never stall.
+        let pty = take_terminal_state(&id_clone, &ptys_arc);
+        let exit_code = if let Some(mut pty) = pty {
+            match pty.child.wait() {
+                Ok(status) => status.exit_code() as i32,
+                Err(_) => 1,
             }
+        } else {
+            0
         };
 
         if let Some((call_id, exit_code, output)) =
             take_active_command_exit(&mut active_cmd, &mut cmd_output_buffer, exit_code)
         {
+            crate::blade_event_scheduler::flush_now();
             let _ = app_handle_clone.emit(
                 "blade-cmd-exited",
                 BladeCmdExited {
@@ -1380,16 +1510,22 @@ mod tests {
     }
 
     #[test]
-    fn strips_wrapper_echo_fragment_without_sentinel_text() {
-        let result = strip_blade_sentinels("( echo '");
-        assert_eq!(result.cleaned, "");
-        assert!(result.started.is_empty());
-        assert!(result.exited.is_empty());
+    fn strips_wrapper_echo_fragment_only_when_wrapper_is_pending() {
+        let normal = strip_blade_sentinels("echo 'hello world'\nprintf 'ok'\n");
+        assert_eq!(normal.cleaned, "echo 'hello world'\nprintf 'ok'\n");
+
+        let fragment = super::strip_blade_sentinels_with_mode("( echo '", true);
+        assert_eq!(fragment.cleaned, "");
+        assert!(fragment.started.is_empty());
+        assert!(fragment.exited.is_empty());
     }
 
     #[test]
-    fn strips_printf_newline_wrapper_echo_fragment_without_sentinel_text() {
-        let result = strip_blade_sentinels("printf '\\n");
+    fn strips_printf_newline_wrapper_echo_fragment_when_wrapper_is_pending() {
+        let normal = strip_blade_sentinels("printf '\\nhello\\n'\n");
+        assert_eq!(normal.cleaned, "printf '\\nhello\\n'\n");
+
+        let result = super::strip_blade_sentinels_with_mode("printf '\\n", true);
         assert_eq!(result.cleaned, "");
         assert!(result.started.is_empty());
         assert!(result.exited.is_empty());
@@ -1444,60 +1580,68 @@ pub fn execute_command_in_terminal<R: Runtime>(
     configure_terminal_environment(&mut cmd);
 
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let child_killer = child.clone_killer();
+    let child_pid = child.process_id();
+    drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let _master = pair.master;
 
-    // Create cancel flag for this command
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag_clone = cancel_flag.clone();
+    let cmd_handle = ExecutingCommandHandle::new(cancel_flag, child_killer, child_pid);
 
-    // Store the cancel flag so stop_generation can cancel this command
+    // Store active command handle so stop_generation / cancel actively kills the child
     {
         let mut executing = state.executing_commands.lock().unwrap();
-        executing.insert(id.clone(), cancel_flag);
+        executing.insert(id.clone(), cmd_handle.clone());
     }
 
-    // Spawn thread to read output and wait for exit
     let id_clone = id.clone();
-    // Clone the Arc to the Mutex so we can access it from the thread
     let executing_commands = state.executing_commands.clone();
     thread::spawn(move || {
-        let mut buffer = [0u8; 1024];
+        let _master = _master;
+        let mut buffer = [0u8; 4096];
+        let mut utf8 = Utf8StreamDecoder::default();
         loop {
-            // Check if cancelled
-            if cancel_flag_clone.load(Ordering::Relaxed) {
-                eprintln!("[EXEC] Command {} cancelled, killing process", id_clone);
-                let _ = child.kill();
-                let _ = child.wait();
-                emit_terminal_exit(&app_handle, id_clone.clone(), 130);
-
-                // Remove from executing commands
-                let mut executing = executing_commands.lock().unwrap();
-                executing.remove(&id_clone);
-                return;
+            if cancel_flag_clone.load(Ordering::Acquire) {
+                break;
             }
 
             match reader.read(&mut buffer) {
                 Ok(n) if n > 0 => {
-                    let output = String::from_utf8_lossy(&buffer[..n]).to_string();
-                    emit_terminal_output(&app_handle, &id_clone, output);
+                    if let Some(output) = utf8.push(&buffer[..n]) {
+                        emit_terminal_output(&app_handle, &id_clone, output);
+                    }
                 }
-                Ok(_) => break,
-                Err(_) => break,
+                Ok(_) | Err(_) => break,
             }
         }
+        if let Some(tail) = utf8.finish() {
+            emit_terminal_output(&app_handle, &id_clone, tail);
+        }
 
-        // Wait for child to exit and get exit code
-        let exit_code = match child.wait() {
-            Ok(status) => status.exit_code() as i32,
-            Err(_) => 1,
+        let cancelled = cancel_flag_clone.load(Ordering::Acquire);
+        if cancelled {
+            eprintln!("[EXEC] Command {} cancelled, killing process", id_clone);
+            cmd_handle.cancel();
+        }
+        cmd_handle.disarm();
+
+        let exit_code = if cancelled {
+            let _ = child.wait();
+            130
+        } else {
+            match child.wait() {
+                Ok(status) => status.exit_code() as i32,
+                Err(_) => 1,
+            }
         };
 
         emit_terminal_exit(&app_handle, id_clone.clone(), exit_code);
+        if !cancelled {
+            blade_event_scheduler::queue_refresh_explorer(&app_handle);
+        }
 
-        // Refresh explorer
-        blade_event_scheduler::queue_refresh_explorer(&app_handle);
-
-        // Remove from executing commands
         let mut executing = executing_commands.lock().unwrap();
         executing.remove(&id_clone);
     });
@@ -1505,16 +1649,18 @@ pub fn execute_command_in_terminal<R: Runtime>(
     Ok(())
 }
 
-pub fn write_to_terminal(
+fn write_to_terminal_maps(
+    ptys: &Arc<Mutex<HashMap<String, PtyState>>>,
+    external_writers: &Arc<Mutex<HashMap<String, Box<dyn Write + Send>>>>,
+    pending_writes: &Arc<Mutex<HashMap<String, Vec<PendingTerminalWrite>>>>,
     id: String,
     data: String,
     hidden: bool,
-    state: tauri::State<'_, TerminalManager>,
 ) -> Result<(), String> {
-    let mut ptys = state.ptys.lock().map_err(|e| e.to_string())?;
+    let mut ptys = ptys.lock().map_err(|e| e.to_string())?;
     let Some(pty) = ptys.get_mut(&id) else {
         drop(ptys);
-        let mut external_writers = state.external_writers.lock().map_err(|e| e.to_string())?;
+        let mut external_writers = external_writers.lock().map_err(|e| e.to_string())?;
         if let Some(writer) = external_writers.get_mut(&id) {
             writer
                 .write_all(data.as_bytes())
@@ -1522,9 +1668,12 @@ pub fn write_to_terminal(
             return writer.flush().map_err(|e| e.to_string());
         }
         drop(external_writers);
-        queue_pending_write(id, data, hidden, &state.pending_writes);
+        queue_pending_write(id, data, hidden, pending_writes);
         return Ok(());
     };
+    if data.contains("##BLADE_CMD_") {
+        pty.expecting_sentinel_wrapper.store(true, Ordering::Release);
+    }
     if hidden {
         remember_hidden_input_echo(&pty.hidden_input_echoes, &data);
     }
@@ -1534,15 +1683,15 @@ pub fn write_to_terminal(
     pty.writer.flush().map_err(|e| e.to_string())
 }
 
-pub fn resize_terminal(
-    id: String,
+fn resize_terminal_map(
+    ptys: &Arc<Mutex<HashMap<String, PtyState>>>,
+    id: &str,
     rows: u16,
     cols: u16,
-    state: tauri::State<'_, TerminalManager>,
 ) -> Result<(), String> {
-    let mut ptys = state.ptys.lock().map_err(|e| e.to_string())?;
+    let mut ptys = ptys.lock().map_err(|e| e.to_string())?;
     let pty = ptys
-        .get_mut(&id)
+        .get_mut(id)
         .ok_or_else(|| format!("terminal not found: {id}"))?;
     pty.master
         .resize(PtySize {
@@ -1554,31 +1703,58 @@ pub fn resize_terminal(
         .map_err(|e| e.to_string())
 }
 
-pub fn kill_terminal(id: String, state: tauri::State<'_, TerminalManager>) -> Result<(), String> {
-    blade_event_scheduler::reset_terminal_stream(&id);
-    state
-        .pending_writes
+fn kill_terminal_maps(
+    ptys: &Arc<Mutex<HashMap<String, PtyState>>>,
+    external_killers: &Arc<Mutex<HashMap<String, Box<dyn ChildKiller + Send + Sync>>>>,
+    external_writers: &Arc<Mutex<HashMap<String, Box<dyn Write + Send>>>>,
+    pending_writes: &Arc<Mutex<HashMap<String, Vec<PendingTerminalWrite>>>>,
+    id: &str,
+) -> Result<(), String> {
+    blade_event_scheduler::reset_terminal_stream(id);
+    pending_writes
         .lock()
         .map_err(|e| e.to_string())?
-        .remove(&id);
-    if let Some(mut killer) = state
-        .external_killers
+        .remove(id);
+    if let Some(mut killer) = external_killers
         .lock()
         .map_err(|e| e.to_string())?
-        .remove(&id)
+        .remove(id)
     {
-        state
-            .external_writers
+        external_writers
             .lock()
             .map_err(|e| e.to_string())?
-            .remove(&id);
+            .remove(id);
         return killer.kill().map_err(|e| e.to_string());
     }
-    let mut ptys = state.ptys.lock().map_err(|e| e.to_string())?;
     let pty = ptys
-        .get_mut(&id)
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(id)
         .ok_or_else(|| format!("terminal not found: {id}"))?;
-    pty.child.kill().map_err(|e| e.to_string())
+    terminate_pty_state(pty);
+    Ok(())
+}
+
+pub fn write_to_terminal(
+    id: String,
+    data: String,
+    hidden: bool,
+    state: tauri::State<'_, TerminalManager>,
+) -> Result<(), String> {
+    state.write_input(id, data, hidden)
+}
+
+pub fn resize_terminal(
+    id: String,
+    rows: u16,
+    cols: u16,
+    state: tauri::State<'_, TerminalManager>,
+) -> Result<(), String> {
+    state.resize_pty(id, rows, cols)
+}
+
+pub fn kill_terminal(id: String, state: tauri::State<'_, TerminalManager>) -> Result<(), String> {
+    state.kill_pty(id)
 }
 
 /// Runs an ACP agent's terminal sign-in in a PTY the terminal view shows as
@@ -1637,6 +1813,7 @@ pub fn spawn_login_terminal<R: Runtime>(
             seq: Arc::new(Mutex::new(0)),
             owner: crate::blade_protocol::TerminalOwner::User,
             hidden_input_echoes: Arc::default(),
+            expecting_sentinel_wrapper: Arc::new(AtomicBool::new(false)),
         },
     );
     if let Some(previous) = previous {
@@ -1647,19 +1824,15 @@ pub fn spawn_login_terminal<R: Runtime>(
     let app = app.clone();
     let ptys = manager.ptys.clone();
     thread::spawn(move || {
-        let mut pending = Vec::new();
+        let mut utf8 = Utf8StreamDecoder::default();
         let mut buffer = [0u8; 4096];
         while let Ok(read @ 1..) = reader.read(&mut buffer) {
-            pending.extend_from_slice(&buffer[..read]);
-            let complete = utf8_complete_prefix_len(&pending);
-            if complete > 0 {
-                let chunk = String::from_utf8_lossy(&pending[..complete]).into_owned();
-                pending.drain(..complete);
+            if let Some(chunk) = utf8.push(&buffer[..read]) {
                 emit_terminal_output(&app, &id, chunk);
             }
         }
-        if !pending.is_empty() {
-            emit_terminal_output(&app, &id, String::from_utf8_lossy(&pending).into_owned());
+        if let Some(tail) = utf8.finish() {
+            emit_terminal_output(&app, &id, tail);
         }
         let code = take_terminal_state(&id, &ptys)
             .and_then(|mut pty| pty.child.wait().ok())
@@ -1710,42 +1883,58 @@ pub async fn execute_native_command(
         configure_terminal_environment(&mut cmd);
 
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        let child_killer = child.clone_killer();
+        let child_pid = child.process_id();
+        drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let _master = pair.master;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag_clone = cancel_flag.clone();
+        let cmd_handle = ExecutingCommandHandle::new(cancel_flag, child_killer, child_pid);
         {
             let mut executing = executing_commands.lock().map_err(|e| e.to_string())?;
-            executing.insert(call_id.clone(), cancel_flag);
+            executing.insert(call_id.clone(), cmd_handle.clone());
         }
 
         let id_clone = call_id.clone();
         thread::spawn(move || {
+            let _master = _master;
             let mut buffer = [0u8; 4096];
+            let mut utf8 = Utf8StreamDecoder::default();
 
             loop {
-                if cancel_flag_clone.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    emit_terminal_exit(&app_handle, id_clone.clone(), 130);
-                    let mut executing = executing_commands.lock().unwrap();
-                    executing.remove(&id_clone);
-                    return;
+                if cancel_flag_clone.load(Ordering::Acquire) {
+                    break;
                 }
 
                 match reader.read(&mut buffer) {
                     Ok(n) if n > 0 => {
-                        let output = String::from_utf8_lossy(&buffer[..n]).to_string();
-                        emit_terminal_output(&app_handle, &id_clone, output);
+                        if let Some(output) = utf8.push(&buffer[..n]) {
+                            emit_terminal_output(&app_handle, &id_clone, output);
+                        }
                     }
-                    Ok(_) => break,
-                    Err(_) => break,
+                    Ok(_) | Err(_) => break,
                 }
             }
+            if let Some(tail) = utf8.finish() {
+                emit_terminal_output(&app_handle, &id_clone, tail);
+            }
 
-            let exit_code = match child.wait() {
-                Ok(status) => status.exit_code() as i32,
-                Err(_) => 1,
+            let cancelled = cancel_flag_clone.load(Ordering::Acquire);
+            if cancelled {
+                cmd_handle.cancel();
+            }
+            cmd_handle.disarm();
+
+            let exit_code = if cancelled {
+                let _ = child.wait();
+                130
+            } else {
+                match child.wait() {
+                    Ok(status) => status.exit_code() as i32,
+                    Err(_) => 1,
+                }
             };
             emit_terminal_exit(&app_handle, id_clone.clone(), exit_code);
 
@@ -1800,8 +1989,11 @@ pub async fn execute_terminal_command(
 
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         let child_killer = child.clone_killer();
+        let cancel_killer = child.clone_killer();
+        let child_pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let master = pair.master;
         drop(pair.slave);
 
         for pending_data in take_pending_writes(&terminal_id, &pending_writes) {
@@ -1812,9 +2004,10 @@ pub async fn execute_terminal_command(
         writer.flush().map_err(|e| e.to_string())?;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cmd_handle = ExecutingCommandHandle::new(cancel_flag.clone(), cancel_killer, child_pid);
         {
             let mut executing = executing_commands.lock().map_err(|e| e.to_string())?;
-            executing.insert(call_id.clone(), cancel_flag.clone());
+            executing.insert(call_id.clone(), cmd_handle.clone());
         }
         {
             let mut killers = external_killers.lock().map_err(|e| e.to_string())?;
@@ -1826,11 +2019,8 @@ pub async fn execute_terminal_command(
         }
 
         thread::spawn(move || {
-            // Blocking commands return their full output (unbounded, as before this
-            // feature). Only background-eligible commands get the memory cap, since
-            // they may stream indefinitely.
             let buffer_cap = if blocking {
-                usize::MAX
+                BLOCKING_OUTPUT_MAX_BYTES
             } else {
                 BG_OUTPUT_MAX_BYTES
             };
@@ -1838,22 +2028,53 @@ pub async fn execute_terminal_command(
             let reader_output = output_buffer.clone();
             let reader_app = app_handle.clone();
             let reader_terminal_id = terminal_id.clone();
-            let reader_handle = thread::spawn(move || {
+            let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
+            let reader_done_signal = reader_done.clone();
+            thread::spawn(move || {
                 let mut buffer = [0u8; 4096];
+                let mut utf8 = Utf8StreamDecoder::default();
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(n) if n > 0 => {
-                            let output = String::from_utf8_lossy(&buffer[..n]).to_string();
-                            if let Ok(mut collected) = reader_output.lock() {
-                                collected.append(&output);
+                            if let Some(output) = utf8.push(&buffer[..n]) {
+                                if let Ok(mut collected) = reader_output.lock() {
+                                    collected.append(&output);
+                                }
+                                emit_terminal_output(&reader_app, &reader_terminal_id, output);
                             }
-                            emit_terminal_output(&reader_app, &reader_terminal_id, output);
                         }
-                        Ok(_) => break,
-                        Err(_) => break,
+                        Ok(_) | Err(_) => break,
                     }
                 }
+                if let Some(tail) = utf8.finish() {
+                    if let Ok(mut collected) = reader_output.lock() {
+                        collected.append(&tail);
+                    }
+                    emit_terminal_output(&reader_app, &reader_terminal_id, tail);
+                }
+                let (lock, cvar) = &*reader_done_signal;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
             });
+
+            let wait_reader_drain = || {
+                let (lock, cvar) = &*reader_done;
+                if let Ok(mut done) = lock.lock() {
+                    let deadline = Instant::now() + POST_EXIT_DRAIN_TIMEOUT;
+                    while !*done {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match cvar.wait_timeout(done, remaining) {
+                            Ok((next, _)) => done = next,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            };
 
             let deadline = if blocking {
                 None
@@ -1864,16 +2085,23 @@ pub async fn execute_terminal_command(
             let mut detached = false;
 
             let exit_code = loop {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    let _ = child.kill();
+                if cancel_flag.load(Ordering::Acquire) {
+                    cmd_handle.cancel();
+                    cmd_handle.disarm();
                     let _ = child.wait();
                     break 130;
                 }
 
                 match child.try_wait() {
-                    Ok(Some(status)) => break status.exit_code() as i32,
+                    Ok(Some(status)) => {
+                        cmd_handle.disarm();
+                        break status.exit_code() as i32;
+                    }
                     Ok(None) => {}
-                    Err(_) => break 1,
+                    Err(_) => {
+                        cmd_handle.disarm();
+                        break 1;
+                    }
                 }
 
                 if let Some(deadline) = deadline {
@@ -1891,9 +2119,6 @@ pub async fn execute_terminal_command(
                 let pid = pid_num
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
-                // Snapshot text AND the offset it ends at under one lock, so the
-                // first command_session poll resumes exactly where this snapshot
-                // stops — no duplicated and no dropped bytes across the handoff.
                 let (mut output, consumed_at_detach) = match output_buffer.lock() {
                     Ok(buffer) => (buffer.snapshot(), buffer.total_appended()),
                     Err(_) => (String::new(), 0),
@@ -1904,18 +2129,12 @@ pub async fn execute_terminal_command(
                 // Keep this EXACT line — the frontend detects detach by substring
                 // `[run_command] detached pid=` (Terminal.tsx, useCommandExecution.ts).
                 output.push_str(&format!("[run_command] detached pid={pid}\n"));
-                // Give the model the handle + how to drive it.
                 output.push_str(&format!(
                     "[background] Command is still running. session_id=\"{terminal_id}\". \
                      Poll for new output, write to stdin, or stop it with \
                      command_session(session_id=\"{terminal_id}\").\n"
                 ));
 
-                // Register the background job so command_session can re-attach.
-                // Enforce the cap: if full, evict the oldest (prefer already-exited).
-                // If the evicted victim is still running, kill it — dropping the
-                // registry entry does NOT stop the process (its thread owns it), so
-                // skipping the kill would leak a running process with no handle.
                 let new_job = BgJob {
                     terminal_id: terminal_id.clone(),
                     pid: pid_num,
@@ -1942,6 +2161,7 @@ pub async fn execute_terminal_command(
                     }
                 }
 
+                crate::blade_event_scheduler::flush_now();
                 let _ = app_handle.emit(
                     "blade-cmd-exited",
                     BladeCmdExited {
@@ -1960,15 +2180,15 @@ pub async fn execute_terminal_command(
                     Ok(status) => status.exit_code() as i32,
                     Err(_) => 1,
                 };
-                let _ = reader_handle.join();
+                cmd_handle.disarm();
                 if let Ok(mut writers) = external_writers.lock() {
                     writers.remove(&terminal_id);
                 }
                 if let Ok(mut killers) = external_killers.lock() {
                     killers.remove(&terminal_id);
                 }
-                // Mark the session finished but RETAIN it so a final poll can read
-                // the tail + the real exit code.
+                drop(master);
+                wait_reader_drain();
                 if let Ok(mut jobs) = bg_jobs.lock() {
                     if let Some(job) = jobs.get_mut(&terminal_id) {
                         job.status = BgStatus::Exited(real_exit_code);
@@ -1979,12 +2199,26 @@ pub async fn execute_terminal_command(
                 return;
             }
 
-            let _ = reader_handle.join();
+            // Release writer/killer/master handles BEFORE draining the reader so
+            // a detached grandchild cannot block completion past POST_EXIT_DRAIN_TIMEOUT.
+            if let Ok(mut killers) = external_killers.lock() {
+                killers.remove(&terminal_id);
+            }
+            if let Ok(mut writers) = external_writers.lock() {
+                writers.remove(&terminal_id);
+            }
+            if let Ok(mut executing) = executing_commands.lock() {
+                executing.remove(&call_id);
+            }
+            drop(master);
+            wait_reader_drain();
+
             let output = output_buffer
                 .lock()
                 .map(|buffer| buffer.snapshot())
                 .unwrap_or_default();
 
+            crate::blade_event_scheduler::flush_now();
             let _ = app_handle.emit(
                 "blade-cmd-exited",
                 BladeCmdExited {
@@ -1996,16 +2230,6 @@ pub async fn execute_terminal_command(
             );
             emit_terminal_exit(&app_handle, terminal_id.clone(), exit_code);
             blade_event_scheduler::queue_refresh_explorer(&app_handle);
-
-            if let Ok(mut killers) = external_killers.lock() {
-                killers.remove(&terminal_id);
-            }
-            if let Ok(mut writers) = external_writers.lock() {
-                writers.remove(&terminal_id);
-            }
-            if let Ok(mut executing) = executing_commands.lock() {
-                executing.remove(&call_id);
-            }
         });
 
         Ok(())
@@ -2016,12 +2240,12 @@ pub async fn execute_terminal_command(
 
 #[tauri::command]
 pub fn cancel_command_execution(call_id: String, state: tauri::State<'_, crate::AppState>) -> bool {
-    let executing = match state.executing_commands.lock() {
-        Ok(executing) => executing,
+    let handle = match state.executing_commands.lock() {
+        Ok(executing) => executing.get(&call_id).cloned(),
         Err(_) => return false,
     };
-    if let Some(cancel_flag) = executing.get(&call_id) {
-        cancel_flag.store(true, Ordering::Relaxed);
+    if let Some(handle) = handle {
+        handle.cancel();
         true
     } else {
         false

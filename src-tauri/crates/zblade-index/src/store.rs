@@ -4170,6 +4170,29 @@ impl SymbolStore {
         Ok(records)
     }
 
+    pub fn list_indexed_files_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<String>, SymbolStoreError> {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT file_path
+            FROM indexed_files
+            WHERE file_path LIKE ?1 ESCAPE '\'
+            "#,
+        )?;
+        let paths = stmt
+            .query_map(params![pattern], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     pub fn indexed_file_record(
         &self,
         file_path: &str,

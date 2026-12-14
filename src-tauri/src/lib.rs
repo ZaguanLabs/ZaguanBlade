@@ -487,6 +487,10 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
                 let state = app.state::<AppState>();
+                // Terminate all active interactive terminals, blocking commands,
+                // and background jobs so child processes never outlive the app.
+                app.state::<crate::terminal::TerminalManager>()
+                    .terminate_all();
                 tauri::async_runtime::block_on(state.integrations.shutdown());
             }
         });

@@ -39,7 +39,7 @@ impl WorkspaceManager {
                         }
                         let path = PathBuf::from(p);
                         if path.exists() && path.is_dir() {
-                            Some(path)
+                            Some(fs::canonicalize(&path).unwrap_or(path))
                         } else {
                             None
                         }
@@ -137,7 +137,39 @@ impl WorkspaceManager {
             }
 
             if let Ok(json) = serde_json::to_string_pretty(&state) {
-                let _ = fs::write(&self.state_path, json);
+                let temporary = self.state_path.with_file_name(format!(
+                    ".workspace_state-{}.tmp",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let write_res = (|| -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temporary)?;
+                    file.write_all(json.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    #[cfg(windows)]
+                    {
+                        if let Err(err) = fs::rename(&temporary, &self.state_path) {
+                            if self.state_path.exists() {
+                                let _ = fs::remove_file(&self.state_path);
+                                fs::rename(&temporary, &self.state_path)?;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        fs::rename(&temporary, &self.state_path)?;
+                    }
+                    Ok(())
+                })();
+                if write_res.is_err() {
+                    let _ = fs::remove_file(&temporary);
+                }
             }
         }
     }

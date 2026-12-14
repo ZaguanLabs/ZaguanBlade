@@ -1,8 +1,9 @@
 use crate::app_state::AppState;
 use notify::{event::ModifyKind, EventKind, RecursiveMode, Watcher};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, Runtime};
 
@@ -11,6 +12,15 @@ pub struct FileChangeEvent {
     pub count: usize,
     pub paths: Vec<String>,
 }
+
+/// Monotonic generation counter ensuring a slow recursive watch setup for an
+/// old workspace can never overwrite a newer workspace's watcher or process
+/// stale events after a switch.
+static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
+const MAX_COALESCE_WAIT: Duration = Duration::from_millis(500);
+const MAX_EMITTED_PATHS: usize = 256;
 
 /// Directories whose churn must never trigger a worktree rebuild or reindex: VCS
 /// internals, dependency/build output, and our own index files. Critically, an
@@ -47,7 +57,30 @@ fn is_under_ignored_dir(path: &Path, workspace_root: &Path) -> bool {
     })
 }
 
-fn reindex_changed_paths(state: &AppState, workspace_root: &Path, event: &notify::Event) {
+/// Filter a notify event's paths individually against `workspace_root`,
+/// dropping ignored/external paths while keeping all relevant workspace paths.
+fn filter_relevant_paths(paths: &[PathBuf], workspace_root: &Path) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| !is_under_ignored_dir(path, workspace_root))
+        .cloned()
+        .collect()
+}
+
+#[derive(Default)]
+struct PendingBatch {
+    /// Changed paths mapped to whether a Remove event was observed for them.
+    paths: HashMap<PathBuf, bool>,
+    first_queued_at: Option<Instant>,
+    last_queued_at: Option<Instant>,
+    closed: bool,
+}
+
+fn reindex_changed_batch(
+    state: &AppState,
+    workspace_root: &Path,
+    batch: &[(PathBuf, bool)],
+) {
     if !crate::index_policy::enabled(workspace_root).unwrap_or(false) {
         return;
     }
@@ -55,11 +88,7 @@ fn reindex_changed_paths(state: &AppState, workspace_root: &Path, event: &notify
         Ok(documents) => documents,
         Err(_) => return,
     };
-    if documents.workspace_root()
-        != workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| workspace_root.into())
-    {
+    if documents.workspace_root() != workspace_root {
         return;
     }
     let service = match state.language_service() {
@@ -76,7 +105,7 @@ fn reindex_changed_paths(state: &AppState, workspace_root: &Path, event: &notify
     if !service.uses_documents(&documents) {
         return;
     }
-    for path in &event.paths {
+    for (path, is_delete) in batch {
         if documents.cancellation().is_cancelled() || service.lifetime.is_cancelled() {
             return;
         }
@@ -89,12 +118,25 @@ fn reindex_changed_paths(state: &AppState, workspace_root: &Path, event: &notify
             continue;
         };
 
-        if crate::tree_sitter::Language::from_path(&relative_str).is_none() {
+        if relative_str.is_empty() {
             continue;
         }
 
-        let is_delete = matches!(event.kind, EventKind::Remove(_));
-        if is_delete || !path.exists() {
+        if crate::tree_sitter::Language::from_path(&relative_str).is_none() {
+            // A deleted directory (or renamed-away directory) has no source
+            // extension; purge all indexed files previously living beneath it.
+            if *is_delete || !path.exists() {
+                if let Err(error) = service.remove_directory(&relative_str) {
+                    eprintln!(
+                        "[WATCHER] Failed to remove directory {} from symbol index: {}",
+                        relative_str, error
+                    );
+                }
+            }
+            continue;
+        }
+
+        if *is_delete || !path.exists() {
             if let Err(error) = service.remove_file(&relative_str) {
                 eprintln!(
                     "[WATCHER] Failed to remove {} from symbol index: {}",
@@ -113,6 +155,9 @@ fn reindex_changed_paths(state: &AppState, workspace_root: &Path, event: &notify
 }
 
 pub fn restart_fs_watcher<R: Runtime>(app_handle: &tauri::AppHandle<R>) {
+    // Advance generation synchronously before spawning so any in-flight watcher
+    // setup from a prior workspace switch is immediately invalidated.
+    let generation = WATCHER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let app_handle = app_handle.clone();
 
     std::thread::spawn(move || {
@@ -124,8 +169,11 @@ pub fn restart_fs_watcher<R: Runtime>(app_handle: &tauri::AppHandle<R>) {
             *watcher_guard = None;
         }
 
+        if WATCHER_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+
         if let Some(root) = workspace_root {
-            // Check if root exists before trying to watch
             if !root.exists() {
                 eprintln!(
                     "[WATCHER] Workspace root does not exist: {}",
@@ -134,17 +182,128 @@ pub fn restart_fs_watcher<R: Runtime>(app_handle: &tauri::AppHandle<R>) {
                 return;
             }
 
-            let app_handle_clone = app_handle.clone();
-            let callback_root = root.clone();
-            let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-            let last_emit_ref = last_emit.clone();
-            // Coalesce worktree-snapshot rebuilds: at most one runs at a time, and it
-            // runs OFF the notify thread, so a slow O(workspace) rebuild can neither
-            // block event processing nor pile up into a continuous spin.
-            let refresh_in_flight = Arc::new(AtomicBool::new(false));
+            // Canonicalize root so symlinked workspaces and macOS FSEvents
+            // (`/var` -> `/private/var`) match `strip_prefix` reliably.
+            let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+
+            let pending = Arc::new((Mutex::new(PendingBatch::default()), Condvar::new()));
+            let pending_for_cb = pending.clone();
+            let pending_for_worker = pending.clone();
+            let callback_root = canonical_root.clone();
+            let worker_root = canonical_root.clone();
+            let worker_app = app_handle.clone();
+
+            // Coalesced trailing-debounce worker: absorbs bursts (git checkout,
+            // builds, multi-file edits, renames) without dropping any path, and
+            // runs off the notify callback thread.
+            std::thread::spawn(move || {
+                let refresh_in_flight = Arc::new(AtomicBool::new(false));
+                let refresh_pending = Arc::new(AtomicBool::new(false));
+
+                loop {
+                    let batch: Vec<(PathBuf, bool)> = {
+                        let (lock, cvar) = &*pending_for_worker;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.paths.is_empty() && !guard.closed {
+                            if WATCHER_GENERATION.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            let (next_guard, _) = cvar
+                                .wait_timeout(guard, Duration::from_secs(1))
+                                .unwrap();
+                            guard = next_guard;
+                        }
+                        if guard.closed || WATCHER_GENERATION.load(Ordering::Acquire) != generation
+                        {
+                            return;
+                        }
+
+                        // Wait for a quiet trailing window, bounded by MAX_COALESCE_WAIT.
+                        loop {
+                            let now = Instant::now();
+                            let first = guard.first_queued_at.unwrap_or(now);
+                            let last = guard.last_queued_at.unwrap_or(now);
+                            let since_last = now.saturating_duration_since(last);
+                            let since_first = now.saturating_duration_since(first);
+                            if since_last >= DEBOUNCE_WINDOW || since_first >= MAX_COALESCE_WAIT {
+                                break;
+                            }
+                            let wait_for = (DEBOUNCE_WINDOW - since_last)
+                                .min(MAX_COALESCE_WAIT - since_first);
+                            let (next_guard, _) = cvar.wait_timeout(guard, wait_for).unwrap();
+                            guard = next_guard;
+                            if guard.closed
+                                || WATCHER_GENERATION.load(Ordering::Acquire) != generation
+                            {
+                                return;
+                            }
+                        }
+
+                        guard.first_queued_at = None;
+                        guard.last_queued_at = None;
+                        guard.paths.drain().collect()
+                    };
+
+                    if batch.is_empty()
+                        || WATCHER_GENERATION.load(Ordering::Acquire) != generation
+                    {
+                        continue;
+                    }
+
+                    let state = worker_app.state::<AppState>();
+
+                    // Rebuild the worktree snapshot off-thread, coalescing any
+                    // changes arriving mid-refresh via `refresh_pending`.
+                    refresh_pending.store(true, Ordering::Release);
+                    if !refresh_in_flight.swap(true, Ordering::AcqRel) {
+                        let store = state.worktree();
+                        let in_flight = refresh_in_flight.clone();
+                        let pending_flag = refresh_pending.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(store) = store {
+                                while pending_flag.swap(false, Ordering::AcqRel) {
+                                    if WATCHER_GENERATION.load(Ordering::Acquire) != generation {
+                                        break;
+                                    }
+                                    if let Err(error) = store.refresh() {
+                                        eprintln!(
+                                            "[WATCHER] Failed to refresh worktree snapshot: {}",
+                                            error
+                                        );
+                                    }
+                                }
+                            }
+                            in_flight.store(false, Ordering::Release);
+                        });
+                    }
+
+                    reindex_changed_batch(&state, &worker_root, &batch);
+
+                    let total_count = batch.len();
+                    let paths: Vec<String> = batch
+                        .iter()
+                        .take(MAX_EMITTED_PATHS)
+                        .map(|(p, _)| p.display().to_string())
+                        .collect();
+                    let file_change_event = FileChangeEvent {
+                        count: total_count,
+                        paths,
+                    };
+                    let _ = worker_app.emit("file-changes-detected", file_change_event);
+                    crate::blade_event_scheduler::queue_refresh_explorer(&worker_app);
+                }
+            });
 
             let mut watcher =
                 match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if WATCHER_GENERATION.load(Ordering::Acquire) != generation {
+                        let (lock, cvar) = &*pending_for_cb;
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.closed = true;
+                            cvar.notify_all();
+                        }
+                        return;
+                    }
                     match res {
                         Ok(event) => {
                             let relevant = matches!(
@@ -163,65 +322,29 @@ pub fn restart_fs_watcher<R: Runtime>(app_handle: &tauri::AppHandle<R>) {
                                 return;
                             }
 
-                            // Ignore churn under VCS/build/output dirs (.git, .zblade,
-                            // node_modules, target, …). On the Linux kernel an active
-                            // .git (git background ops + a git-aware shell prompt) and
-                            // our own .zblade index writes fired events constantly, each
-                            // of which used to kick off a full worktree rebuild —
-                            // pegging a core. None of these are source changes.
-                            if event
-                                .paths
-                                .iter()
-                                .all(|path| is_under_ignored_dir(path, &callback_root))
-                            {
+                            let relevant_paths =
+                                filter_relevant_paths(&event.paths, &callback_root);
+                            if relevant_paths.is_empty() {
                                 return;
                             }
 
-                            let now = Instant::now();
-                            let mut last = last_emit_ref.lock().unwrap();
-                            if now.duration_since(*last) < Duration::from_millis(250) {
-                                return;
+                            let is_remove = matches!(event.kind, EventKind::Remove(_));
+                            let (lock, cvar) = &*pending_for_cb;
+                            if let Ok(mut guard) = lock.lock() {
+                                let now = Instant::now();
+                                guard.first_queued_at.get_or_insert(now);
+                                guard.last_queued_at = Some(now);
+                                for path in relevant_paths {
+                                    guard
+                                        .paths
+                                        .entry(path)
+                                        .and_modify(|prev_remove| {
+                                            *prev_remove = is_remove;
+                                        })
+                                        .or_insert(is_remove);
+                                }
+                                cvar.notify_one();
                             }
-                            *last = now;
-
-                            let paths: Vec<String> = event
-                                .paths
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect();
-
-                            let file_change_event = FileChangeEvent {
-                                count: paths.len(),
-                                paths: paths.clone(),
-                            };
-
-                            let state = app_handle_clone.state::<AppState>();
-
-                            // Rebuild the worktree snapshot OFF the notify thread and
-                            // only one at a time. The snapshot only needs to be
-                            // eventually-fresh (it backs discovery + path search); the
-                            // symbol DB itself is updated incrementally below by
-                            // reindex_changed_paths, so we never block on the walk.
-                            if !refresh_in_flight.swap(true, Ordering::AcqRel) {
-                                let store = state.worktree();
-                                let in_flight = refresh_in_flight.clone();
-                                std::thread::spawn(move || {
-                                    if let Ok(store) = store {
-                                        if let Err(error) = store.refresh() {
-                                            eprintln!(
-                                                "[WATCHER] Failed to refresh worktree snapshot: {}",
-                                                error
-                                            );
-                                        }
-                                    }
-                                    in_flight.store(false, Ordering::Release);
-                                });
-                            }
-                            reindex_changed_paths(&state, &callback_root, &event);
-
-                            let _ =
-                                app_handle_clone.emit("file-changes-detected", file_change_event);
-                            crate::blade_event_scheduler::queue_refresh_explorer(&app_handle_clone);
                         }
                         Err(e) => eprintln!("[WATCHER] error: {}", e),
                     }
@@ -229,19 +352,86 @@ pub fn restart_fs_watcher<R: Runtime>(app_handle: &tauri::AppHandle<R>) {
                     Ok(w) => w,
                     Err(e) => {
                         eprintln!("[WATCHER] Failed to start: {}", e);
+                        let (lock, cvar) = &*pending;
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.closed = true;
+                            cvar.notify_all();
+                        }
                         return;
                     }
                 };
 
-            // This is the blocking call (recursive watch crawl)
-            if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-                eprintln!("[WATCHER] Failed to watch {}: {}", root.display(), e);
+            // Blocking recursive watch setup.
+            if let Err(e) = watcher.watch(&canonical_root, RecursiveMode::Recursive) {
+                eprintln!(
+                    "[WATCHER] Failed to watch {}: {}",
+                    canonical_root.display(),
+                    e
+                );
+                let (lock, cvar) = &*pending;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.closed = true;
+                    cvar.notify_all();
+                }
                 return;
             }
 
             let mut watcher_guard = state.fs_watcher.lock().unwrap();
+            if WATCHER_GENERATION.load(Ordering::Acquire) != generation {
+                drop(watcher_guard);
+                drop(watcher);
+                let (lock, cvar) = &*pending;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.closed = true;
+                    cvar.notify_all();
+                }
+                return;
+            }
             *watcher_guard = Some(watcher);
-            eprintln!("[WATCHER] Watching workspace: {}", root.display());
+            eprintln!("[WATCHER] Watching workspace: {}", canonical_root.display());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_relevant_paths_drops_ignored_and_keeps_workspace_files() {
+        let root = Path::new("/workspace/repo");
+        let paths = vec![
+            PathBuf::from("/workspace/repo/.git/index"),
+            PathBuf::from("/workspace/repo/src/main.rs"),
+            PathBuf::from("/workspace/repo/node_modules/pkg/index.js"),
+            PathBuf::from("/outside/other.rs"),
+            PathBuf::from("/workspace/repo/src/lib.rs"),
+        ];
+        let kept = filter_relevant_paths(&paths, root);
+        assert_eq!(
+            kept,
+            vec![
+                PathBuf::from("/workspace/repo/src/main.rs"),
+                PathBuf::from("/workspace/repo/src/lib.rs"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalized_root_matches_symlinked_workspace_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real_ws");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        let symlink_ws = dir.path().join("link_ws");
+        std::os::unix::fs::symlink(&real, &symlink_ws).unwrap();
+
+        let canonical_root = std::fs::canonicalize(&symlink_ws).unwrap();
+        let event_path = canonical_root.join("src/app.rs");
+        assert!(!is_under_ignored_dir(&event_path, &canonical_root));
+        assert!(is_under_ignored_dir(
+            &canonical_root.join(".zblade/index/symbols.db"),
+            &canonical_root
+        ));
+    }
 }

@@ -128,6 +128,15 @@ impl DocumentService {
         Ok(())
     }
 
+    /// Retire any stale live editor snapshot when disk has been authoritatively
+    /// overwritten externally (e.g. by an AI tool edit, revert, or file write
+    /// command), so subsequent reads and symbol overlays see the new disk text.
+    pub fn sync_external_disk_write(&self, file_path: &str) -> io::Result<()> {
+        let key = self.snapshot_key(file_path);
+        self.live.write().map_err(|_| lock_error())?.remove(&key);
+        Ok(())
+    }
+
     pub fn close(&self, file_path: &str) -> io::Result<()> {
         self.live
             .write()
@@ -258,5 +267,21 @@ mod tests {
         new.sync("same.ts", Some(1), "new workspace").unwrap();
         old.sync("same.ts", Some(2), "late old event").unwrap();
         assert_eq!(new.read("same.ts").unwrap().content(), "new workspace");
+    }
+
+    #[test]
+    fn external_disk_write_retires_stale_live_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let documents = DocumentService::new(root.path().to_path_buf());
+        let file = root.path().join("app.rs");
+        std::fs::write(&file, "v1").unwrap();
+        documents.sync("app.rs", Some(1), "v1").unwrap();
+        assert!(documents.live_snapshot("app.rs").unwrap().is_some());
+
+        // External AI write updates disk to v2; sync_external_disk_write clears stale v1.
+        std::fs::write(&file, "v2").unwrap();
+        documents.sync_external_disk_write("app.rs").unwrap();
+        assert!(documents.live_snapshot("app.rs").unwrap().is_none());
+        assert_eq!(documents.read("app.rs").unwrap().content(), "v2");
     }
 }

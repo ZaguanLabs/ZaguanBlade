@@ -66,6 +66,47 @@ impl UncommittedChangeTracker {
         }
     }
 
+    /// Conditionally updates a tracked change only if the stored entry still
+    /// matches `expected_snapshot_id` and `expected_timestamp`, preventing a
+    /// stale background refresh from clobbering newer edits or resurrecting
+    /// accepted/rejected changes.
+    pub fn update_if_unchanged(
+        &self,
+        id: &str,
+        expected_snapshot_id: &str,
+        expected_timestamp: u64,
+        updated: UncommittedChange,
+    ) -> bool {
+        let mut changes = self.changes.lock().unwrap();
+        let matches = changes.get(id).is_some_and(|existing| {
+            existing.snapshot_id == expected_snapshot_id
+                && existing.timestamp == expected_timestamp
+        });
+        if matches {
+            changes.insert(id.to_string(), updated);
+        }
+        matches
+    }
+
+    /// Conditionally removes a tracked change only if its identity still
+    /// matches what was inspected before disk I/O.
+    pub fn remove_if_unchanged(
+        &self,
+        id: &str,
+        expected_snapshot_id: &str,
+        expected_timestamp: u64,
+    ) -> bool {
+        let mut changes = self.changes.lock().unwrap();
+        let matches = changes.get(id).is_some_and(|existing| {
+            existing.snapshot_id == expected_snapshot_id
+                && existing.timestamp == expected_timestamp
+        });
+        if matches {
+            changes.remove(id);
+        }
+        matches
+    }
+
     pub fn clear(&self) {
         let mut changes = self.changes.lock().unwrap();
         changes.clear();
@@ -103,10 +144,13 @@ impl UncommittedChangeTracker {
         }
     }
 
-    pub fn reject_all(
+    /// Reverts every tracked change, removing all successfully reverted entries
+    /// from the tracker even if a subset fails so tracker state never diverges
+    /// from disk. Returns `(reverted_changes, error_messages)`.
+    pub fn reject_all_partial(
         &self,
         history_service: &HistoryService,
-    ) -> Result<Vec<UncommittedChange>, String> {
+    ) -> (Vec<UncommittedChange>, Vec<String>) {
         let all_changes = {
             let changes = self.changes.lock().unwrap();
             changes.values().cloned().collect::<Vec<_>>()
@@ -122,11 +166,22 @@ impl UncommittedChangeTracker {
             }
         }
 
-        if errors.is_empty() {
+        if !rejected.is_empty() {
             let mut changes = self.changes.lock().unwrap();
             for change in &rejected {
                 changes.remove(&change.id);
             }
+        }
+
+        (rejected, errors)
+    }
+
+    pub fn reject_all(
+        &self,
+        history_service: &HistoryService,
+    ) -> Result<Vec<UncommittedChange>, String> {
+        let (rejected, errors) = self.reject_all_partial(history_service);
+        if errors.is_empty() {
             Ok(rejected)
         } else {
             Err(format!("Some reverts failed: {}", errors.join(", ")))
@@ -354,5 +409,60 @@ mod tests {
             "refreshed diff should reflect current disk content:\n{}",
             refreshed.unified_diff
         );
+    }
+
+    #[test]
+    fn conditional_update_and_remove_preserve_concurrent_edits_and_accepts() {
+        let tracker = UncommittedChangeTracker::new();
+        let initial = UncommittedChange {
+            id: "c1".to_string(),
+            file_path: PathBuf::from("/ws/a.rs"),
+            snapshot_id: "snap-1".to_string(),
+            unified_diff: "-a\n+b".to_string(),
+            added_lines: 1,
+            removed_lines: 1,
+            timestamp: 100,
+            file_modified_ms: Some(1),
+        };
+        tracker.track(initial.clone());
+
+        // Concurrent edit replaces c1 with c2 for another file and updates c1's timestamp.
+        let newer = UncommittedChange {
+            id: "c1".to_string(),
+            file_path: PathBuf::from("/ws/a.rs"),
+            snapshot_id: "snap-2".to_string(),
+            unified_diff: "-a\n+c".to_string(),
+            added_lines: 1,
+            removed_lines: 1,
+            timestamp: 200,
+            file_modified_ms: Some(2),
+        };
+        tracker.track(newer.clone());
+        let other = UncommittedChange {
+            id: "c2".to_string(),
+            file_path: PathBuf::from("/ws/b.rs"),
+            snapshot_id: "snap-b".to_string(),
+            unified_diff: "-x\n+y".to_string(),
+            added_lines: 1,
+            removed_lines: 1,
+            timestamp: 201,
+            file_modified_ms: Some(2),
+        };
+        tracker.track(other.clone());
+
+        // Stale refresh for snap-1/100 must NOT overwrite snap-2/200 or drop c2.
+        assert!(!tracker.update_if_unchanged("c1", "snap-1", 100, initial.clone()));
+        assert!(!tracker.remove_if_unchanged("c1", "snap-1", 100));
+        assert_eq!(tracker.get("c1").unwrap().snapshot_id, "snap-2");
+        assert!(tracker.get("c2").is_some());
+
+        // Matching identity updates and removes cleanly without touching c2.
+        let mut refreshed = newer.clone();
+        refreshed.added_lines = 5;
+        assert!(tracker.update_if_unchanged("c1", "snap-2", 200, refreshed));
+        assert_eq!(tracker.get("c1").unwrap().added_lines, 5);
+        assert!(tracker.remove_if_unchanged("c1", "snap-2", 200));
+        assert!(tracker.get("c1").is_none());
+        assert!(tracker.get("c2").is_some());
     }
 }

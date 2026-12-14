@@ -176,7 +176,7 @@ pub async fn dispatch(
     window: tauri::Window,
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
-    terminal_manager: State<'_, crate::terminal::TerminalManager>,
+    _terminal_manager: State<'_, crate::terminal::TerminalManager>,
 ) -> Result<(), blade_protocol::BladeError> {
     // 1. Version Check (v1.1: semantic versioning)
     if !Version::CURRENT.is_compatible(&envelope.version) {
@@ -403,8 +403,18 @@ pub async fn dispatch(
                             message: e,
                         })?;
 
-                match fs::write(&resolved_path, content).await {
+                match fs::write(&resolved_path, &content).await {
                     Ok(_) => {
+                        let sync_app = app_handle.clone();
+                        let sync_path = resolved_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::file_state_sync::sync_after_write(
+                                &sync_app,
+                                &sync_path,
+                                &content,
+                            );
+                        })
+                        .await;
                         emit_blade_event(
                             &window,
                             Some(intent_id.to_string()),
@@ -548,6 +558,12 @@ pub async fn dispatch(
 
                 match result {
                     Ok(_) => {
+                        let sync_app = app_handle.clone();
+                        let sync_path = resolved_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::file_state_sync::sync_after_delete(&sync_app, &sync_path);
+                        })
+                        .await;
                         emit_blade_event(
                             &window,
                             Some(intent_id.to_string()),
@@ -1060,26 +1076,51 @@ pub async fn dispatch(
                 })
             }
             blade_protocol::TerminalIntent::Input { id, data, hidden } => {
-                crate::terminal::write_to_terminal(id, data, hidden, terminal_manager.clone())
-                    .map_err(|e| blade_protocol::BladeError::Internal {
-                        trace_id: intent_id.to_string(),
-                        message: e,
-                    })
+                let blocking_app = app_handle.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = blocking_app.state::<crate::terminal::TerminalManager>();
+                    manager.write_input(id, data, hidden)
+                })
+                .await
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: format!("terminal input task failed: {}", e),
+                })?
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: e,
+                })
             }
             blade_protocol::TerminalIntent::Resize { id, rows, cols } => {
-                crate::terminal::resize_terminal(id, rows, cols, terminal_manager.clone()).map_err(
-                    |e| blade_protocol::BladeError::Internal {
-                        trace_id: intent_id.to_string(),
-                        message: e,
-                    },
-                )
+                let blocking_app = app_handle.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = blocking_app.state::<crate::terminal::TerminalManager>();
+                    manager.resize_pty(id, rows, cols)
+                })
+                .await
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: format!("terminal resize task failed: {}", e),
+                })?
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: e,
+                })
             }
             blade_protocol::TerminalIntent::Kill { id } => {
-                crate::terminal::kill_terminal(id, terminal_manager.clone()).map_err(|e| {
-                    blade_protocol::BladeError::Internal {
-                        trace_id: intent_id.to_string(),
-                        message: e,
-                    }
+                let blocking_app = app_handle.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = blocking_app.state::<crate::terminal::TerminalManager>();
+                    manager.kill_pty(id)
+                })
+                .await
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: format!("terminal kill task failed: {}", e),
+                })?
+                .map_err(|e| blade_protocol::BladeError::Internal {
+                    trace_id: intent_id.to_string(),
+                    message: e,
                 })
             }
         },

@@ -29,7 +29,7 @@ pub(crate) fn sync_after_write<R: Runtime>(
     let state = app_handle.state::<AppState>();
     let result = state.document_service().and_then(|documents| {
         documents
-            .saved(&path.to_string_lossy(), content)
+            .sync_external_disk_write(&path.to_string_lossy())
             .map_err(|error| error.to_string())?;
         state.language_service_for_documents(&documents)
     });
@@ -60,6 +60,9 @@ pub(crate) fn sync_from_disk_after_write<R: Runtime>(
 ) {
     match std::fs::read_to_string(path) {
         Ok(content) => sync_after_write(app_handle, path, &content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sync_after_delete(app_handle, path);
+        }
         Err(error) => {
             eprintln!(
                 "[FILE SYNC] Failed to read {} after write/revert: {}",

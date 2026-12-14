@@ -494,7 +494,21 @@ pub fn save_project_settings(
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, &settings_path)?;
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::rename(&temporary, &settings_path) {
+                if settings_path.exists() {
+                    let _ = fs::remove_file(&settings_path);
+                    fs::rename(&temporary, &settings_path)?;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, &settings_path)?;
+        }
         Ok(())
     })();
     if result.is_err() {

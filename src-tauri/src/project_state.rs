@@ -158,7 +158,40 @@ pub fn save_project_state(state: &ProjectState) -> Result<(), String> {
         }
     }
 
-    fs::write(&state_path, json).map_err(|e| format!("Failed to write state file: {}", e))?;
+    let temporary = state_path.with_file_name(format!(
+        ".state-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_result = (|| -> Result<(), std::io::Error> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::rename(&temporary, &state_path) {
+                if state_path.exists() {
+                    let _ = fs::remove_file(&state_path);
+                    fs::rename(&temporary, &state_path)?;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, &state_path)?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result.map_err(|e| format!("Failed to write state file: {}", e))?;
 
     Ok(())
 }

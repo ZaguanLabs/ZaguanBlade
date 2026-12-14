@@ -4200,6 +4200,37 @@ impl LanguageService {
         self.remove_deleted_file_index(file_path)
     }
 
+    /// Remove every indexed file under a deleted directory prefix from caches,
+    /// overlays, and the symbol store.
+    pub fn remove_directory(&self, dir_path: &str) -> Result<usize, LanguageError> {
+        let _work = self.lifetime.enter()?;
+        let normalized = dir_path.replace('\\', "/").trim_matches('/').to_string();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let prefix = format!("{normalized}/");
+        let mut targets = self.symbol_store.list_indexed_files_with_prefix(&prefix)?;
+        if let Ok(cache) = self.file_cache.read() {
+            for key in cache.keys() {
+                if key.starts_with(&prefix) && !targets.contains(key) {
+                    targets.push(key.clone());
+                }
+            }
+        }
+        if let Ok(overlays) = self.overlays.read() {
+            for key in overlays.keys() {
+                if key.starts_with(&prefix) && !targets.contains(key) {
+                    targets.push(key.clone());
+                }
+            }
+        }
+        let count = targets.len();
+        for path in targets {
+            let _ = self.remove_file(&path);
+        }
+        Ok(count)
+    }
+
     pub(crate) fn remove_deleted_file_index(&self, file_path: &str) -> Result<(), LanguageError> {
         let _work = self.lifetime.enter()?;
         let key = self.snapshot_key(file_path);
