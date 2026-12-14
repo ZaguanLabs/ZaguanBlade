@@ -505,15 +505,34 @@ impl BladeWsClient {
         &self,
         workspace_path: Option<String>,
     ) -> Result<mpsc::UnboundedReceiver<BladeWsEvent>, String> {
+        self.connect_with_cancel(workspace_path, CancellationToken::new())
+            .await
+    }
+
+    /// Connect to the WebSocket server and authenticate with retry logic, aborting
+    /// promptly if `cancel` is triggered (e.g., during shutdown or credential change).
+    pub async fn connect_with_cancel(
+        &self,
+        workspace_path: Option<String>,
+        cancel_connect: CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<BladeWsEvent>, String> {
         let mut retry_count = 0;
         let max_retries = 8; // ~2 minutes total wait time with exponential backoff
         let connect_timeout = Duration::from_secs(10);
 
         let (ws_stream, connected_role) = 'connect_loop: loop {
+            if cancel_connect.is_cancelled() {
+                return Err("WebSocket connection cancelled".to_string());
+            }
+
             let candidates = crate::blade_endpoint::connection_candidates(&self.base_url).await;
             let mut last_error = "no Blade endpoints configured".to_string();
 
             for endpoint in candidates {
+                if cancel_connect.is_cancelled() {
+                    return Err("WebSocket connection cancelled".to_string());
+                }
+
                 // Intentionally quiet: avoid high-frequency websocket connect logs.
                 let request = match Self::websocket_request(&endpoint.base_url, &self.api_key) {
                     Ok(request) => request,
@@ -530,12 +549,18 @@ impl BladeWsClient {
                 ws_config.max_message_size = Some(64 * 1024 * 1024); // 64MB
                 ws_config.max_frame_size = Some(64 * 1024 * 1024); // 64MB per frame
 
-                match tokio::time::timeout(
-                    connect_timeout,
-                    connect_async_with_config(request, Some(ws_config), false),
-                )
-                .await
-                {
+                let connect_result = tokio::select! {
+                    biased;
+                    _ = cancel_connect.cancelled() => {
+                        return Err("WebSocket connection cancelled".to_string());
+                    }
+                    result = tokio::time::timeout(
+                        connect_timeout,
+                        connect_async_with_config(request, Some(ws_config), false),
+                    ) => result,
+                };
+
+                match connect_result {
                     Ok(Ok((stream, _))) => {
                         crate::blade_endpoint::mark_success(&endpoint).await;
                         if endpoint.role == crate::blade_endpoint::BladeEndpointRole::Backup {
@@ -575,8 +600,17 @@ impl BladeWsClient {
             // Exponential backoff: 500ms, 1s, 2s, 4s, 8s, 16s, 32s, 64s
             let delay_ms = 500 * (1 << (retry_count - 1));
             let delay = Duration::from_millis(delay_ms);
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                _ = cancel_connect.cancelled() => {
+                    return Err("WebSocket connection cancelled".to_string());
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
         };
+        if cancel_connect.is_cancelled() {
+            return Err("WebSocket connection cancelled".to_string());
+        }
         {
             let mut role = self.connected_role.write().await;
             *role = Some(connected_role);

@@ -476,7 +476,7 @@ impl AppState {
         if handles.is_empty() {
             return;
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             for handle in handles {
                 let _ = handle.await;
             }

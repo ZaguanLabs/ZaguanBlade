@@ -58,7 +58,18 @@ pub async fn graceful_shutdown_with_state(
 
     state_data.uncommitted_changes = state.uncommitted_changes.get_all();
 
+    const CLEANUP_STEPS: &[&str] = &[
+        "save_project_state",
+        "close_active_chat_session",
+        "end_agent_session",
+        "save_active_conversation",
+        "drain_artifact_tasks",
+        "disconnect_ws",
+    ];
+    let current_step = std::sync::atomic::AtomicUsize::new(0);
+
     let cleanup = async {
+        current_step.store(0, std::sync::atomic::Ordering::Relaxed);
         match tokio::task::spawn_blocking(move || project_state::save_project_state(&state_data))
             .await
         {
@@ -67,15 +78,24 @@ pub async fn graceful_shutdown_with_state(
             Err(e) => println!("[Backend] Graceful shutdown save task failed: {}", e),
         }
 
+        current_step.store(1, std::sync::atomic::Ordering::Relaxed);
         crate::commands::chat::graceful_close_active_chat_session(state.inner()).await;
+
+        current_step.store(2, std::sync::atomic::Ordering::Relaxed);
         crate::commands::acp::end_agent_session_unless(&app_handle, None).await;
+
+        current_step.store(3, std::sync::atomic::Ordering::Relaxed);
         if let Err(err) = crate::commands::chat::save_active_conversation_delta(&app_handle).await {
             eprintln!(
                 "[Backend] Failed to save active conversation during shutdown: {}",
                 err
             );
         }
+
+        current_step.store(4, std::sync::atomic::Ordering::Relaxed);
         state.drain_artifact_tasks().await;
+
+        current_step.store(5, std::sync::atomic::Ordering::Relaxed);
         state.ws_connection.disconnect().await;
     };
 
@@ -84,7 +104,14 @@ pub async fn graceful_shutdown_with_state(
         .await
         .is_err()
     {
-        eprintln!("[Backend] Shutdown cleanup exceeded its budget; exiting anyway.");
+        let step_name = CLEANUP_STEPS
+            .get(current_step.load(std::sync::atomic::Ordering::Relaxed))
+            .copied()
+            .unwrap_or("unknown");
+        eprintln!(
+            "[Backend] Shutdown cleanup exceeded its budget during '{}'; exiting anyway.",
+            step_name
+        );
     }
 
     // Kill any lingering interactive terminals, blocking commands, and background

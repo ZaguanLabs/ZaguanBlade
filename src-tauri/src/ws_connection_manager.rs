@@ -5,12 +5,14 @@
 
 use crate::blade_ws_client::{BladeWsClient, BladeWsEvent, ToolResult, WorkspaceInfo};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 const DISCONNECT_FLUSH_WINDOW: Duration = Duration::from_millis(500);
+const DISCONNECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// Connection state
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,8 @@ pub struct WsConnectionManager {
     blade_url: RwLock<String>,
     api_key: RwLock<String>,
     connect_lock: Mutex<()>,
+    connect_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    disconnect_waiters: AtomicUsize,
     active_connection_id: AtomicU64,
     client: Mutex<Option<(u64, BladeWsClient)>>,
     state: RwLock<ConnectionState>,
@@ -51,6 +55,45 @@ pub struct WsConnectionManager {
     auth_rejected: RwLock<bool>,
 }
 
+struct ActiveConnectCancel<'a> {
+    slot: &'a std::sync::Mutex<Option<CancellationToken>>,
+}
+
+impl<'a> ActiveConnectCancel<'a> {
+    fn arm(slot: &'a std::sync::Mutex<Option<CancellationToken>>) -> (Self, CancellationToken) {
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(token.clone());
+        }
+        (Self { slot }, token)
+    }
+}
+
+impl Drop for ActiveConnectCancel<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+struct DisconnectWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> DisconnectWaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for DisconnectWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl WsConnectionManager {
     /// Create a new connection manager
     pub fn new(blade_url: String, api_key: String) -> Self {
@@ -58,6 +101,8 @@ impl WsConnectionManager {
             blade_url: RwLock::new(blade_url),
             api_key: RwLock::new(api_key),
             connect_lock: Mutex::new(()),
+            connect_cancel: std::sync::Mutex::new(None),
+            disconnect_waiters: AtomicUsize::new(0),
             active_connection_id: AtomicU64::new(0),
             client: Mutex::new(None),
             state: RwLock::new(ConnectionState::Disconnected),
@@ -68,12 +113,22 @@ impl WsConnectionManager {
         }
     }
 
+    fn cancel_in_flight_connect(&self) {
+        if let Ok(guard) = self.connect_cancel.lock() {
+            if let Some(token) = guard.as_ref() {
+                token.cancel();
+            }
+        }
+    }
+
     fn is_active_connection(&self, connection_id: u64) -> bool {
         self.active_connection_id.load(Ordering::SeqCst) == connection_id
     }
 
     /// Update credentials (e.g., when user changes API key in settings)
     pub async fn update_credentials(&self, blade_url: String, api_key: String) {
+        let _waiter = DisconnectWaiterGuard::enter(&self.disconnect_waiters);
+        self.cancel_in_flight_connect();
         let _connect_guard = self.connect_lock.lock().await;
         {
             let mut url = self.blade_url.write().await;
@@ -107,7 +162,13 @@ impl WsConnectionManager {
     pub async fn ensure_connected(
         self: &Arc<Self>,
     ) -> Result<mpsc::UnboundedReceiver<BladeWsEvent>, String> {
+        if self.disconnect_waiters.load(Ordering::SeqCst) > 0 {
+            return Err("WebSocket disconnect in progress".to_string());
+        }
         let _connect_guard = self.connect_lock.lock().await;
+        if self.disconnect_waiters.load(Ordering::SeqCst) > 0 {
+            return Err("WebSocket disconnect in progress".to_string());
+        }
         if *self.auth_rejected.read().await {
             return Err(crate::blade_ws_client::WS_AUTH_REJECTED_MESSAGE.to_string());
         }
@@ -191,8 +252,12 @@ impl WsConnectionManager {
         eprintln!("[WS MANAGER] Connecting to {}", blade_url);
 
         let client = BladeWsClient::new(blade_url, api_key);
+        let (_cancel_guard, connect_cancel) = ActiveConnectCancel::arm(&self.connect_cancel);
+        if self.disconnect_waiters.load(Ordering::SeqCst) > 0 {
+            connect_cancel.cancel();
+        }
 
-        match client.connect(None).await {
+        match client.connect_with_cancel(None, connect_cancel).await {
             Ok(event_rx) => {
                 // Store the client tagged with this connection's monotonic ID
                 {
@@ -630,6 +695,8 @@ impl WsConnectionManager {
 
     /// Disconnect the WebSocket
     pub async fn disconnect(&self) {
+        let _waiter = DisconnectWaiterGuard::enter(&self.disconnect_waiters);
+        self.cancel_in_flight_connect();
         let _connect_guard = self.connect_lock.lock().await;
         self.disconnect_locked().await;
     }
@@ -669,11 +736,19 @@ impl WsConnectionManager {
         }
 
         if let Some(client) = client_to_close {
-            if let Err(error) = client
-                .close_with_session_disconnect(session_id, DISCONNECT_FLUSH_WINDOW)
-                .await
+            match tokio::time::timeout(
+                DISCONNECT_CLOSE_TIMEOUT,
+                client.close_with_session_disconnect(session_id, DISCONNECT_FLUSH_WINDOW),
+            )
+            .await
             {
-                eprintln!("[WS MANAGER] Failed to send disconnect: {}", error);
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("[WS MANAGER] Failed to send disconnect: {}", error);
+                }
+                Err(_) => {
+                    eprintln!("[WS MANAGER] Timed out while sending disconnect");
+                }
             }
         }
 
@@ -769,5 +844,52 @@ mod tests {
 
         drop(tx);
         let _ = fanout.await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_in_flight_connect_retry_promptly() {
+        // Bind and immediately drop a loopback listener to obtain a port that
+        // rejects connections so connect() enters its retry/backoff loop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let manager = Arc::new(WsConnectionManager::new(
+            format!("http://127.0.0.1:{}", port),
+            "key".to_string(),
+        ));
+
+        let connect_task = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.ensure_connected().await }
+        });
+
+        // Wait until connect_locked() has armed connect_cancel.
+        let armed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager.connect_cancel.lock().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(armed.is_ok(), "connect attempt should arm cancellation token");
+
+        // Disconnect must cancel the in-flight retry loop promptly instead of
+        // waiting on connect_lock for the multi-minute backoff schedule.
+        let disconnect_result =
+            tokio::time::timeout(Duration::from_millis(500), manager.disconnect()).await;
+        assert!(
+            disconnect_result.is_ok(),
+            "disconnect() should not block on in-flight connect retries"
+        );
+
+        let connect_result = tokio::time::timeout(Duration::from_millis(500), connect_task)
+            .await
+            .expect("connect task should exit promptly after cancellation")
+            .expect("connect task should not panic");
+        assert!(connect_result.is_err());
+        assert_eq!(*manager.state.read().await, ConnectionState::Disconnected);
     }
 }
